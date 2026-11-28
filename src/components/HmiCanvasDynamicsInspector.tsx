@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Panel, AppState, DynamicBehaviorRule, DynamicPropertyType, DriverTag } from '../types';
 import { ColorBoxPopover } from './ColorBoxPopover';
 import { TagAutocompleteInput } from './TagAutocompleteInput';
@@ -129,6 +129,14 @@ export const HmiCanvasDynamicsInspector: React.FC<HmiCanvasDynamicsInspectorProp
       dynamicsList: targetPanel.dynamics || []
     };
   }, [targetPanel, isSubPart, activeSubPartSelection]);
+
+  const prevRulesLenRef = useRef<number>(dynamicsList.length);
+  useEffect(() => {
+    if (dynamicsList.length > prevRulesLenRef.current) {
+      setSelectedRuleId(dynamicsList[dynamicsList.length - 1].id);
+    }
+    prevRulesLenRef.current = dynamicsList.length;
+  }, [dynamicsList]);
 
   // Selected Rule currently viewed in bottom 50%
   const activeRule = useMemo(() => {

@@ -6,7 +6,7 @@ export const PANEL_ICONS: Record<string, React.ReactNode> = {
   slider: <i className="fas fa-sliders"></i>,
   text_input: <i className="fas fa-keyboard"></i>,
   text_output: <i className="fas fa-align-left"></i>,
-  node_status: <i className="fas fa-[#3b82f6] fa-rss"></i>,
+  node_status: <i className="fas fa-rss text-[#3b82f6]"></i>,
   combo_box: <i className="fas fa-list-ul"></i>,
   radio_buttons: <i className="fas fa-circle-dot"></i>,
   led: <i className="fas fa-lightbulb"></i>,
@@ -25,6 +25,7 @@ export const PANEL_ICONS: Record<string, React.ReactNode> = {
   shape: <i className="fas fa-shapes"></i>,
   alarm_log: <i className="fas fa-history"></i>,
   tasc_grid: <i className="fas fa-table-columns"></i>,
+  canvas_3d: <i className="fas fa-cubes"></i>,
   fleet_client_card: <i className="fas fa-industry"></i>
 };
 

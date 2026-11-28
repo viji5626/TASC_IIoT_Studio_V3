@@ -61,17 +61,23 @@ except ImportError:
     build_scada_tool_gbnf_grammar = None
 
 # ─── Jev Decision & Laya Engine Integration ───────────────────────────────────
+# Always prioritize the workspace's own python_engine/jev_decision over any external dev checkout
+_engine_dir = os.path.dirname(os.path.abspath(__file__))
+if _engine_dir not in sys.path:
+    sys.path.insert(0, _engine_dir)
 if r"D:\MY APPS\jevtest" not in sys.path and os.path.exists(r"D:\MY APPS\jevtest"):
-    sys.path.insert(0, r"D:\MY APPS\jevtest")
+    sys.path.append(r"D:\MY APPS\jevtest")
 
-# If bundled offline hf_cache exists next to install root, prioritize it over user home cache
+# If bundled offline hf_cache exists with snapshots, prioritize it over user home cache
 _bundled_hf_home = os.path.join(_root_dir, 'hf_cache')
 _bundled_laya = os.path.join(_bundled_hf_home, 'hub', 'models--convaiinnovations--laya')
+_bundled_laya_snaps = os.path.join(_bundled_laya, 'snapshots')
 _user_laya = os.path.expanduser(r"~/.cache/huggingface/hub/models--convaiinnovations--laya")
-if os.path.exists(_bundled_laya):
+_user_laya_snaps = os.path.join(_user_laya, 'snapshots')
+if os.path.isdir(_bundled_laya_snaps) and os.listdir(_bundled_laya_snaps):
     os.environ["HF_HOME"] = _bundled_hf_home
     os.environ["HF_HUB_OFFLINE"] = "1"
-elif os.path.exists(_user_laya):
+elif os.path.isdir(_user_laya_snaps) and os.listdir(_user_laya_snaps):
     os.environ["HF_HUB_OFFLINE"] = "1"
 
 try:
@@ -89,21 +95,37 @@ except Exception as e:
     audit_logger.warning(f"Jev Decision Engine initialization failed: {e}")
 
 def get_jev_engine(payload):
-    provider = payload.get("provider", "auto")
-    server_url = payload.get("server_url", None)
-    model_id = payload.get("model_id", "default")
-    
-    # Re-use preloaded warm engine if using default auto provider with no custom server_url
-    if (provider == "auto" or not provider) and not server_url and _scada_engine is not None:
+    provider = (payload.get("provider") or "auto").lower()
+    server_url = payload.get("server_url") or None
+    model_id = payload.get("model_id") or "default"
+
+    # Re-use preloaded warm engine only when using default auto provider with no custom server_url/model_id
+    if provider == "auto" and not server_url and model_id in ("default", "auto") and _scada_engine is not None:
         return _scada_engine
-    
-    if JEV_ENABLED:
-        client = JevClient(provider=provider, server_url=server_url, model_id=model_id)
-        return ScadaDecisions(client)
-    elif _scada_engine is not None:
-        return _scada_engine
-    else:
-        raise RuntimeError("Jev Decision Engine is not available")
+
+    from jev_decision import JevClient, ScadaDecisions
+    client = JevClient(provider=provider, server_url=server_url, model_id=model_id)
+    return ScadaDecisions(client)
+
+
+def _format_jev_daemon_response(req_id, result):
+    """Build a uniform JEV daemon response including calibrated conformal metadata."""
+    return {
+        "requestId": req_id,
+        "status": "SUCCESS",
+        "executionTimeMs": round(float(getattr(result, "latency_ms", 0.0) or 0.0), 2),
+        "answers": result.answers,
+        "probabilities": result.probabilities,
+        "confidence": result.confidence,
+        "jevConfidence": getattr(result, "jev_confidence", {}),
+        "entropyConfidence": getattr(result, "entropy_confidence", {}),
+        "predictionSets": getattr(result, "prediction_sets", {}),
+        "routes": getattr(result, "routes", {}),
+        "routeReasons": getattr(result, "route_reasons", {}),
+        "overallRoute": getattr(result, "overall_route", "auto"),
+        "temperatures": getattr(result, "temperatures", {}),
+        "backend": result.backend,
+    }
 
 DAEMON_VERSION = "3.5.0"
 DEFAULT_PORT = 8765
@@ -338,15 +360,7 @@ def handle_client(conn, addr):
                         try:
                             engine = get_jev_engine(payload)
                             rca = engine.analyze_root_cause(telemetry)
-                            res = {
-                                "requestId": req_id,
-                                "status": "SUCCESS",
-                                "executionTimeMs": rca.latency_ms,
-                                "answers": rca.answers,
-                                "probabilities": rca.probabilities,
-                                "confidence": rca.confidence,
-                                "backend": rca.backend
-                            }
+                            res = _format_jev_daemon_response(req_id, rca)
                         except Exception as err:
                             audit_logger.error(f"JEV_ROOT_CAUSE_ANALYSIS error: {err}")
                             res = {
@@ -363,15 +377,7 @@ def handle_client(conn, addr):
                             engine = get_jev_engine(payload)
                             triage_func = getattr(engine, "triage_alarm", engine.route_alarm)
                             triage = triage_func(telemetry)
-                            res = {
-                                "requestId": req_id,
-                                "status": "SUCCESS",
-                                "executionTimeMs": triage.latency_ms,
-                                "answers": triage.answers,
-                                "probabilities": triage.probabilities,
-                                "confidence": triage.confidence,
-                                "backend": triage.backend
-                            }
+                            res = _format_jev_daemon_response(req_id, triage)
                         except Exception as err:
                             audit_logger.error(f"JEV_ALARM_TRIAGE error: {err}")
                             res = {
@@ -387,15 +393,7 @@ def handle_client(conn, addr):
                         try:
                             engine = get_jev_engine(payload)
                             diag = engine.diagnose_sensor(telemetry)
-                            res = {
-                                "requestId": req_id,
-                                "status": "SUCCESS",
-                                "executionTimeMs": diag.latency_ms,
-                                "answers": diag.answers,
-                                "probabilities": diag.probabilities,
-                                "confidence": diag.confidence,
-                                "backend": diag.backend
-                            }
+                            res = _format_jev_daemon_response(req_id, diag)
                         except Exception as err:
                             audit_logger.error(f"JEV_SENSOR_DIAGNOSIS error: {err}")
                             res = {
@@ -411,15 +409,7 @@ def handle_client(conn, addr):
                         try:
                             engine = get_jev_engine(payload)
                             rating = engine.rate_energy_meters(telemetry)
-                            res = {
-                                "requestId": req_id,
-                                "status": "SUCCESS",
-                                "executionTimeMs": rating.latency_ms,
-                                "answers": rating.answers,
-                                "probabilities": rating.probabilities,
-                                "confidence": rating.confidence,
-                                "backend": rating.backend
-                            }
+                            res = _format_jev_daemon_response(req_id, rating)
                         except Exception as err:
                             audit_logger.error(f"JEV_ENERGY_METER_RATING error: {err}")
                             res = {
@@ -436,15 +426,7 @@ def handle_client(conn, addr):
                         try:
                             engine = get_jev_engine(payload)
                             rating = engine.rate_utility(utility_type, telemetry)
-                            res = {
-                                "requestId": req_id,
-                                "status": "SUCCESS",
-                                "executionTimeMs": rating.latency_ms,
-                                "answers": rating.answers,
-                                "probabilities": rating.probabilities,
-                                "confidence": rating.confidence,
-                                "backend": rating.backend
-                            }
+                            res = _format_jev_daemon_response(req_id, rating)
                         except Exception as err:
                             audit_logger.error(f"JEV_MULTI_UTILITY_RATING error: {err}")
                             res = {
@@ -453,6 +435,22 @@ def handle_client(conn, addr):
                                 "error": str(err),
                                 "executionTimeMs": round((time.time() - t0) * 1000, 2)
                             }
+
+                    elif cmd == "JEV_CALIBRATION_FEEDBACK":
+                        try:
+                            from jev_decision import get_calibration_memory
+                            mem = get_calibration_memory()
+                            updated = mem.record_feedback(
+                                model_name=str(payload.get("model_name") or "default"),
+                                field_name=str(payload.get("field_name") or "primary_root_cause"),
+                                confirmed_label=str(payload.get("confirmed_label") or ""),
+                                predicted_probs=payload.get("predicted_probs"),
+                                context_summary=str(payload.get("context_summary") or ""),
+                                asset_hint=str(payload.get("asset_hint") or ""),
+                            )
+                            res = {"requestId": req_id, "status": "SUCCESS", **updated}
+                        except Exception as err:
+                            res = {"requestId": req_id, "status": "ERROR", "error": str(err)}
 
                     elif cmd == "JEV_RANK_METERS_BATCH":
                         contexts = payload.get("contexts", [])

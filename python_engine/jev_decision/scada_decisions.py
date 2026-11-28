@@ -16,27 +16,53 @@ class ScadaDecisions:
     # 1. Alarm Classification & Priority Routing (ISA-18.2)
     ALARM_ROUTING = DecisionSchema({
         "severity": DecisionField(
-            description="Alarm severity level based on safety threshold",
-            choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "NORMAL"]
+            description="Alarm severity level based on ISA-18.2 safety threshold",
+            field_type="score",
+            choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "NORMAL"],
+            criteria={
+                "CRITICAL": "Safety trip hazard, relief threshold exceeded, or acute physical damage risk",
+                "HIGH": "Active process fault or abnormal trip requiring prompt operator response",
+                "MEDIUM": "Degraded operation or sustained drift needing scheduled corrective work",
+                "LOW": "Early advisory deviation within recoverable operating limits",
+                "NORMAL": "All monitored tags healthy within nominal steady-state limits",
+            },
         ),
         "target_subsystem": DecisionField(
             description="Affected plant subsystem",
-            choices=["POWER_GRID", "COOLING_LOOP", "COMPRESSOR_STAGE", "REACTOR_VESSEL", "EXHAUST_VENT", "HYDRAULIC_UNIT"]
+            choices=["POWER_GRID", "COOLING_LOOP", "COMPRESSOR_STAGE", "REACTOR_VESSEL", "EXHAUST_VENT", "HYDRAULIC_UNIT"],
+            criteria={
+                "POWER_GRID": "Main incomer, transformer, MCC switchgear, bus voltage/current or power quality",
+                "COOLING_LOOP": "Centrifugal pumps, chillers, cooling water headers, flow or exchanger temperature",
+                "COMPRESSOR_STAGE": "Compressed air headers, receivers, discharge pressure or compressor skid",
+                "REACTOR_VESSEL": "Process vessel/boiler temperature, pressure or exothermic reaction control",
+                "EXHAUST_VENT": "AHU ventilation, extraction fans, damper airflow or scrubber ducting",
+                "HYDRAULIC_UNIT": "High-pressure hydraulic power pack, actuator oil temperature or line pressure",
+            },
         ),
         "immediate_action": DecisionField(
-            description="Automated safety action to trigger immediately",
-            choices=["EMERGENCY_SHUTDOWN", "RELIEF_VALVE_OPEN", "REDUCE_LOAD_50", "START_BACKUP_PUMP", "LOG_AND_MONITOR", "NO_ACTION"]
+            description="Automated safety action matching the diagnosed severity and subsystem",
+            stage=2,
+            choices=["EMERGENCY_SHUTDOWN", "RELIEF_VALVE_OPEN", "REDUCE_LOAD_50", "START_BACKUP_PUMP", "LOG_AND_MONITOR", "NO_ACTION"],
+            criteria={
+                "EMERGENCY_SHUTDOWN": "Execute ESD trip immediately due to critical mechanical/thermal/electrical hazard",
+                "RELIEF_VALVE_OPEN": "Vent excess downstream or vessel overpressure via relief bypass",
+                "REDUCE_LOAD_50": "Shed load or derate demand to stabilize motor current or thermal excursion",
+                "START_BACKUP_PUMP": "Transfer duty to redundant standby skid while isolating primary pump",
+                "LOG_AND_MONITOR": "Keep asset running, log event trend, and inspect on next check",
+                "NO_ACTION": "Readings nominal; no corrective intervention needed",
+            },
         ),
         "operator_notification": DecisionField(
             description="Urgency of human operator escalation",
-            choices=["CALL_CONTROL_ROOM", "PAGE_ENGINEER", "DASHBOARD_BANNER", "SILENT_LOG"]
+            stage=2,
+            choices=["CALL_CONTROL_ROOM", "PAGE_ENGINEER", "DASHBOARD_BANNER", "SILENT_LOG"],
         )
     })
 
     # 2. Root Cause Analysis (RCA) & Alarm Avalanche Triage
     ROOT_CAUSE_ANALYSIS = DecisionSchema({
         "primary_root_cause": DecisionField(
-            description="The initiating physical or electrical root cause failure",
+            description="The initiating physical, electrical, or instrumentation root cause failure",
             choices=[
                 "SUCTION_STARVATION_CAVITATION",
                 "MECHANICAL_BEARING_SEIZURE",
@@ -46,17 +72,32 @@ class ScadaDecisions:
                 "SENSOR_TRANSMITTER_FAILURE",
                 "POWER_SUPPLY_SAG_SURGE",
                 "OPERATOR_MANUAL_VALVE_ERROR",
-                # Non-pump causes (energy, HVAC, controls) so other assets are not forced into pump answers
                 "ELECTRICAL_PHASE_IMBALANCE_OR_LOW_POWER_FACTOR",
                 "HVAC_AIRFLOW_OR_FILTER_BLOCKAGE",
                 "CHILLER_REFRIGERANT_OR_COMPRESSOR_FAULT",
                 "PLC_OR_NETWORK_COMMUNICATION_LOSS",
                 "SETPOINT_OR_CONTROL_LOGIC_ERROR",
                 "NORMAL_TRANSIENT_DYNAMICS"
-            ]
+            ],
+            criteria={
+                "SUCTION_STARVATION_CAVITATION": "Low pump inlet/suction pressure paired with vibration spike and flow collapse",
+                "MECHANICAL_BEARING_SEIZURE": "Severe bearing vibration and temperature rise with normal suction pressure and flow",
+                "ELECTRICAL_MOTOR_OVERLOAD": "Motor overcurrent trip, locked rotor amps, or thermal overload relay trip",
+                "DISCHARGE_LINE_BLOCKAGE": "High discharge pressure spike with low/zero flow against closed outlet valve",
+                "THERMAL_RUNAWAY_EXCURSION": "Uncontrolled temperature climb exceeding heat removal capacity",
+                "SENSOR_TRANSMITTER_FAILURE": "Single isolated transmitter fault/bad quality contradicting corroborating tags",
+                "POWER_SUPPLY_SAG_SURGE": "Utility bus undervoltage sag, swell, or transient supply trip",
+                "OPERATOR_MANUAL_VALVE_ERROR": "Flow path isolated or throttled due to manual valve position mismatch",
+                "ELECTRICAL_PHASE_IMBALANCE_OR_LOW_POWER_FACTOR": "Unbalanced phase currents/voltages or degraded kVAR/power factor",
+                "HVAC_AIRFLOW_OR_FILTER_BLOCKAGE": "High fan/filter differential pressure with reduced AHU supply airflow",
+                "CHILLER_REFRIGERANT_OR_COMPRESSOR_FAULT": "High chiller approach temp, compressor fault, or low refrigerant charge",
+                "PLC_OR_NETWORK_COMMUNICATION_LOSS": "Modbus/OPC-UA polling timeout, stale timestamps, or BAD comm quality",
+                "SETPOINT_OR_CONTROL_LOGIC_ERROR": "Loop hunting, saturated PID output, or incorrect PLC setpoint/interlock state",
+                "NORMAL_TRANSIENT_DYNAMICS": "Expected startup/changeover transient within normal engineering envelopes",
+            },
         ),
         "initiating_event": DecisionField(
-            description="Which event in the alarm cascade was the actual first cause",
+            description="Which event in the alarm cascade occurred first",
             choices=[
                 "PRESSURE_DROP_INLET",
                 "CURRENT_OVERLOAD_MOTOR",
@@ -67,14 +108,33 @@ class ScadaDecisions:
                 "ENERGY_DEMAND_SPIKE",
                 "AIRFLOW_OR_DIFFERENTIAL_PRESSURE_DROP",
                 "COMMUNICATION_TIMEOUT_BAD_QUALITY"
-            ]
+            ],
+            criteria={
+                "PRESSURE_DROP_INLET": "Suction/inlet header pressure fell below cavitation NPSHr threshold first",
+                "CURRENT_OVERLOAD_MOTOR": "Motor phase current exceeded FLA/trip curve first",
+                "VIBRATION_SPIKE_STAGE": "Radial/axial RMS vibration crossed alarm/trip threshold first",
+                "TEMPERATURE_LIMIT_EXCEEDED": "Process, winding, or bearing temperature crossed high limit first",
+                "VALVE_FEEDBACK_FAULT": "Actuator position feedback disagreed with open/close command",
+                "FLOW_RATE_ZERO_DROP": "Primary mass or volumetric flow dropped sharply toward zero",
+                "ENERGY_DEMAND_SPIKE": "Electrical kW/kVA demand surged abnormally above baseline",
+                "AIRFLOW_OR_DIFFERENTIAL_PRESSURE_DROP": "Duct static pressure or filter DP indicated airflow starvation",
+                "COMMUNICATION_TIMEOUT_BAD_QUALITY": "PLC/RTU telemetry packet timeout or communication link quality loss",
+            },
         ),
         "severity_badge": DecisionField(
             description="Overall plant risk severity badge",
-            choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+            field_type="score",
+            choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"],
+            criteria={
+                "CRITICAL": "Equipment trip, safety hazard, or imminent mechanical/electrical damage",
+                "HIGH": "Active fault impairing production that requires immediate operator action",
+                "MEDIUM": "Localized abnormality with backup margin; schedule corrective maintenance",
+                "LOW": "Minor advisory or normal steady-state transient",
+            },
         ),
         "immediate_rec_safety_action": DecisionField(
-            description="Specific physical action operator or PLC interlock must take right now",
+            description="Best physical action for the Stage-1 root cause right now",
+            stage=2,
             choices=[
                 "TRIP_MAIN_CIRCUIT_BREAKER",
                 "OPEN_SUCTION_LINE_VALVE",
@@ -87,10 +147,24 @@ class ScadaDecisions:
                 "SHED_NON_CRITICAL_LOAD",
                 "CHECK_PLC_AND_NETWORK_LINK",
                 "DISPATCH_HVAC_TECHNICIAN"
-            ]
+            ],
+            criteria={
+                "TRIP_MAIN_CIRCUIT_BREAKER": "Isolate electrical power for motor overload, short circuit, or phase fault",
+                "OPEN_SUCTION_LINE_VALVE": "Restore pump suction flow / clear suction strainer for cavitation starvation",
+                "OPEN_PRESSURE_RELIEF_VALVE": "Relieve excessive discharge blockage or vessel overpressure",
+                "SWITCH_TO_BACKUP_SKID": "Fail over to standby skid to maintain process flow during mechanical/bearing failure",
+                "ACTIVATE_COOLING_BOOST": "Increase cooling water/chiller capacity to arrest thermal excursion",
+                "ISOLATE_FEED_STREAM": "Close feed isolation valve during runaway or downstream containment risk",
+                "RESET_TRIP_LATCH_AND_MONITOR": "No physical fault present; reset latched trip/verify sensor quality",
+                "DISPATCH_ELECTRICIAN": "Inspect MCC starter, CT/PT wiring, power factor bank, or power supply",
+                "SHED_NON_CRITICAL_LOAD": "Reduce peak electrical demand during energy/tariff excursion",
+                "CHECK_PLC_AND_NETWORK_LINK": "Verify Modbus/OPC-UA gateway, PLC ethernet link, or fieldbus wiring",
+                "DISPATCH_HVAC_TECHNICIAN": "Inspect AHU filters, chilled water coil, belts, or refrigerant charge",
+            },
         ),
         "subsystem_target": DecisionField(
             description="Exact plant zone or skid to dispatch response team to",
+            stage=2,
             choices=[
                 "PUMP_SKID_PRIMARY",
                 "BOILER_STEAM_HEADER",
@@ -104,7 +178,8 @@ class ScadaDecisions:
             ]
         ),
         "secondary_damage_risk": DecisionField(
-            description="Risk of collateral asset damage if not contained within 60s",
+            description="Collateral asset damage risk within 60s if uncontained",
+            stage=2,
             choices=[
                 "IMPELLER_CAVITATION_EROSION",
                 "STATOR_WINDING_BURNOUT",
@@ -121,16 +196,35 @@ class ScadaDecisions:
     SENSOR_DIAGNOSIS = DecisionSchema({
         "signal_health": DecisionField(
             description="Integrity of sensor electrical signal",
-            choices=["VALID", "SPIKE_TRANSIENT", "DRIFT_DEGRADATION", "OPEN_CIRCUIT", "STUCK_VALUE"]
+            choices=["VALID", "SPIKE_TRANSIENT", "DRIFT_DEGRADATION", "OPEN_CIRCUIT", "STUCK_VALUE"],
+            criteria={
+                "VALID": "Live sensor tracking process dynamics cleanly within expected range and noise band",
+                "SPIKE_TRANSIENT": "Short impulsive EMI/outlier spike inconsistent with physical inertia",
+                "DRIFT_DEGRADATION": "Gradual zero/span bias diverging from redundant process measurements",
+                "OPEN_CIRCUIT": "0 mA / NaN / out-of-range rail indicating broken loop or disconnected wire",
+                "STUCK_VALUE": "Flat-lined constant reading despite active pump/valve state transitions",
+            },
         ),
         "physical_state": DecisionField(
             description="Underlying process state assessment",
-            choices=["STABLE_OPERATION", "OVER_PRESSURE", "THERMAL_RUNAWAY", "CAVITATION", "VIBRATION_FATIGUE"]
+            choices=["STABLE_OPERATION", "OVER_PRESSURE", "THERMAL_RUNAWAY", "CAVITATION", "VIBRATION_FATIGUE"],
+            criteria={
+                "STABLE_OPERATION": "Actual physical process is steady and healthy",
+                "OVER_PRESSURE": "Sustained elevated line/vessel pressure near or above high limit",
+                "THERMAL_RUNAWAY": "Rising process/winding temperature exceeding safe limit",
+                "CAVITATION": "Low suction pressure with turbulent flow/vibration fluctuations",
+                "VIBRATION_FATIGUE": "Elevated mechanical vibration spectrum indicating wear or unbalance",
+            },
         ),
         "calibration_needed": DecisionField(
-            description="Whether the field transmitter requires zero/span recalibration",
+            description="Whether the field transmitter requires zero/span recalibration or loop repair",
             field_type="boolean",
-            choices=["true", "false"]
+            stage=2,
+            choices=["true", "false"],
+            criteria={
+                "true": "Signal health indicates drift, stuck reading, or open circuit needing calibration/check",
+                "false": "Sensor signal accurately reflects true physical process state",
+            },
         )
     })
 
@@ -138,14 +232,17 @@ class ScadaDecisions:
     MAINTENANCE_ROUTING = DecisionSchema({
         "wear_status": DecisionField(
             description="Estimated mechanical/thermal wear stage",
+            field_type="score",
             choices=["OPTIMAL", "EARLY_WEAR", "MODERATE_WEAR", "CRITICAL_FAILURE_IMMINENT"]
         ),
         "maintenance_window": DecisionField(
             description="Recommended servicing timeframe",
+            stage=2,
             choices=["IMMEDIATE_STOP", "NEXT_SHIFT", "WEEKLY_SHUTDOWN", "MONTHLY_OVERHAUL", "RUN_TO_FAILURE"]
         ),
         "part_dispatch": DecisionField(
             description="Spare parts requirement",
+            stage=2,
             choices=["BEARING_KIT", "SEAL_PACK", "IMPELLER_ASSY", "LUBRICANT_TOPUP", "NONE"]
         )
     })
@@ -160,7 +257,14 @@ class ScadaDecisions:
                 "LOW_LOAD_OFF_PEAK_EFFICIENCY",
                 "PEAK_TARIFF_EXCURSION",
                 "UNBALANCED_PHASE_DISTRIBUTION"
-            ]
+            ],
+            criteria={
+                "NORMAL_PRODUCTION_BASELOAD": "Total daily kWh tracks scheduled production shift load cleanly",
+                "HIGH_CONSUMER_ANOMALOUS_SURGE": "Abnormal kWh surge above baseline not justified by output",
+                "LOW_LOAD_OFF_PEAK_EFFICIENCY": "Low total draw consistent with partial production or eco mode",
+                "PEAK_TARIFF_EXCURSION": "Heavy demand concentrated inside peak utility tariff hours",
+                "UNBALANCED_PHASE_DISTRIBUTION": "Significant L1/L2/L3 load asymmetry or poor power factor",
+            },
         ),
         "primary_energy_hog": DecisionField(
             description="Leading energy consumer dominating the daily kWh consumption",
@@ -173,7 +277,8 @@ class ScadaDecisions:
             ]
         ),
         "high_consumer_status": DecisionField(
-            description="Operational audit rating of the top 5 highest consumers",
+            description="Operational audit rating of the top highest energy consumers",
+            stage=2,
             choices=[
                 "ENERGY_WITHIN_PRODUCTION_BUDGET",
                 "ANOMALOUS_HEAT_LOSS_OR_LEAKAGE",
@@ -182,7 +287,8 @@ class ScadaDecisions:
             ]
         ),
         "low_consumer_status": DecisionField(
-            description="Integrity and state rating of the 5 lowest consumption meters",
+            description="Integrity and state rating of the lowest consumption meters",
+            stage=2,
             choices=[
                 "LEGITIMATE_STANDBY_AUXILIARY",
                 "SUSPECTED_CT_PT_WIRING_DISCONNECT",
@@ -192,6 +298,7 @@ class ScadaDecisions:
         ),
         "recommended_energy_action": DecisionField(
             description="Actionable directive for plant energy manager / SCADA interlock",
+            stage=2,
             choices=[
                 "OPTIMIZE_CHILLER_CHILLED_WATER_SETPOINT",
                 "PERFORM_COMPRESSED_AIR_LEAK_SURVEY",
@@ -243,7 +350,9 @@ class ScadaDecisions:
             ]
         ),
         "efficiency_health_grade": DecisionField(
-            description="Asset health grade: Green (optimal), Amber (investigate), Red (urgent loss/fault)",
+            description="Asset health grade: Grade A (optimal) to Grade D (urgent fault)",
+            field_type="score",
+            stage=2,
             choices=[
                 "GRADE_A_EXCELLENT_EFFICIENCY",
                 "GRADE_B_MINOR_EFFICIENCY_LOSS",
@@ -253,6 +362,7 @@ class ScadaDecisions:
         ),
         "recommended_utility_action": DecisionField(
             description="Specific physical maintenance or operational adjustment for the plant engineer",
+            stage=2,
             choices=[
                 "REPAIR_FLOAT_VALVE_COOLING_TOWER",
                 "INSPECT_UNDERGROUND_LINE_FOR_BURST",

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import type {
   TASCGridProps,
   TASCGridColumn,
@@ -22,7 +22,7 @@ import {
   RotateCw,
 } from 'lucide-react';
 
-export const TASCGrid: React.FC<TASCGridProps> = ({
+const TASCGridComponent: React.FC<TASCGridProps> = ({
   tabs,
   activeTabId: controlledTabId,
   onTabChange,
@@ -97,6 +97,25 @@ export const TASCGrid: React.FC<TASCGridProps> = ({
   const [sortField, setSortField] = useState<string | null>(null);
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
 
+  const isMountedRef = useRef<boolean>(true);
+  const activeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    setPageSize(effectivePageSize);
+  }, [effectivePageSize]);
+
+  useEffect(() => {
+    setIsStreaming(effectivePollInterval > 0);
+  }, [effectivePollInterval]);
+
   // Reset pagination when active tab or table changes
   useEffect(() => {
     setCurrentPage(1);
@@ -110,15 +129,21 @@ export const TASCGrid: React.FC<TASCGridProps> = ({
   };
 
   // Fetch real data from SQL backend
+  const effectiveDataSourceId = activeTabConfig?.dataSourceId || dataSourceId;
   const fetchData = useCallback(async () => {
+    activeAbortRef.current?.abort();
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
     try {
       setError(null);
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           database: effectiveDatabase,
-          dataSourceId: activeTabConfig?.dataSourceId || dataSourceId,
+          dataSourceId: effectiveDataSourceId,
           table: effectiveTable,
           schema: effectiveSchema,
           customQuery: effectiveCustomQuery || undefined,
@@ -135,6 +160,8 @@ export const TASCGrid: React.FC<TASCGridProps> = ({
       }
 
       const json = await res.json();
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
       setData(json.data || []);
       setTotalCount(json.totalCount || json.data?.length || 0);
       setLatencyMs(json.latencyMs || null);
@@ -146,12 +173,15 @@ export const TASCGrid: React.FC<TASCGridProps> = ({
         setInferredColumns(Object.keys(json.data[0]));
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError' || !isMountedRef.current) return;
       setError(err.message || 'Failed to query SQL Server');
       setData([]);
     } finally {
-      setIsLoading(false);
+      if (isMountedRef.current && !controller.signal.aborted) {
+        setIsLoading(false);
+      }
     }
-  }, [endpoint, effectiveDatabase, effectiveTable, effectiveSchema, effectiveCustomQuery, currentPage, pageSize, sortField, sortDirection]);
+  }, [endpoint, effectiveDatabase, effectiveDataSourceId, effectiveTable, effectiveSchema, effectiveCustomQuery, currentPage, pageSize, sortField, sortDirection]);
 
   // Initial Load & Polling Loop
   useEffect(() => {
@@ -268,6 +298,7 @@ export const TASCGrid: React.FC<TASCGridProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // Pagination Calculations
@@ -659,3 +690,5 @@ export const TASCGrid: React.FC<TASCGridProps> = ({
     </div>
   );
 };
+
+export const TASCGrid = React.memo(TASCGridComponent);

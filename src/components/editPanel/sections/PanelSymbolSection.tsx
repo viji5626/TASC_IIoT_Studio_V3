@@ -1,23 +1,19 @@
 import React from 'react';
-import { PanelType } from '../../../types';
-import { SegmentThresholdsEditor } from './SegmentThresholdsEditor';
+import { parseSpeedToSeconds } from '../../../utils/iconAnimator';
 
 interface PanelSymbolSectionProps {
   formData: any;
   setFormData: React.Dispatch<React.SetStateAction<any>>;
   handleChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => void;
-  handleLowThresholdChange: (newLow: number) => void;
-  handleHighThresholdChange: (newHigh: number) => void;
-  setPickingColorFor: (target: string | null) => void;
+  handleLowThresholdChange?: (newLow: number) => void;
+  handleHighThresholdChange?: (newHigh: number) => void;
+  setPickingColorFor?: (target: string | null) => void;
 }
 
 export const PanelSymbolSection: React.FC<PanelSymbolSectionProps> = ({
   formData,
   setFormData,
-  handleChange,
-  handleLowThresholdChange,
-  handleHighThresholdChange,
-  setPickingColorFor
+  handleChange
 }) => {
   if (!formData.symbolId) {
     return null;
@@ -28,20 +24,16 @@ export const PanelSymbolSection: React.FC<PanelSymbolSectionProps> = ({
       <div className="flex items-center justify-between">
         <label className="text-xs text-sky-400 font-bold uppercase tracking-wider flex items-center space-x-2">
           <i className="fas fa-industry text-xs text-sky-400"></i>
-          <span>Industrial Symbol Alarming & State Colors</span>
+          <span>Industrial Symbol Behavior &amp; Animation</span>
         </label>
         <span className="text-[10px] text-sky-300 bg-sky-500/10 px-2 py-0.5 rounded font-mono border border-sky-500/20">
-          TASC Symbol Library
+          {formData.symbolId}
         </span>
       </div>
 
-      <p className="text-[11px] text-slate-400 leading-relaxed">
-        Configure level indicator thresholds, low/high alarms, and digital ON/OFF state color behavior for this industrial equipment symbol.
-      </p>
-
-      {/* Symbol State Color & Fill Mode */}
+      {/* Symbol Behavior Mode */}
       <div>
-        <label className="text-xs text-slate-300 font-bold block mb-1">Symbol State Color & Fill Mode</label>
+        <label className="text-xs text-slate-300 font-bold block mb-1">Symbol Behavior Mode</label>
         <select
           name="symbolAnimType"
           value={formData.symbolAnimType || 'none'}
@@ -49,13 +41,19 @@ export const PanelSymbolSection: React.FC<PanelSymbolSectionProps> = ({
           className="w-full bg-slate-900 border border-slate-700 text-white rounded-lg p-2 text-xs outline-none focus:border-sky-500 font-semibold"
         >
           <option value="none">Static Display (Default)</option>
-          <option value="digital_on_off">Digital ON/OFF State Color (Valves, Cutoff, Solenoids)</option>
-          <option value="analog_level">Analog Level Fill &amp; Sight Glass (Tanks, Silos, Vessels)</option>
+          <option value="rotating_machinery">Rotating Equipment (Pumps, Fans, Mixers, Impellers)</option>
+          <option value="digital_on_off">Digital ON/OFF State Color (Valves, Solenoids, Motors)</option>
+          <option value="analog_level">Analog Level Fill &amp; Sight Glass (Tanks, Silos, Control Valves)</option>
         </select>
+        {formData.symbolAnimType === 'analog_level' && (
+          <p className="text-[10px] text-amber-300/90 mt-1.5">
+            Configure level threshold limits, zone colors &amp; inbuilt alarms under the <strong>Alarms &amp; Watchdog</strong> tab.
+          </p>
+        )}
       </div>
 
-      {/* Digital ON/OFF State Config */}
-      {formData.symbolAnimType === 'digital_on_off' && (
+      {/* Rotation / Impeller Controls */}
+      {(formData.symbolAnimType === 'rotating_machinery' || formData.symbolAnimType === 'digital_on_off') && (
         <div className="space-y-3 pt-2 border-t border-slate-800">
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -108,127 +106,51 @@ export const PanelSymbolSection: React.FC<PanelSymbolSectionProps> = ({
               </div>
             </div>
           </div>
-        </div>
-      )}
 
-      {/* Analog Level & Alarm Config with Interlocked Limits */}
-      {formData.symbolAnimType === 'analog_level' && (
-        <div className="space-y-4 pt-3 border-t border-slate-800">
-          <SegmentThresholdsEditor
-            formData={formData}
-            setFormData={setFormData}
-            setPickingColorFor={setPickingColorFor}
-            title="Symbol Segment Thresholds & Colors"
-            allowMinMax={true}
-          />
-
-            {/* Inbuilt Alarm Triggers */}
-            <div className="space-y-3 bg-[#161616] p-4 rounded-xl border border-amber-500/30 mt-4">
-              <div className="flex items-center justify-between">
-                <label className="text-xs text-amber-400 font-bold uppercase tracking-wider flex items-center space-x-2">
-                  <i className="fas fa-bell text-xs text-amber-400 animate-pulse"></i>
-                  <span>Inbuilt Alarm Triggers</span>
-                </label>
-                <span className="text-[10px] text-amber-300 bg-amber-500/10 px-2 py-0.5 rounded font-mono border border-amber-500/20">Selectable Tick Marks</span>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            <div className="flex items-center space-x-4 text-xs">
+              <label className="flex items-center space-x-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={formData.rotateOn !== false}
+                  onChange={(e) => setFormData((prev: any) => ({ ...prev, rotateOn: e.target.checked }))}
+                  className="w-3.5 h-3.5 accent-sky-500 rounded cursor-pointer"
+                />
+                <span className="text-slate-200 font-medium">Spin on RUN</span>
+              </label>
+              <label className="flex items-center space-x-1.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={!!formData.rotateOff}
+                  onChange={(e) => setFormData((prev: any) => ({ ...prev, rotateOff: e.target.checked }))}
+                  className="w-3.5 h-3.5 accent-sky-500 rounded cursor-pointer"
+                />
+                <span className="text-slate-400 font-medium">Spin on STOP</span>
+              </label>
+            </div>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] text-slate-400">
+                <span>Rotation Cycle Speed:</span>
+                <span className="font-mono text-sky-300 font-bold">
+                  {parseSpeedToSeconds(formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5).toFixed(1)}s
+                </span>
               </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Select tick marks to enable alarms for Low, Mid, or High zones. When triggered, a live pop-up alert displays on screen and mobile devices generate a 5-second vibration haptic.
-              </p>
-
-              <div className="space-y-2.5 pt-1">
-                {/* Low Alarm Checkbox */}
-                <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-lg border transition-all gap-2 ${
-                  formData.enableLowAlarm 
-                    ? 'bg-emerald-950/30 border-emerald-500/50 shadow-sm' 
-                    : 'bg-gray-900/60 border-gray-800'
-                }`}>
-                  <label className="flex items-center space-x-3 cursor-pointer select-none shrink-0">
-                    <input
-                      type="checkbox"
-                      name="enableLowAlarm"
-                      checked={!!formData.enableLowAlarm}
-                      onChange={handleChange}
-                      className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
-                    />
-                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: formData.firstColor || '#10b981' }}></span>
-                    <div className="flex flex-col">
-                      <span className="text-xs font-bold text-gray-200">Low Zone Alarm Tick</span>
-                      <span className="text-[10px] text-gray-400 font-mono">(Val ≤ {formData.lowThreshold ?? 33})</span>
-                    </div>
-                  </label>
-                  <input
-                    type="text"
-                    name="lowAlarmMsg"
-                    value={formData.lowAlarmMsg ?? ''}
-                    onChange={handleChange}
-                    placeholder="Low Zone Warning"
-                    className="bg-gray-950 text-emerald-400 font-mono text-xs px-2.5 py-1.5 rounded border border-gray-800 outline-none w-full sm:w-48 focus:border-emerald-500"
-                  />
-                </div>
-
-                {/* Mid Alarm Checkbox */}
-                <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-lg border transition-all gap-2 ${
-                  formData.enableMidAlarm 
-                    ? 'bg-amber-950/30 border-amber-500/50 shadow-sm' 
-                    : 'bg-gray-900/60 border-gray-800'
-                }`}>
-                  <label className="flex items-center space-x-3 cursor-pointer select-none shrink-0">
-                    <input
-                      type="checkbox"
-                      name="enableMidAlarm"
-                      checked={!!formData.enableMidAlarm}
-                      onChange={handleChange}
-                      className="w-4 h-4 accent-amber-500 rounded cursor-pointer"
-                    />
-                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: formData.secondColor || '#f59e0b' }}></span>
-                    <div className="flex flex-col">
-                      <span className="text-xs font-bold text-gray-200">Mid Zone Alarm Tick</span>
-                      <span className="text-[10px] text-gray-400 font-mono">({formData.lowThreshold ?? 33} &lt; Val ≤ {formData.highThreshold ?? 66})</span>
-                    </div>
-                  </label>
-                  <input
-                    type="text"
-                    name="midAlarmMsg"
-                    value={formData.midAlarmMsg ?? ''}
-                    onChange={handleChange}
-                    placeholder="Mid Zone Warning"
-                    className="bg-gray-950 text-amber-400 font-mono text-xs px-2.5 py-1.5 rounded border border-gray-800 outline-none w-full sm:w-48 focus:border-amber-500"
-                  />
-                </div>
-
-                {/* High Alarm Checkbox */}
-                <div className={`flex flex-col sm:flex-row sm:items-center justify-between p-3 rounded-lg border transition-all gap-2 ${
-                  formData.enableHighAlarm 
-                    ? 'bg-rose-950/30 border-rose-500/50 shadow-sm' 
-                    : 'bg-gray-900/60 border-gray-800'
-                }`}>
-                  <label className="flex items-center space-x-3 cursor-pointer select-none shrink-0">
-                    <input
-                      type="checkbox"
-                      name="enableHighAlarm"
-                      checked={!!formData.enableHighAlarm}
-                      onChange={handleChange}
-                      className="w-4 h-4 accent-rose-500 rounded cursor-pointer"
-                    />
-                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: formData.thirdColor || '#ef4444' }}></span>
-                    <div className="flex flex-col">
-                      <span className="text-xs font-bold text-gray-200">High Zone Alarm Tick</span>
-                      <span className="text-[10px] text-gray-400 font-mono">(Val &gt; {formData.highThreshold ?? 66})</span>
-                    </div>
-                  </label>
-                  <input
-                    type="text"
-                    name="highAlarmMsg"
-                    value={formData.highAlarmMsg ?? ''}
-                    onChange={handleChange}
-                    placeholder="High Critical Alarm"
-                    className="bg-gray-950 text-rose-400 font-mono text-xs px-2.5 py-1.5 rounded border border-gray-800 outline-none w-full sm:w-48 focus:border-rose-500"
-                  />
-                </div>
-              </div>
+              <input
+                type="range"
+                min="0.2"
+                max="6.0"
+                step="0.1"
+                value={parseSpeedToSeconds(formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5)}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value) || 1.5;
+                  setFormData((prev: any) => ({ ...prev, animSpeedOn: val, iconAnimSpeed: val }));
+                }}
+                className="w-full accent-sky-400 cursor-pointer h-1.5 bg-slate-800 rounded appearance-none"
+              />
             </div>
           </div>
-        )}
-      </div>
-    );
+        </div>
+      )}
+    </div>
+  );
 };

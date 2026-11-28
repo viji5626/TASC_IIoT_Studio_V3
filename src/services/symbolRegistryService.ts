@@ -65,6 +65,10 @@ class SymbolRegistryService {
    */
   public registerSymbols(symbols: SymbolMetadata[]): void {
     for (const sym of symbols) {
+      if (!sym?.id || !sym.svgContent?.includes('<svg')) continue;
+      if (this.symbolsMap.has(sym.id) && this.symbolsMap.get(sym.id) !== sym) {
+        console.warn(`[SymbolRegistry] Duplicate symbol ID overridden: ${sym.id}`);
+      }
       this.symbolsMap.set(sym.id, sym);
       if (sym.legacyId) {
         this.symbolsMap.set(sym.legacyId, sym);
@@ -290,9 +294,10 @@ class SymbolRegistryService {
       }
     }
 
+    const recentOrder = recents ? this.getRecentIds() : null;
     const all = this.getAllSymbols();
 
-    return all.filter(sym => {
+    const filtered = all.filter(sym => {
       if (candidateIds !== null && !candidateIds.has(sym.id)) return false;
       if (favorites && !favorites.has(sym.id)) return false;
       if (recents && !recents.has(sym.id)) return false;
@@ -305,6 +310,33 @@ class SymbolRegistryService {
 
       return true;
     });
+
+    if (recentOrder && recentOrder.length > 0) {
+      const rankMap = new Map(recentOrder.map((id, i) => [id, i]));
+      filtered.sort((a, b) => (rankMap.get(a.id) ?? 9999) - (rankMap.get(b.id) ?? 9999));
+    }
+
+    return filtered;
+  }
+
+  /**
+   * Get most common tags across a subset (or full library) for filter chips.
+   */
+  public getTopTags(limit = 16, symbolsSubset?: SymbolMetadata[]): Array<{ tag: string; count: number }> {
+    const counts = new Map<string, number>();
+    const source = symbolsSubset || this.getAllSymbols();
+    const skip = new Set(['legacy', 'factory30']);
+    for (const sym of source) {
+      for (const rawTag of sym.tags || []) {
+        const t = rawTag.toLowerCase().trim();
+        if (!t || skip.has(t) || t.length < 2) continue;
+        counts.set(t, (counts.get(t) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
+      .slice(0, limit);
   }
 
   /**

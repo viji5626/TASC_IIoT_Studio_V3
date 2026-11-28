@@ -255,6 +255,10 @@ export class NetbirdWasmClient {
 
     const pingCheck = async () => {
       if (this.state !== 'connected') return;
+      // Avoid Mixed Content errors when hosted over HTTPS against an HTTP gateway IP
+      if (typeof window !== 'undefined' && window.location?.protocol === 'https:') {
+        return;
+      }
       const start = performance.now();
       try {
         // Lightweight gateway health probe (or head request)

@@ -11,7 +11,7 @@ interface FleetClientCardProps {
   allConnections?: MqttConnection[];
 }
 
-export const FleetClientCard: React.FC<FleetClientCardProps> = ({
+const FleetClientCardComponent: React.FC<FleetClientCardProps> = ({
   panel,
   latestValues = {},
   brokerStatusMap = {},
@@ -65,7 +65,7 @@ export const FleetClientCard: React.FC<FleetClientCardProps> = ({
   return (
     <div
       onClick={handleCardClick}
-      className={`w-full h-full p-4 flex flex-col justify-between rounded-2xl bg-gradient-to-b from-slate-900/95 via-slate-900/90 to-slate-950/95 border transition-all duration-200 select-none ${
+      className={`w-full h-full p-4 flex flex-col justify-between overflow-hidden rounded-2xl bg-gradient-to-b from-slate-900/95 via-slate-900/90 to-slate-950/95 border transition-all duration-200 select-none ${
         effectiveEditMode
           ? 'border-sky-500/40 hover:border-sky-400'
           : panel.targetDashboardId
@@ -184,12 +184,15 @@ export const FleetClientCard: React.FC<FleetClientCardProps> = ({
         {panel.targetDashboardId ? (
           <div
             onClick={(e) => {
+              if (effectiveEditMode) return;
               e.stopPropagation();
               if (panel.targetDashboardId && onSelectDashboard) {
                 onSelectDashboard(panel.targetDashboardId);
               }
             }}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-sky-950/40 hover:bg-sky-600/30 hover:border-sky-400 border border-sky-500/30 text-sky-300 text-xs font-bold transition-all group cursor-pointer"
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl bg-sky-950/40 border border-sky-500/30 text-sky-300 text-xs font-bold transition-all group ${
+              effectiveEditMode ? 'opacity-80 cursor-default' : 'hover:bg-sky-600/30 hover:border-sky-400 cursor-pointer'
+            }`}
           >
             <span className="flex items-center gap-2">
               <i className="fas fa-desktop text-sky-400"></i>
@@ -206,3 +209,5 @@ export const FleetClientCard: React.FC<FleetClientCardProps> = ({
     </div>
   );
 };
+
+export const FleetClientCard = React.memo(FleetClientCardComponent);

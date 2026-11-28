@@ -267,7 +267,9 @@ export const HmiCanvasConfigInspector: React.FC<HmiCanvasConfigInspectorProps> =
               <div className="flex items-center space-x-1.5">
                 <i className="fas fa-layer-group text-amber-400 text-sm"></i>
                 <span className="font-extrabold text-amber-300 text-xs">
-                  {targetPanel?.groupName || `Group Container (${selectedPanels.length} Items)`}
+                  {selectedPanels.every(p => p.groupId && p.groupId === selectedPanels[0]?.groupId)
+                    ? (targetPanel?.groupName || `Group Container (${selectedPanels.length} Items)`)
+                    : `Multi-Selection (${selectedPanels.length} Elements)`}
                 </span>
               </div>
               <span className="text-[9px] bg-amber-500/20 text-amber-300 font-mono px-1.5 py-0.5 rounded border border-amber-500/30">
@@ -658,33 +660,12 @@ export const HmiCanvasConfigInspector: React.FC<HmiCanvasConfigInspectorProps> =
                       step="1"
                       value={targetPanel.fontSize ?? 16}
                       onChange={(e) => {
-                        const sz = parseInt(e.target.value) || 16;
+                        const sz = parseInt(e.target.value, 10) || 16;
                         onUpdatePanelProp(targetPanel.panelId, 'fontSize', sz);
-                        if (targetPanel.type === 'text_input') {
-                          onUpdatePanelProp(targetPanel.panelId, 'inputFontSize', sz);
-                        }
                       }}
                       className="w-full accent-sky-500 cursor-pointer h-1.5 bg-slate-700 rounded-lg appearance-none"
                     />
                   </div>
-
-                  {targetPanel.type === 'text_input' && (
-                    <div className="space-y-1 border-t border-slate-800/80 pt-1.5">
-                      <div className="flex justify-between text-[10px] text-slate-400">
-                        <span>Input Box Height:</span>
-                        <span className="font-mono text-amber-300">{targetPanel.inputAreaHeight ?? 42}px</span>
-                      </div>
-                      <input
-                        type="range"
-                        min="28"
-                        max="100"
-                        step="2"
-                        value={targetPanel.inputAreaHeight ?? 42}
-                        onChange={(e) => onUpdatePanelProp(targetPanel.panelId, 'inputAreaHeight', parseInt(e.target.value) || 42)}
-                        className="w-full accent-amber-500 cursor-pointer h-1.5 bg-slate-700 rounded-lg appearance-none"
-                      />
-                    </div>
-                  )}
                 </div>
               )}
             </div>
@@ -744,25 +725,27 @@ export const HmiCanvasConfigInspector: React.FC<HmiCanvasConfigInspectorProps> =
                   />
                 </div>
 
-                {/* Wrap Panel Name Toggle */}
-                <div className="flex items-center justify-between py-1 border-t border-slate-800/80">
-                  <div className="flex flex-col">
-                    <span className="text-[11px] text-slate-200 font-medium flex items-center space-x-1.5">
-                      <i className="fas fa-text-width text-amber-400 text-[10px]"></i>
-                      <span>Wrap Panel Name</span>
-                    </span>
-                    <span className="text-[9px] text-slate-400">Auto-wrap title into multiple lines</span>
+                {/* Wrap Panel Name Toggle (hidden for static_text which already exposes Wrap Text above) */}
+                {targetPanel.type !== PanelType.STATIC_TEXT && (
+                  <div className="flex items-center justify-between py-1 border-t border-slate-800/80">
+                    <div className="flex flex-col">
+                      <span className="text-[11px] text-slate-200 font-medium flex items-center space-x-1.5">
+                        <i className="fas fa-text-width text-amber-400 text-[10px]"></i>
+                        <span>Wrap Panel Name</span>
+                      </span>
+                      <span className="text-[9px] text-slate-400">Auto-wrap title into multiple lines</span>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!targetPanel.textWrap}
+                        onChange={(e) => onUpdatePanelProp(targetPanel.panelId, 'textWrap', e.target.checked)}
+                        className="sr-only peer"
+                      />
+                      <div className="w-8 h-4 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-amber-500"></div>
+                    </label>
                   </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={!!targetPanel.textWrap}
-                      onChange={(e) => onUpdatePanelProp(targetPanel.panelId, 'textWrap', e.target.checked)}
-                      className="sr-only peer"
-                    />
-                    <div className="w-8 h-4 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-amber-500"></div>
-                  </label>
-                </div>
+                )}
 
                 {/* Opacity */}
                 <div className="space-y-1">
@@ -919,20 +902,27 @@ export const HmiCanvasConfigInspector: React.FC<HmiCanvasConfigInspectorProps> =
 
                 {/* Topic / Driver Tag ID input */}
                 {targetPanel.dataSourceMode === 'driver' ? (
-                  <div>
+                  <div className="space-y-2">
                     <TagAutocompleteInput
                       name="driverTagId"
-                      label="Driver Tag ID (Modbus / Mitsubishi / Siemens / OPC-UA / Serial)"
-                      value={targetPanel.driverTagId || targetPanel.driverWriteTagId || ''}
+                      label="Read Driver Tag ID"
+                      value={targetPanel.driverTagId || ''}
                       onChange={(val) => {
                         onUpdatePanelProp(targetPanel.panelId, 'driverTagId', val);
-                        if (targetPanel.type === PanelType.SWITCH || targetPanel.type === PanelType.BUTTON || targetPanel.type === PanelType.TEXT_INPUT) {
-                          onUpdatePanelProp(targetPanel.panelId, 'driverWriteTagId', val);
-                        }
                       }}
                       appState={appState}
                       placeholder="e.g. tag_fx5s_m770, M770, D100"
                     />
+                    {[PanelType.SWITCH, PanelType.BUTTON, PanelType.TEXT_INPUT, PanelType.SLIDER, PanelType.COMBO_BOX, PanelType.RADIO_BUTTONS].includes(targetPanel.type as any) && (
+                      <TagAutocompleteInput
+                        name="driverWriteTagId"
+                        label="Write Command Driver Tag ID (optional)"
+                        value={targetPanel.driverWriteTagId || ''}
+                        onChange={(val) => onUpdatePanelProp(targetPanel.panelId, 'driverWriteTagId', val)}
+                        appState={appState}
+                        placeholder="Defaults to Read Tag if blank"
+                      />
+                    )}
                   </div>
                 ) : (
                   <div>

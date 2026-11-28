@@ -1,11 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useMemo, useRef, useLayoutEffect } from 'react';
 import { Panel } from '../types';
 import { getAnimationSpeedClass, parseSpeedToSeconds } from '../utils/iconAnimator';
 import { isPanelTripped } from '../utils/tripHelper';
 import { getPanelTelemetryStatus } from '../utils/staleHelper';
-import { getJsonValue, resolveTagValueWithBit } from '../utils/mqttHelper';
+import { resolveTagValueWithBit } from '../utils/mqttHelper';
 import { symbolRegistry } from '../services/symbolRegistryService';
 import { getResolvedZones, getZoneForValue } from '../utils/gaugeThresholds';
+import { evaluatePanelDynamics } from '../utils/dynamicsHelper';
+import { prepareSvgForRender } from '../utils/svgUtils';
 
 interface DynamicIndustrialSymbolProps {
   symbolId?: string;
@@ -16,6 +18,8 @@ interface DynamicIndustrialSymbolProps {
   activeSubPartId?: string;
 }
 
+const ROTOR_PART_REGEX = /(impeller|rotor|fan|blades|wheel|gear|screw|flywheel|turbine|pulley)/i;
+
 const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> = ({
   symbolId,
   panel,
@@ -24,61 +28,22 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
   className = "w-full h-full",
   activeSubPartId
 }) => {
+  const svgWrapperRef = useRef<HTMLDivElement | null>(null);
 
   // Trip Evaluation
   const tripResult = isPanelTripped(panel, latestValues);
   const isTripped = tripResult.isTripped;
   const tripColor = tripResult.tripColor;
 
-  const numVal = typeof liveValue === 'number' && !isNaN(liveValue) 
-    ? liveValue 
-    : (liveValue !== undefined && liveValue !== null ? parseFloat(String(liveValue)) : NaN);
-
-  const targetNumValue = isNaN(numVal) ? 0 : numVal;
-  const [displayVal, setDisplayVal] = useState<number>(targetNumValue);
-  const requestRef = useRef<number>();
-
-  useEffect(() => {
-    const startValue = displayVal;
-    const targetValue = targetNumValue;
-    
-    if (Math.abs(startValue - targetValue) < 0.01) {
-      setDisplayVal(targetValue);
-      return;
-    }
-
-    const duration = 500; // 500ms smooth transition duration
-    const startTime = performance.now();
-
-    const animate = (currentTime: number) => {
-      const elapsed = currentTime - startTime;
-      const progress = Math.min(elapsed / duration, 1);
-      const easeProgress = 1 - Math.pow(1 - progress, 3);
-      const currentValue = startValue + (targetValue - startValue) * easeProgress;
-
-      setDisplayVal(currentValue);
-
-      if (progress < 1) {
-        requestRef.current = requestAnimationFrame(animate);
-      } else {
-        setDisplayVal(targetValue);
-      }
-    };
-
-    requestRef.current = requestAnimationFrame(animate);
-
-    return () => {
-      if (requestRef.current) {
-        cancelAnimationFrame(requestRef.current);
-      }
-    };
-  }, [targetNumValue]);
+  const numVal = typeof liveValue === 'number' && !isNaN(liveValue)
+    ? liveValue
+    : (liveValue !== undefined && liveValue !== null && String(liveValue).trim() !== '' ? parseFloat(String(liveValue)) : NaN);
 
   const resolved = getResolvedZones(panel);
   const min = resolved.min;
   const max = resolved.max;
   const range = resolved.range;
-  const pct = isNaN(numVal) ? 0 : Math.max(0, Math.min(100, ((displayVal - min) / range) * 100));
+  const pct = isNaN(numVal) ? 0 : Math.max(0, Math.min(100, ((numVal - min) / range) * 100));
 
   const lowTh = resolved.thresholds[0];
   const highTh = resolved.thresholds[resolved.thresholds.length - 1];
@@ -164,173 +129,100 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
     emptyColor: string;
   }>();
 
-  // Helper to resolve dynamic sub-part styling, stacked dynamics rules, and active selection outline
+  // Helper to resolve dynamic sub-part styling via shared dynamicsHelper (all 7 rule types + static/SQL tags)
   const resolvePartStyle = (
-    partId: string, 
-    defaultFill: string, 
-    defaultStroke: string = '#0f172a', 
+    partId: string,
+    defaultFill: string,
+    defaultStroke: string = '#0f172a',
     defaultStrokeWidth: number = 1.2
   ) => {
     const sub = panel.svgSubParts?.[partId];
-    if (sub?.isHidden) return { style: { display: 'none' as const } };
-    
+    if (sub?.isHidden) return { isHidden: true, style: { display: 'none' as const } };
+
     let effectiveFill = sub?.fill || defaultFill;
     let effectiveStroke = sub?.stroke || defaultStroke;
     let effectiveStrokeWidth = sub?.strokeWidth ?? defaultStrokeWidth;
     let effectiveOpacity = sub?.opacity ?? 1;
     let isBlinking = false;
-    let blinkSpeed = 'medium';
+    let blinkSpeed: 'slow' | 'medium' | 'fast' = 'medium';
+    let isDisabled = false;
+    let hasFillOverride = Boolean(sub?.fill);
+    let hasStrokeOverride = Boolean(sub?.stroke);
+    let rotationTransform = '';
+    let isSpinning = false;
+    let spinDuration = 2;
+    let spinDirection: 'cw' | 'ccw' = 'cw';
+    let hasRotationOverride = false;
+    let motionTransform = '';
 
     // 1. Evaluate Legacy sub-part telemetry threshold if present
     if (sub?.topic || sub?.driverTagId) {
       const subTagKey = sub.driverTagId || sub.topic;
-      if (subTagKey && latestValues[subTagKey] !== undefined) {
-        const subRaw = latestValues[subTagKey].val;
-        const subNum = typeof subRaw === 'number' ? subRaw : parseFloat(String(subRaw));
+      if (subTagKey) {
+        const subRaw = resolveTagValueWithBit(String(subTagKey).trim(), latestValues);
+        const subNum = typeof subRaw === 'number' ? subRaw : (subRaw !== undefined ? parseFloat(String(subRaw)) : NaN);
         if (!isNaN(subNum) && sub.highThreshold !== undefined && subNum > sub.highThreshold) {
           effectiveFill = sub.alarmColor || '#ef4444';
+          hasFillOverride = true;
         } else if (!isNaN(subNum) && sub.lowThreshold !== undefined && subNum <= sub.lowThreshold) {
           effectiveFill = sub.alarmColor || '#ef4444';
+          hasFillOverride = true;
         }
       }
     }
 
-    // 2. Evaluate Multiple Stacked Dynamics Rules
+    // 2. Evaluate Stacked Dynamics Pipeline using unified dynamicsHelper
     const dynamicRules = sub?.dynamics || [];
-    for (const rule of dynamicRules) {
-      if (!rule.enabled) continue;
+    if (dynamicRules.length > 0) {
+      const evaluated = evaluatePanelDynamics({ ...panel, dynamics: dynamicRules }, latestValues);
 
-      // Resolve live raw value for this rule
-      const tagKey = rule.dataSourceMode === 'driver' 
-        ? (rule.driverTagId || (rule as any).driverTagName || (rule as any).tagName) 
-        : (rule.topic || (rule as any).tagName);
-      let rawVal: any = undefined;
-
-      if (tagKey && latestValues) {
-        const cleanKey = String(tagKey).trim();
-        rawVal = resolveTagValueWithBit(cleanKey, latestValues);
+      if (evaluated.visibility?.isHidden) {
+        return { isHidden: true, style: { display: 'none' as const } };
       }
-
-      if (rawVal === undefined) {
-        rawVal = liveValue;
+      if (evaluated.visibility?.isBlinking) {
+        isBlinking = true;
+        blinkSpeed = evaluated.visibility.blinkSpeed;
       }
-
-      // If MQTT mode and JSONPath query is specified, extract nested JSON value
-      if (rule.dataSourceMode === 'mqtt' && rule.jsonPath && rule.jsonPath.trim() && rawVal !== undefined) {
-        try {
-          const parsed = typeof rawVal === 'string' && (rawVal.startsWith('{') || rawVal.startsWith('[')) 
-            ? JSON.parse(rawVal) 
-            : rawVal;
-          const extracted = getJsonValue(parsed, rule.jsonPath);
-          if (extracted !== undefined) rawVal = extracted;
-        } catch {
-          // Fallback to raw value if JSON parse fails
+      if (evaluated.opacity !== null) {
+        effectiveOpacity = evaluated.opacity;
+      }
+      if (evaluated.interlock?.isDisabled) {
+        isDisabled = true;
+        effectiveOpacity = Math.min(effectiveOpacity, 0.45);
+      }
+      if (evaluated.colorShift?.fill) {
+        effectiveFill = evaluated.colorShift.fill;
+        hasFillOverride = true;
+      }
+      if (evaluated.colorShift?.stroke) {
+        effectiveStroke = evaluated.colorShift.stroke;
+        hasStrokeOverride = true;
+      }
+      if (evaluated.levelFill?.isLevelFill) {
+        const gradId = `subGrad_levelfill_${panel.panelId}_${partId}`;
+        dynamicLevelGradients.set(gradId, {
+          id: gradId,
+          pct: evaluated.levelFill.percentage,
+          direction: evaluated.levelFill.fillDirection || 'bottom_to_top',
+          fillColor: evaluated.levelFill.fillColor || '#10b981',
+          emptyColor: defaultFill && defaultFill !== 'transparent' ? defaultFill : 'rgba(15, 23, 42, 0.4)'
+        });
+        effectiveFill = `url(#${gradId})`;
+        hasFillOverride = true;
+      }
+      if (evaluated.rotation) {
+        hasRotationOverride = true;
+        if (evaluated.rotation.isSpinning) {
+          isSpinning = true;
+          spinDuration = evaluated.rotation.spinDuration || 2;
+          spinDirection = evaluated.rotation.spinDirection || 'cw';
+        } else if (evaluated.rotation.angle !== 0) {
+          rotationTransform = `rotate(${evaluated.rotation.angle}deg)`;
         }
       }
-
-      const num = typeof rawVal === 'number' ? rawVal : (rawVal !== undefined && rawVal !== null ? parseFloat(String(rawVal)) : NaN);
-      const str = rawVal !== undefined && rawVal !== null ? String(rawVal).trim() : '';
-
-      const isDigitalMode = (rule.tagDataType || (rule.type === 'level_fill' ? 'analog' : 'digital')) === 'digital';
-
-      if (isDigitalMode) {
-        // ─── 2-STATE DIGITAL EVALUATION (DEFAULT VALUES 0 & 1) ───────
-        const state1Val = String(rule.state1Value !== undefined ? rule.state1Value : '0').trim();
-        const state2Val = String(rule.state2Value !== undefined ? rule.state2Value : '1').trim();
-
-        const isMatchState1 = str === state1Val || (!isNaN(num) && num === parseFloat(state1Val));
-        const isMatchState2 = str === state2Val || (!isNaN(num) && num === parseFloat(state2Val));
-
-        if (isMatchState1) {
-          // State 1 Actions
-          if (rule.type === 'visibility_blink') {
-            const vis = rule.state1Visibility || 'hide';
-            if (vis === 'hide') return { style: { display: 'none' as const } };
-            if (vis === 'blink') {
-              isBlinking = true;
-              blinkSpeed = rule.blinkSpeed || 'medium';
-            }
-          } else if (rule.type === 'color_shift') {
-            if (rule.state1Fill) effectiveFill = rule.state1Fill;
-            if (rule.state1Stroke) effectiveStroke = rule.state1Stroke;
-          } else if (rule.type === 'opacity_fade') {
-            if (rule.state1Opacity !== undefined) effectiveOpacity = rule.state1Opacity;
-          }
-        } else if (isMatchState2) {
-          // State 2 Actions
-          if (rule.type === 'visibility_blink') {
-            const vis = rule.state2Visibility || 'show';
-            if (vis === 'hide') return { style: { display: 'none' as const } };
-            if (vis === 'blink') {
-              isBlinking = true;
-              blinkSpeed = rule.blinkSpeed || 'medium';
-            }
-          } else if (rule.type === 'color_shift') {
-            if (rule.state2Fill) effectiveFill = rule.state2Fill;
-            if (rule.state2Stroke) effectiveStroke = rule.state2Stroke;
-          } else if (rule.type === 'opacity_fade') {
-            if (rule.state2Opacity !== undefined) effectiveOpacity = rule.state2Opacity;
-          }
-        }
-      } else {
-        // ─── ANALOG / THRESHOLD / RANGE / LEVEL FILL EVALUATION ─────
-        let isMatch = false;
-        if (rule.conditionType === 'always' || rule.type === 'level_fill') {
-          isMatch = true;
-        } else if (rule.conditionType === 'threshold' && !isNaN(num)) {
-          const targetVal = parseFloat(String(rule.conditionValue ?? '0'));
-          const op = rule.operator || '>';
-          if (op === '>') isMatch = num > targetVal;
-          else if (op === '>=') isMatch = num >= targetVal;
-          else if (op === '<') isMatch = num < targetVal;
-          else if (op === '<=') isMatch = num <= targetVal;
-          else if (op === '==') isMatch = num === targetVal;
-          else if (op === '!=') isMatch = num !== targetVal;
-        } else if (rule.conditionType === 'range' && !isNaN(num)) {
-          const minVal = rule.minTagValue ?? 0;
-          const maxVal = rule.maxTagValue ?? 100;
-          isMatch = num >= minVal && num <= maxVal;
-        }
-
-        // Apply dynamic actions when matching
-        if (rule.type === 'level_fill') {
-          const min = rule.fillMin !== undefined ? Number(rule.fillMin) : (rule.minTagValue !== undefined ? Number(rule.minTagValue) : 0);
-          const max = rule.fillMax !== undefined ? Number(rule.fillMax) : (rule.maxTagValue !== undefined ? Number(rule.maxTagValue) : 100);
-          const range = max - min || 1;
-          const fillPct = !isNaN(num) ? Math.max(0, Math.min(100, ((num - min) / range) * 100)) : 0;
-          const gradId = `subGrad_levelfill_${panel.panelId}_${partId}`;
-
-          dynamicLevelGradients.set(gradId, {
-            id: gradId,
-            pct: fillPct,
-            direction: rule.fillDirection || 'bottom_to_top',
-            fillColor: rule.fillColor || '#10b981',
-            emptyColor: defaultFill !== 'transparent' && defaultFill ? defaultFill : 'rgba(15, 23, 42, 0.4)'
-          });
-          effectiveFill = `url(#${gradId})`;
-        } else if (isMatch) {
-          if (rule.type === 'color_shift') {
-            if (rule.targetFill) effectiveFill = rule.targetFill;
-            if (rule.targetStroke) effectiveStroke = rule.targetStroke;
-          } else if (rule.type === 'visibility_blink') {
-            const act = rule.actionOnMatch || (rule.isBlinking ? 'blink' : rule.targetVisible === false ? 'hide' : 'show');
-            if (act === 'hide') {
-              return { style: { display: 'none' as const } };
-            } else if (act === 'blink') {
-              isBlinking = true;
-              blinkSpeed = rule.blinkSpeed || 'medium';
-            }
-          } else if (rule.type === 'opacity_fade') {
-            if (rule.targetOpacity !== undefined) {
-              effectiveOpacity = rule.targetOpacity;
-            }
-          }
-        } else {
-          // Analog Else Condition (for Hide/Show visibility)
-          if (rule.type === 'visibility_blink' && rule.actionOnElse === 'hide') {
-            return { style: { display: 'none' as const } };
-          }
-        }
+      if (evaluated.motion?.isMoving) {
+        const { dx, dy, orientToPath, pathAngle } = evaluated.motion;
+        motionTransform = `translate(${dx}px, ${dy}px)${orientToPath && pathAngle ? ` rotate(${pathAngle}deg)` : ''}`;
       }
     }
 
@@ -345,16 +237,38 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
     } else if (isBlinking) {
       animClass = blinkSpeed === 'fast' ? 'animate-ping' : 'animate-pulse';
     }
+    if (isSpinning) {
+      animClass = `${animClass} animate-icon-spin`.trim();
+    }
+
+    const combinedTransform = [motionTransform, rotationTransform].filter(Boolean).join(' ') || undefined;
 
     return {
+      isHidden: false,
+      hasFillOverride,
+      hasStrokeOverride: hasStrokeOverride || isSelected,
+      hasRotationOverride,
+      isSpinning,
+      spinDuration,
+      spinDirection,
+      isSelected,
       fill: effectiveFill,
       stroke,
       strokeWidth,
       opacity: effectiveOpacity,
       strokeDasharray,
       style: {
-        filter: isSelected ? 'drop-shadow(0 0 6px rgba(56, 189, 248, 0.9))' : undefined,
-        transition: 'all 0.3s ease'
+        filter: isSelected
+          ? 'drop-shadow(0 0 6px rgba(56, 189, 248, 0.9))'
+          : isDisabled
+          ? 'grayscale(70%)'
+          : undefined,
+        transform: combinedTransform,
+        transformOrigin: combinedTransform || isSpinning ? 'center' : undefined,
+        transformBox: combinedTransform || isSpinning ? ('fill-box' as const) : undefined,
+        animationDuration: isSpinning ? `${spinDuration}s` : undefined,
+        animationDirection: isSpinning && spinDirection === 'ccw' ? ('reverse' as const) : undefined,
+        transition: 'all 0.35s ease'
       },
       className: animClass
     };
@@ -403,6 +317,126 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
   };
 
   const id = symbolId || panel.symbolId || 'tank_vertical';
+
+  const registeredSvg = (panel.symbolId || symbolId) ? symbolRegistry.getSymbol(panel.symbolId || symbolId)?.svgContent : undefined;
+  const rawFallbackSvg = panel.staticText || registeredSvg || (panel.imageUrl?.startsWith('data:image/svg') ? decodeURIComponent(panel.imageUrl.replace(/^data:image\/svg\+xml;utf8,/, '')) : undefined);
+  const preparedFallbackSvg = useMemo(() => {
+    if (!rawFallbackSvg) return '';
+    return prepareSvgForRender(rawFallbackSvg, panel.panelId || id);
+  }, [rawFallbackSvg, panel.panelId, id]);
+
+  // Apply live sub-part dynamics & animations onto modern pack [data-part-id] SVG DOM elements
+  useLayoutEffect(() => {
+    const container = svgWrapperRef.current;
+    if (!container) return;
+    const svgEl = container.querySelector('svg');
+    if (!svgEl) return;
+
+    const partEls = Array.from(svgEl.querySelectorAll('[data-part-id]')) as SVGElement[];
+    for (const el of partEls) {
+      const partId = el.getAttribute('data-part-id');
+      if (!partId) continue;
+
+      if (el.dataset.tascOrigInit !== '1') {
+        el.dataset.tascOrigInit = '1';
+        el.dataset.tascOrigFill = el.getAttribute('fill') ?? '';
+        el.dataset.tascOrigStroke = el.getAttribute('stroke') ?? '';
+        el.dataset.tascOrigStrokeWidth = el.getAttribute('stroke-width') ?? '';
+        el.dataset.tascOrigClass = el.getAttribute('class') ?? '';
+      }
+
+      const partStyle = resolvePartStyle(partId, el.dataset.tascOrigFill || 'currentColor', el.dataset.tascOrigStroke || '#0f172a', parseFloat(el.dataset.tascOrigStrokeWidth || '1.2') || 1.2);
+
+      if (partStyle.isHidden) {
+        el.style.display = 'none';
+        continue;
+      }
+      el.style.display = '';
+      el.style.opacity = partStyle.opacity !== undefined ? String(partStyle.opacity) : '';
+      el.style.filter = partStyle.style?.filter || '';
+      el.style.transition = 'all 0.35s ease';
+
+      if (partStyle.hasFillOverride && partStyle.fill) {
+        el.style.fill = partStyle.fill;
+      } else {
+        el.style.fill = '';
+      }
+
+      if (partStyle.hasStrokeOverride && partStyle.stroke) {
+        el.style.stroke = partStyle.stroke;
+        el.style.strokeWidth = String(partStyle.strokeWidth ?? 1.5);
+        el.style.strokeDasharray = partStyle.strokeDasharray || '';
+      } else {
+        el.style.stroke = '';
+        el.style.strokeWidth = '';
+        el.style.strokeDasharray = '';
+      }
+
+      const shouldAutoSpin = !partStyle.hasRotationOverride && isSymbolAnimated && ROTOR_PART_REGEX.test(partId);
+      const baseClasses = (el.dataset.tascOrigClass || '').trim();
+      const extraClasses: string[] = [];
+      if (partStyle.className) extraClasses.push(partStyle.className);
+      if (shouldAutoSpin) {
+        extraClasses.push('animate-icon-spin');
+        if (symbolSpeedClass) extraClasses.push(symbolSpeedClass);
+      }
+      el.setAttribute('class', [baseClasses, ...extraClasses].filter(Boolean).join(' '));
+
+      if (partStyle.style?.transform) {
+        el.style.transform = partStyle.style.transform;
+        el.style.transformOrigin = 'center';
+        el.style.transformBox = 'fill-box';
+      } else {
+        el.style.transform = '';
+      }
+
+      if (partStyle.isSpinning || shouldAutoSpin) {
+        el.style.transformOrigin = 'center';
+        el.style.transformBox = 'fill-box';
+        if (partStyle.isSpinning) {
+          el.style.animationDuration = `${partStyle.spinDuration}s`;
+          el.style.animationDirection = partStyle.spinDirection === 'ccw' ? 'reverse' : '';
+        } else if (symbolAnimStyle.animationDuration) {
+          el.style.animationDuration = String(symbolAnimStyle.animationDuration);
+          el.style.animationDirection = '';
+        }
+      } else {
+        el.style.animationDuration = '';
+        el.style.animationDirection = '';
+      }
+    }
+
+    // Inject/update dynamic <linearGradient> defs for level_fill rules on modern SVGs
+    const existingDefs = svgEl.querySelector('defs[data-tasc-dynamic-defs="1"]');
+    if (existingDefs) existingDefs.remove();
+    if (dynamicLevelGradients.size > 0) {
+      const svgNs = 'http://www.w3.org/2000/svg';
+      const defsEl = document.createElementNS(svgNs, 'defs');
+      defsEl.setAttribute('data-tasc-dynamic-defs', '1');
+      dynamicLevelGradients.forEach((g) => {
+        const lg = document.createElementNS(svgNs, 'linearGradient');
+        lg.setAttribute('id', g.id);
+        lg.setAttribute('x1', g.direction === 'right_to_left' ? '100%' : '0%');
+        lg.setAttribute('y1', g.direction === 'bottom_to_top' ? '100%' : '0%');
+        lg.setAttribute('x2', g.direction === 'left_to_right' ? '100%' : '0%');
+        lg.setAttribute('y2', g.direction === 'top_to_bottom' ? '100%' : '0%');
+        const stops: Array<[string, string]> = [
+          ['0%', g.fillColor],
+          [`${g.pct}%`, g.fillColor],
+          [`${g.pct}%`, g.emptyColor],
+          ['100%', g.emptyColor]
+        ];
+        stops.forEach(([offset, stopColor]) => {
+          const st = document.createElementNS(svgNs, 'stop');
+          st.setAttribute('offset', offset);
+          st.setAttribute('stop-color', stopColor);
+          lg.appendChild(st);
+        });
+        defsEl.appendChild(lg);
+      });
+      svgEl.insertBefore(defsEl, svgEl.firstChild);
+    }
+  });
 
 
   // Centrifugal Volute Water/Industrial Pump
@@ -542,7 +576,7 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
     );
   }
 
-  if (id === 'valve_solenoid' || id === 'valve_butterfly' || id === 'valve_ball') {
+  if (id === 'valve_solenoid') {
     const coilStyle = resolvePartStyle('solenoid_coil', '#1e293b', '#0f172a', 1.5);
     const ledStyle = resolvePartStyle('status_indicator', statusColor, '#0f172a', 1);
     const bodyStyle = resolvePartStyle('valve_body', isOn ? '#10b981' : '#ef4444', '#0f172a', 1.5);
@@ -574,7 +608,7 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
     );
   }
 
-  if (id === 'tank_vertical' || id === 'tank_conical' || id === 'silo_grain') {
+  if (id === 'tank_vertical') {
     const liquidY = 145 - (pct / 100) * 110;
     const liquidH = (pct / 100) * 110;
 
@@ -763,7 +797,7 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
     );
   }
 
-  if (id.startsWith('agitator_') || id.includes('mixer')) {
+  if (id === 'agitator_top_entry' || id === 'agitator_mixer') {
     const motorStyle = resolvePartStyle('drive_motor', '#0284c7', '#0f172a', 1.5);
     const flangeStyle = resolvePartStyle('flange_mount', '#cbd5e1', '#0f172a', 1.5);
     const shaftStyle = resolvePartStyle('mixer_shaft', '#e2e8f0', '#0f172a', 1);
@@ -787,7 +821,7 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
         <g 
           data-part-id="impeller_blades"
           className={isSymbolAnimated ? `animate-icon-spin ${symbolSpeedClass}` : ''} 
-          style={{ transformOrigin: '60px 162px', ...bladeStyle.style }}
+          style={{ transformOrigin: '60px 162px', transformBox: 'view-box', ...bladeStyle.style, ...symbolAnimStyle }}
         >
           <path d="M 60 144 L 66 158 L 60 162 L 54 158 Z" fill={bladeStyle.fill}/>
           <path d="M 78 162 L 64 168 L 60 162 L 64 156 Z" fill={bladeStyle.fill}/>
@@ -799,7 +833,7 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
     );
   }
 
-  if (id.startsWith('motor_') || id.startsWith('pump_')) {
+  if (id === 'motor_induction' || id === 'motor_electric') {
     const feetStyle = resolvePartStyle('base_feet', '#334155', '#0f172a', 1.2);
     const housingStyle = resolvePartStyle('stator_housing', isOn ? '#0284c7' : '#334155', '#0f172a', 1.5);
     const boxStyle = resolvePartStyle('terminal_box', '#1e293b', '#38bdf8', 1.2);
@@ -845,7 +879,7 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
           <circle cx="115" cy="61" r="14" fill="#0f172a" stroke={fanStyle.stroke} strokeWidth={fanStyle.strokeWidth} strokeDasharray={fanStyle.strokeDasharray}/>
           <g 
             className={isSymbolAnimated ? `animate-icon-spin ${symbolSpeedClass}` : ''} 
-            style={{ transformOrigin: '115px 61px' }}
+            style={{ transformOrigin: '115px 61px', transformBox: 'view-box', ...symbolAnimStyle }}
           >
             <path d="M 115 51 L 119 59 L 115 61 L 111 59 Z" fill={fanStyle.fill}/>
             <path d="M 125 61 L 117 65 L 115 61 L 117 57 Z" fill={fanStyle.fill}/>
@@ -858,15 +892,13 @@ const DynamicIndustrialSymbolComponent: React.FC<DynamicIndustrialSymbolProps> =
   }
 
 
-  // Standard SVG rendering from staticText, symbolRegistry, or data URI
-  const registeredSvg = (panel.symbolId || symbolId) ? symbolRegistry.getSymbol(panel.symbolId || symbolId)?.svgContent : undefined;
-  const svgMarkup = panel.staticText || registeredSvg || (panel.imageUrl?.startsWith('data:image/svg') ? decodeURIComponent(panel.imageUrl.replace(/^data:image\/svg\+xml;utf8,/, '')) : undefined);
-
-  if (svgMarkup) {
+  // Standard & modern SVG rendering with sanitization, responsive sizing, ID scoping, and live sub-part DOM bindings
+  if (preparedFallbackSvg) {
     return (
-      <div 
-        className={className}
-        dangerouslySetInnerHTML={{ __html: svgMarkup }}
+      <div
+        ref={svgWrapperRef}
+        className={`${className} flex items-center justify-center`}
+        dangerouslySetInnerHTML={{ __html: preparedFallbackSvg }}
       />
     );
   }

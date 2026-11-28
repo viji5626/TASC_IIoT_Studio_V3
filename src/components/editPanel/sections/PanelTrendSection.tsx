@@ -540,18 +540,47 @@ export const PanelTrendSection: React.FC<PanelTrendSectionProps> = ({
       </div>
 
       <div className="space-y-3 pt-2 border-t border-slate-800">
+        {/* Historian Auto-Logging */}
+        <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+          <label className="flex items-center space-x-2 cursor-pointer text-xs text-emerald-300 font-semibold select-none">
+            <input
+              type="checkbox"
+              name="enableHistorianLogging"
+              checked={!!formData.enableHistorianLogging}
+              onChange={handleChange}
+              className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
+            />
+            <span>Enable Built-In Trend Historian Database Logging</span>
+          </label>
+          {formData.enableHistorianLogging && (
+            <div className="flex items-center space-x-2">
+              <span className="text-[10px] text-slate-400 font-mono">Log Interval:</span>
+              <input
+                type="number"
+                min={1}
+                max={3600}
+                name="logIntervalSeconds"
+                value={formData.logIntervalSeconds ?? 5}
+                onChange={(e) => setFormData((prev: any) => ({ ...prev, logIntervalSeconds: e.target.value === '' ? '' : Math.max(1, Number(e.target.value)) }))}
+                className="w-16 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white font-mono text-center outline-none focus:border-emerald-500"
+              />
+              <span className="text-[10px] text-slate-400 font-mono">sec</span>
+            </div>
+          )}
+        </div>
+
         <div className="flex items-center justify-between">
           <label className="flex items-center space-x-2 cursor-pointer text-xs text-sky-300 font-semibold select-none">
             <input
               type="checkbox"
               name="autoScaleY"
-              checked={formData.autoScaleY || false}
+              checked={formData.autoScaleY ?? true}
               onChange={handleChange}
               className="w-4 h-4 accent-sky-500 rounded cursor-pointer"
             />
             <span>Auto Scale Y-Axis Ticks (Fit to live signal dynamic range)</span>
           </label>
-          {formData.autoScaleY && (
+          {(formData.autoScaleY ?? true) && (
             <span className="text-[10px] text-amber-400 font-bold bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30">
               Manual limits disabled
             </span>
@@ -559,23 +588,23 @@ export const PanelTrendSection: React.FC<PanelTrendSectionProps> = ({
         </div>
 
         <div className="grid grid-cols-2 gap-4">
-          <div className={`relative border-b py-2 transition-opacity ${formData.autoScaleY ? 'border-gray-800 opacity-40 pointer-events-none' : 'border-gray-700'}`}>
+          <div className={`relative border-b py-2 transition-opacity ${(formData.autoScaleY ?? true) ? 'border-gray-800 opacity-40 pointer-events-none' : 'border-gray-700'}`}>
             <label className="text-xs text-amber-500 absolute -top-2 font-bold">Y-Axis Min Limit</label>
             <input
               type="number"
               name="payloadMin"
-              disabled={formData.autoScaleY || false}
+              disabled={formData.autoScaleY ?? true}
               value={formData.payloadMin ?? 0}
               onChange={handleChange}
               className="w-full bg-transparent outline-none text-white py-1 font-mono text-xs disabled:cursor-not-allowed"
             />
           </div>
-          <div className={`relative border-b py-2 transition-opacity ${formData.autoScaleY ? 'border-gray-800 opacity-40 pointer-events-none' : 'border-gray-700'}`}>
+          <div className={`relative border-b py-2 transition-opacity ${(formData.autoScaleY ?? true) ? 'border-gray-800 opacity-40 pointer-events-none' : 'border-gray-700'}`}>
             <label className="text-xs text-amber-500 absolute -top-2 font-bold">Y-Axis Max Limit</label>
             <input
               type="number"
               name="payloadMax"
-              disabled={formData.autoScaleY || false}
+              disabled={formData.autoScaleY ?? true}
               value={formData.payloadMax ?? 100}
               onChange={handleChange}
               className="w-full bg-transparent outline-none text-white py-1 font-mono text-xs disabled:cursor-not-allowed"

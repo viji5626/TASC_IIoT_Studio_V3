@@ -88,20 +88,27 @@ export const HmiCanvasLeftDock: React.FC<HmiCanvasLeftDockProps> = ({
   // Global hotkeys (Alt+E for Explorer, Alt+C for Config, Alt+D for Dynamics)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
       if (e.altKey && (e.key === 'e' || e.key === 'E')) {
         e.preventDefault();
+        if (!isOpen) onToggleOpen();
         onChangeTab('explorer');
       } else if (e.altKey && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
+        if (!isOpen) onToggleOpen();
         onChangeTab('config');
       } else if (e.altKey && (e.key === 'd' || e.key === 'D')) {
         e.preventDefault();
+        if (!isOpen) onToggleOpen();
         onChangeTab('dynamics');
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onChangeTab]);
+  }, [onChangeTab, isOpen, onToggleOpen]);
 
   // Calculate dynamic rule count for current target (Sub-Part or Panel)
   const targetDynamicsCount = useMemo(() => {
@@ -115,10 +122,10 @@ export const HmiCanvasLeftDock: React.FC<HmiCanvasLeftDockProps> = ({
   }, [selectedPanels, activeSubPartSelection]);
 
   return (
-    <div className="relative flex shrink-0 z-30 h-full">
+    <div className={`${dockMode === 'overlay' ? 'absolute left-0 top-0 bottom-0' : 'relative shrink-0'} flex z-30 h-full pointer-events-none`}>
       {/* Main Drawer Panel */}
       <div
-        className={`h-full bg-slate-950/95 border-r border-slate-800 shadow-2xl backdrop-blur-xl flex flex-col transition-all duration-300 ease-in-out overflow-hidden ${
+        className={`h-full bg-slate-950/95 border-r border-slate-800 shadow-2xl backdrop-blur-xl flex flex-col transition-all duration-300 ease-in-out overflow-hidden pointer-events-auto ${
           isOpen ? 'w-[320px] sm:w-[340px] lg:w-[360px]' : 'w-0 border-r-0'
         }`}
       >
@@ -275,7 +282,8 @@ export const HmiCanvasLeftDock: React.FC<HmiCanvasLeftDockProps> = ({
       <button
         type="button"
         onClick={onToggleOpen}
-        className={`absolute top-1/2 -translate-y-1/2 z-40 bg-slate-900 hover:bg-sky-500 text-slate-400 hover:text-slate-950 border border-slate-700 hover:border-sky-400 py-3 px-1 rounded-r-xl shadow-xl transition-all duration-200 cursor-pointer flex items-center justify-center ${
+        aria-label={isOpen ? 'Collapse Studio Dock' : 'Open Studio Dock'}
+        className={`pointer-events-auto absolute top-1/2 -translate-y-1/2 z-40 bg-slate-900 hover:bg-sky-500 text-slate-400 hover:text-slate-950 border border-slate-700 hover:border-sky-400 py-3 px-1 rounded-r-xl shadow-xl transition-all duration-200 cursor-pointer flex items-center justify-center ${
           isOpen ? 'left-[320px] sm:left-[340px] lg:left-[360px]' : 'left-0'
         }`}
         title={isOpen ? "Collapse Studio Dock (Alt+E)" : "Open Scene Explorer & Config Dock (Alt+E)"}

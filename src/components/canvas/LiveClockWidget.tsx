@@ -5,7 +5,7 @@ interface LiveClockWidgetProps {
   panel: Panel;
 }
 
-export const LiveClockWidget: React.FC<LiveClockWidgetProps> = ({ panel }) => {
+const LiveClockWidgetComponent: React.FC<LiveClockWidgetProps> = ({ panel }) => {
   const [timeStr, setTimeStr] = useState('');
   const [dateStr, setDateStr] = useState('');
 
@@ -33,19 +33,10 @@ export const LiveClockWidget: React.FC<LiveClockWidgetProps> = ({ panel }) => {
   }, [panel.clockFormat]);
 
   const textColor = panel.textColor || '#38bdf8';
-  const bgColor = panel.bgColor || '#0f172a';
-  const borderColor = panel.borderColor || '#0ea5e9';
 
   return (
     <div
-      className="w-full h-full flex flex-col items-center justify-center p-2 rounded-xl transition-all select-none overflow-hidden"
-      style={{
-        backgroundColor: bgColor,
-        borderColor: borderColor,
-        borderWidth: panel.borderWidth ?? 1,
-        borderStyle: 'solid',
-        opacity: panel.opacity ?? 1
-      }}
+      className="w-full h-full flex flex-col items-center justify-center p-2 transition-all select-none overflow-hidden"
     >
       <div className="flex items-center space-x-2">
         <i className="fas fa-clock text-xs opacity-70" style={{ color: textColor }}></i>
@@ -70,3 +61,5 @@ export const LiveClockWidget: React.FC<LiveClockWidgetProps> = ({ panel }) => {
     </div>
   );
 };
+
+export const LiveClockWidget = React.memo(LiveClockWidgetComponent);

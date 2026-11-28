@@ -48,7 +48,7 @@ export const PanelMediaAndPipeSection: React.FC<PanelMediaAndPipeSectionProps> =
             />
           </div>
 
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-2 gap-4">
             <div className="relative border-b border-gray-700 py-2">
               <label className="text-xs text-gray-400 absolute -top-2">Font Size (pt)</label>
               <input 
@@ -72,22 +72,6 @@ export const PanelMediaAndPipeSection: React.FC<PanelMediaAndPipeSectionProps> =
                 <option value="right">Right</option>
                 <option value="justify">Justify</option>
               </select>
-            </div>
-            <div className="flex items-center justify-between py-2 border-b border-gray-700">
-              <div className="flex flex-col">
-                <label className="text-xs text-slate-200 font-semibold">Wrap Text</label>
-                <span className="text-[9px] text-slate-400">Auto-wrap width</span>
-              </div>
-              <label className="relative inline-flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  name="textWrap"
-                  checked={formData.textWrap !== false}
-                  onChange={handleChange}
-                  className="sr-only peer"
-                />
-                <div className="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-amber-500"></div>
-              </label>
             </div>
           </div>
 
@@ -635,6 +619,7 @@ export const PanelMediaAndPipeSection: React.FC<PanelMediaAndPipeSectionProps> =
               >
                 <option value="bubbles">Floating Bubbles Set (Multi-Size)</option>
                 <option value="dashes">Pulse Dash Stream</option>
+                <option value="solid">Solid Glowing Flow Stream</option>
               </select>
             </div>
 
@@ -678,6 +663,54 @@ export const PanelMediaAndPipeSection: React.FC<PanelMediaAndPipeSectionProps> =
                 <span className="text-xs font-mono text-slate-400">{formData.firstColor || '#38bdf8'}</span>
               </div>
             </div>
+          </div>
+
+          {/* Pipe Flow Activation Condition */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-800">
+            <div>
+              <label className="text-xs text-emerald-300 font-semibold block mb-1">Flow Activation Trigger</label>
+              <select
+                name="pipeAnimCondition"
+                value={formData.pipeAnimCondition || 'on_tag'}
+                onChange={(e) => setFormData((prev: any) => ({ ...prev, pipeAnimCondition: e.target.value }))}
+                className="w-full bg-slate-900 text-white rounded-lg p-2 text-xs border border-slate-700"
+              >
+                <option value="on_tag">When Tag Active (ON / &gt; 0)</option>
+                <option value="always">Always Flowing</option>
+                <option value="tag_condition">Custom Value Condition</option>
+              </select>
+            </div>
+            {formData.pipeAnimCondition === 'tag_condition' && (
+              <>
+                <div>
+                  <label className="text-xs text-slate-300 font-semibold block mb-1">Operator</label>
+                  <select
+                    name="pipeAnimOperator"
+                    value={formData.pipeAnimOperator || '='}
+                    onChange={(e) => setFormData((prev: any) => ({ ...prev, pipeAnimOperator: e.target.value }))}
+                    className="w-full bg-slate-900 text-white rounded-lg p-2 text-xs border border-slate-700 font-mono"
+                  >
+                    <option value="=">=</option>
+                    <option value="!=">!=</option>
+                    <option value=">">&gt;</option>
+                    <option value=">=">&gt;=</option>
+                    <option value="<">&lt;</option>
+                    <option value="<=">&lt;=</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-xs text-slate-300 font-semibold block mb-1">Match Value</label>
+                  <input
+                    type="text"
+                    name="pipeAnimValue"
+                    value={formData.pipeAnimValue ?? '1'}
+                    onChange={handleChange}
+                    className="w-full bg-slate-900 text-white rounded-lg p-2 text-xs border border-slate-700 font-mono"
+                    placeholder="1"
+                  />
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

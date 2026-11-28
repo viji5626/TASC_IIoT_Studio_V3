@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   Shield, 
@@ -53,6 +53,19 @@ export const NetbirdVpnControlWidget: React.FC<NetbirdVpnControlWidgetProps> = (
     stationName: config?.stationName || ''
   });
 
+  useEffect(() => {
+    if (config) {
+      setFormData({
+        personalAccessToken: config.personalAccessToken || '',
+        setupKey: config.setupKey || '',
+        groupId: config.groupId || '',
+        managementApiUrl: config.managementApiUrl || 'https://api.netbird.io',
+        gatewayTargetIp: config.gatewayTargetIp || '192.168.1.34',
+        stationName: config.stationName || ''
+      });
+    }
+  }, [config]);
+
   const [showConfig, setShowConfig] = useState<boolean>(!config?.personalAccessToken);
   const [showPeersList, setShowPeersList] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -61,13 +74,16 @@ export const NetbirdVpnControlWidget: React.FC<NetbirdVpnControlWidgetProps> = (
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isConnected || isBusy) return;
     setLocalError(null);
 
     if (!formData.personalAccessToken) {
+      setShowConfig(true);
       setLocalError('Please provide a NetBird Read-Only Personal Access Token (PAT).');
       return;
     }
     if (!formData.groupId) {
+      setShowConfig(true);
       setLocalError('Please specify the NetBird Group ID for your customer/tenant.');
       return;
     }
@@ -243,6 +259,7 @@ export const NetbirdVpnControlWidget: React.FC<NetbirdVpnControlWidgetProps> = (
             )}
 
             <button
+              type="button"
               onClick={() => setShowConfig(!showConfig)}
               className="py-3 px-4 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-medium rounded-xl flex items-center gap-2 transition-colors"
             >
@@ -311,6 +328,21 @@ export const NetbirdVpnControlWidget: React.FC<NetbirdVpnControlWidgetProps> = (
                   />
                 </div>
 
+                {/* Management API URL */}
+                <div className="space-y-1 sm:col-span-2">
+                  <label className="text-xs font-medium text-slate-300">
+                    Management API URL
+                  </label>
+                  <input
+                    type="url"
+                    placeholder="https://api.netbird.io"
+                    value={formData.managementApiUrl || 'https://api.netbird.io'}
+                    onChange={(e) => setFormData({ ...formData, managementApiUrl: e.target.value })}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    disabled={isConnected || isBusy}
+                  />
+                </div>
+
                 {/* Target Gateway IP */}
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-slate-300">
@@ -322,6 +354,7 @@ export const NetbirdVpnControlWidget: React.FC<NetbirdVpnControlWidgetProps> = (
                     value={formData.gatewayTargetIp}
                     onChange={(e) => setFormData({ ...formData, gatewayTargetIp: e.target.value })}
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    disabled={isConnected || isBusy}
                   />
                 </div>
 
@@ -336,6 +369,7 @@ export const NetbirdVpnControlWidget: React.FC<NetbirdVpnControlWidgetProps> = (
                     value={formData.stationName}
                     onChange={(e) => setFormData({ ...formData, stationName: e.target.value })}
                     className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                    disabled={isConnected || isBusy}
                   />
                 </div>
 

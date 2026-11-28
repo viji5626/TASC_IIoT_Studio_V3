@@ -22,16 +22,34 @@ Usage:
 
 from .client import JevClient, JevResult
 from .schema import DecisionField, DecisionSchema
+from .calibration import (
+    CalibrationMemory,
+    adaptive_temperature,
+    evaluate_field_uncertainty,
+    get_calibration_memory,
+    jev_confidence_score,
+    entropy_confidence_score,
+    conformal_prediction_set,
+    softmax_logits,
+)
 from .scada_decisions import ScadaDecisions
 from .cost_decisions import CostDecisions
 from .hero_decisions import HeroDecisions
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "JevClient",
     "JevResult",
     "DecisionField",
     "DecisionSchema",
+    "CalibrationMemory",
+    "adaptive_temperature",
+    "evaluate_field_uncertainty",
+    "get_calibration_memory",
+    "jev_confidence_score",
+    "entropy_confidence_score",
+    "conformal_prediction_set",
+    "softmax_logits",
     "ScadaDecisions",
     "CostDecisions",
     "HeroDecisions",

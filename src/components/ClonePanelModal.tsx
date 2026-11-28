@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Panel, Dashboard } from '../types';
 
 interface ClonePanelModalProps {
@@ -13,6 +13,13 @@ const ClonePanelModal: React.FC<ClonePanelModalProps> = ({ isOpen, onClose, dash
   const [expandedDash, setExpandedDash] = useState<string | null>(dashboards[0]?.dashboardId || null);
   const [selected, setSelected] = useState<string[]>([]);
 
+  useEffect(() => {
+    if (isOpen) {
+      setExpandedDash(dashboards[0]?.dashboardId || null);
+      setSelected([]);
+    }
+  }, [isOpen, dashboards]);
+
   if (!isOpen) return null;
 
   const toggleSelect = (id: string) => {
@@ -25,7 +32,7 @@ const ClonePanelModal: React.FC<ClonePanelModalProps> = ({ isOpen, onClose, dash
       <div className="relative bg-[#121212] w-full max-w-md h-full sm:h-auto sm:max-h-[80vh] flex flex-col sm:rounded-xl overflow-hidden shadow-2xl border border-[#2a2a2a]">
         <div className="p-4 border-b border-[#2a2a2a] flex items-center justify-between bg-[#181818]">
           <div className="flex items-center space-x-2">
-            <i className="fas fa-[#3b82f6] fa-clone text-amber-500"></i>
+            <i className="fas fa-clone text-amber-500"></i>
             <h2 className="text-base font-bold text-white">Clone Panels</h2>
           </div>
           <button onClick={onClose} className="p-1.5 text-gray-400 hover:text-white"><i className="fas fa-times"></i></button>
@@ -60,7 +67,7 @@ const ClonePanelModal: React.FC<ClonePanelModalProps> = ({ isOpen, onClose, dash
                           className="flex items-center justify-between p-2.5 rounded hover:bg-white/5 cursor-pointer transition-colors"
                         >
                           <div className="flex items-center space-x-3">
-                            <i className="fas fa-[#3b82f6] fa-microchip text-gray-500 text-xs"></i>
+                            <i className="fas fa-microchip text-gray-500 text-xs"></i>
                             <span className="text-xs font-medium text-gray-300">{panel.panelName || 'Unnamed Panel'}</span>
                           </div>
                           <div className={`w-5 h-5 rounded-md border flex items-center justify-center transition-colors ${selected.includes(panel.panelId) ? 'bg-amber-500 border-amber-500' : 'border-gray-600'}`}>

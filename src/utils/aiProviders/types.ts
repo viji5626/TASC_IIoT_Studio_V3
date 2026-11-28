@@ -10,12 +10,19 @@ export interface JevProbItem {
 }
 
 export interface JevDiagnosticPayload {
-  diagnosticType: 'RCA' | 'TRIAGE';
+  diagnosticType: 'RCA' | 'TRIAGE' | 'SENSOR' | 'ENERGY' | 'UTILITY';
   targetAsset: string;
   initiatingEvent: string;
   primaryResult: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'NORMAL';
   confidence?: number;   // undefined = backend returned no calibrated confidence
+  jevConfidence?: number;
+  entropyConfidence?: number;
+  overallRoute?: 'auto' | 'review';
+  routes?: Record<string, 'auto' | 'review'>;
+  routeReasons?: Record<string, string>;
+  predictionSets?: Record<string, string[]>;
+  allJevConfidences?: Record<string, number>;
   latencyMs?: number;    // undefined = not measured
   backend: string;
   secondaryRisk?: string;
@@ -23,6 +30,9 @@ export interface JevDiagnosticPayload {
   targetTag?: string;
   actionCommand?: number | boolean;
   probabilities: JevProbItem[];
+  allFieldProbabilities?: Record<string, JevProbItem[]>;
+  allAnswers?: Record<string, string>;
+  allConfidences?: Record<string, number>;
   timestamp: string; // ISO string
   telemetrySnapshot?: Record<string, any>;
   interlockExecuted?: {

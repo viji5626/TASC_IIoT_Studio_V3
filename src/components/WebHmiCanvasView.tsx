@@ -25,6 +25,7 @@ import { ProjectLibrary } from '../3d/library/ProjectLibrary';
 
 import { useAppStore } from '../store/useAppStore';
 import { generateUniqueId, deepClone } from '../utils/idGenerator';
+import { SHAPE_LIST, createVectorShapePanel, clonePanelWithFreshIds } from '../utils/hmiShapes';
 
 interface WebHmiCanvasViewProps {
   appState?: AppState;
@@ -214,10 +215,39 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   const [findReplaceMode, setFindReplaceMode] = useState<'find' | 'replace'>('find');
   const [pulsingPanelId, setPulsingPanelId] = useState<string | null>(null);
   const [assignFleetModalPanel, setAssignFleetModalPanel] = useState<Panel | null>(null);
+  const [confirmPublishDialog, setConfirmPublishDialog] = useState<{
+    isOpen: boolean;
+    panelName: string;
+    topic: string;
+    payload: string | number;
+    panel: Panel;
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sliderPublishTimerRef = useRef<Record<string, number>>({});
+  const momentaryTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  const showToast = useCallback((msg: string, duration = 2200) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setPropertyCopiedToast(msg);
+    toastTimerRef.current = setTimeout(() => {
+      setPropertyCopiedToast(null);
+      toastTimerRef.current = null;
+    }, duration);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+      momentaryTimersRef.current.forEach(t => clearTimeout(t));
+    };
+  }, []);
 
   const handleHighlightPanel = useCallback((panelId: string) => {
     setPulsingPanelId(panelId);
-    setTimeout(() => {
+    if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = setTimeout(() => {
       setPulsingPanelId(prev => (prev === panelId ? null : prev));
     }, 3000);
   }, []);
@@ -280,7 +310,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return d;
     });
 
-    onUpdateAppState({
+    updateAppStateWithHistory({
       ...appState,
       panels: [...(appState.panels || []), ...fullPanels],
       dashboards: updatedDashboards
@@ -293,11 +323,15 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   // Cooldown tracker for toggle button and switch clicks to avoid switch bounce and double-clicks
   const lastToggleClickTimeRef = useRef<Record<string, number>>({});
 
-  // Canvas zoom & pan state
+  // Canvas zoom & pan refs/state
   const [zoomLevel, setZoomLevel] = useState<number>(1.0);
-  const [panPosition, setPanPosition] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoomLevelRef = useRef<number>(1.0);
   const touchStartDistRef = useRef<number | null>(null);
   const touchStartZoomRef = useRef<number>(1.0);
+
+  useEffect(() => {
+    zoomLevelRef.current = zoomLevel;
+  }, [zoomLevel]);
 
   // Auto-Fit state & outer canvas dimensions
   const [isAutoFit, setIsAutoFit] = useState<boolean>(true);
@@ -324,14 +358,20 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
   const updateDashboardCanvasSettings = useCallback((updates: Partial<Dashboard>) => {
     if (!onUpdateAppState) return;
-    const updatedDashboards = appState.dashboards.map(d => {
+    const latest = appStateRef.current || appState;
+    const updatedDashboards = latest.dashboards.map(d => {
       if (d.dashboardId === activeDashboardId) {
         return { ...d, ...updates };
       }
       return d;
     });
-    onUpdateAppState({ ...appState, dashboards: updatedDashboards });
-  }, [appState, activeDashboardId, onUpdateAppState]);
+    onUpdateAppState({ ...latest, dashboards: updatedDashboards });
+  }, [activeDashboardId, onUpdateAppState, appState]);
+
+  const updateDashboardCanvasSettingsRef = useRef(updateDashboardCanvasSettings);
+  useEffect(() => {
+    updateDashboardCanvasSettingsRef.current = updateDashboardCanvasSettings;
+  }, [updateDashboardCanvasSettings]);
 
   const targetResolution = activeDashboard?.targetResolution || 'dynamic';
   const customCanvasWidth = activeDashboard?.canvasWidth;
@@ -355,7 +395,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     const handleRestoreEvent = () => {
       setIsAutoFit(true);
       setZoomLevel(1.0);
-      setPanPosition({ x: 0, y: 0 });
+      zoomLevelRef.current = 1.0;
       updateDashboardCanvasSettings({ zoomLevel: 1.0, isAutoFit: true });
     };
     const handleToggleFillEvent = () => {
@@ -370,13 +410,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     };
   }, [canvasFitMode, updateDashboardCanvasSettings]);
 
-  // Isolate zoom level, scaling mode, and pan position strictly per dashboard screen
+  // Isolate zoom level and scaling mode per dashboard screen
   useEffect(() => {
     const currentDash = appState.dashboards.find(d => d.dashboardId === activeDashboardId) || appState.dashboards[0];
     if (currentDash) {
-      setZoomLevel(currentDash.zoomLevel !== undefined ? currentDash.zoomLevel : 1.0);
+      const nextZ = currentDash.zoomLevel !== undefined ? currentDash.zoomLevel : 1.0;
+      setZoomLevel(nextZ);
+      zoomLevelRef.current = nextZ;
       setIsAutoFit(currentDash.isAutoFit !== undefined ? currentDash.isAutoFit : true);
-      setPanPosition({ x: 0, y: 0 });
     }
   }, [activeDashboardId]);
 
@@ -590,10 +631,17 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   // Symbol Factory 3.0 Industrial Library Modal State
   const [isSymbolLibraryOpen, setIsSymbolLibraryOpen] = useState<boolean>(false);
 
-  // Canvas Panning state
+  // Canvas Panning state + refs (prevents stale closures in wheel/touch listeners)
   const [isPanMode, setIsPanMode] = useState<boolean>(false);
   const [isSpacePressed, setIsSpacePressed] = useState<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
+  const isPanModeRef = useRef<boolean>(false);
+  const isSpacePressedRef = useRef<boolean>(false);
+  const isPanningRef = useRef<boolean>(false);
+  useEffect(() => { isPanModeRef.current = isPanMode; }, [isPanMode]);
+  useEffect(() => { isSpacePressedRef.current = isSpacePressed; }, [isSpacePressed]);
+  useEffect(() => { isPanningRef.current = isPanning; }, [isPanning]);
+
   const panStartPosRef = useRef<{ clientX: number; clientY: number; scrollLeft: number; scrollTop: number }>({
     clientX: 0,
     clientY: 0,
@@ -608,9 +656,11 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       const isTyping = activeEl && (
         activeEl.tagName === 'INPUT' ||
         activeEl.tagName === 'TEXTAREA' ||
+        activeEl.tagName === 'SELECT' ||
         (activeEl as HTMLElement).isContentEditable
       );
       if (!isTyping && e.code === 'Space') {
+        e.preventDefault();
         setIsSpacePressed(true);
       }
     };
@@ -729,8 +779,32 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   const [focusedInputPanelId, setFocusedInputPanelId] = useState<string | null>(null);
   const [pressedButtonPanelId, setPressedButtonPanelId] = useState<string | null>(null);
 
-  // History Stack for Undo / Redo in Design Window
-  const historyRef = useRef<AppState[]>([appState]);
+  // Release momentary button even if pointer leaves widget or interlock/focus changes mid-hold
+  useEffect(() => {
+    if (!pressedButtonPanelId) return;
+    const handleGlobalRelease = () => {
+      const heldPanel = appStateRef.current.panels.find(p => p.panelId === pressedButtonPanelId);
+      setPressedButtonPanelId(null);
+      if (heldPanel && !effectiveEditMode && onPublish) {
+        const targetTopic = heldPanel.publishTopic?.trim() || heldPanel.topic?.trim() || heldPanel.driverWriteTagId?.trim() || heldPanel.driverTagId?.trim();
+        const offVal = heldPanel.payloadOff !== undefined && heldPanel.payloadOff !== '' ? heldPanel.payloadOff : '0';
+        if (targetTopic) {
+          onPublish(targetTopic, formatPublishPayload(offVal, heldPanel));
+        }
+      }
+    };
+    window.addEventListener('mouseup', handleGlobalRelease);
+    window.addEventListener('touchend', handleGlobalRelease);
+    window.addEventListener('blur', handleGlobalRelease);
+    return () => {
+      window.removeEventListener('mouseup', handleGlobalRelease);
+      window.removeEventListener('touchend', handleGlobalRelease);
+      window.removeEventListener('blur', handleGlobalRelease);
+    };
+  }, [pressedButtonPanelId, effectiveEditMode, onPublish]);
+
+  // History Stack for Undo / Redo in Design Window (stores per-dashboard panel snapshots only)
+  const historyRef = useRef<Panel[][]>([deepClone((appState.panels || []).filter(p => p.dashboardId === activeDashboardId))]);
   const historyIndexRef = useRef<number>(0);
   const prevDashboardIdRef = useRef<string>(activeDashboardId);
   const appStateRef = useRef<AppState>(appState);
@@ -745,17 +819,18 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   useEffect(() => {
     if (prevDashboardIdRef.current !== activeDashboardId) {
       prevDashboardIdRef.current = activeDashboardId;
-      historyRef.current = [appState];
+      historyRef.current = [deepClone((appStateRef.current.panels || []).filter(p => p.dashboardId === activeDashboardId))];
       historyIndexRef.current = 0;
       setCanUndo(false);
       setCanRedo(false);
     }
-  }, [activeDashboardId, appState]);
+  }, [activeDashboardId]);
 
   const updateAppStateWithHistory = useCallback((newState: AppState, pushHistory = true) => {
     if (pushHistory) {
+      const dashPanels = deepClone((newState.panels || []).filter(p => p.dashboardId === activeDashboardId));
       const currentHistory = historyRef.current.slice(0, historyIndexRef.current + 1);
-      currentHistory.push(newState);
+      currentHistory.push(dashPanels);
       if (currentHistory.length > 50) currentHistory.shift();
       historyRef.current = currentHistory;
       historyIndexRef.current = currentHistory.length - 1;
@@ -763,27 +838,31 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       setCanRedo(false);
     }
     onUpdateAppState(newState);
-  }, [onUpdateAppState]);
+  }, [onUpdateAppState, activeDashboardId]);
 
   const handleUndo = useCallback(() => {
     if (historyIndexRef.current > 0) {
       historyIndexRef.current -= 1;
-      const prev = historyRef.current[historyIndexRef.current];
-      onUpdateAppState(prev);
+      const snapPanels = deepClone(historyRef.current[historyIndexRef.current]);
+      const latest = appStateRef.current;
+      const otherPanels = (latest.panels || []).filter(p => p.dashboardId !== activeDashboardId);
+      onUpdateAppState({ ...latest, panels: [...otherPanels, ...snapPanels] });
       setCanUndo(historyIndexRef.current > 0);
       setCanRedo(historyIndexRef.current < historyRef.current.length - 1);
     }
-  }, [onUpdateAppState]);
+  }, [onUpdateAppState, activeDashboardId]);
 
   const handleRedo = useCallback(() => {
     if (historyIndexRef.current < historyRef.current.length - 1) {
       historyIndexRef.current += 1;
-      const next = historyRef.current[historyIndexRef.current];
-      onUpdateAppState(next);
+      const snapPanels = deepClone(historyRef.current[historyIndexRef.current]);
+      const latest = appStateRef.current;
+      const otherPanels = (latest.panels || []).filter(p => p.dashboardId !== activeDashboardId);
+      onUpdateAppState({ ...latest, panels: [...otherPanels, ...snapPanels] });
       setCanUndo(historyIndexRef.current > 0);
       setCanRedo(historyIndexRef.current < historyRef.current.length - 1);
     }
-  }, [onUpdateAppState]);
+  }, [onUpdateAppState, activeDashboardId]);
 
   // Cut, Copy, and Paste Handlers
   const handleCopySelected = useCallback(() => {
@@ -802,63 +881,70 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       console.log('System clipboard write fallback:', err);
     }
 
-    setPropertyCopiedToast(`Copied ${selected.length} element(s) to clipboard`);
-    setTimeout(() => setPropertyCopiedToast(null), 2200);
-  }, [selectedPanelIds, appState.panels, effectiveEditMode, isClientMode]);
+    showToast(`Copied ${selected.length} element(s) to clipboard`);
+  }, [selectedPanelIds, appState.panels, effectiveEditMode, isClientMode, showToast]);
 
   const handleCutSelected = useCallback(() => {
     if (!effectiveEditMode || isClientMode) return;
     if (selectedPanelIds.length === 0) return;
+    const latest = appStateRef.current;
+    const unlockedIds = new Set(latest.panels.filter(p => selectedPanelIds.includes(p.panelId) && !p.isLocked).map(p => p.panelId));
+    if (unlockedIds.size === 0) {
+      showToast('Selected element(s) are locked');
+      return;
+    }
     handleCopySelected();
-    const nextPanels = appState.panels.filter(p => !selectedPanelIds.includes(p.panelId));
-    updateAppStateWithHistory({ ...appState, panels: nextPanels });
+    const nextPanels = latest.panels.filter(p => !unlockedIds.has(p.panelId));
+    updateAppStateWithHistory({ ...latest, panels: nextPanels });
     setSelectedPanelIds([]);
     setMasterPanelId(null);
     setSelectedNodeInfo(null);
-    setPropertyCopiedToast(`Cut ${selectedPanelIds.length} element(s) to clipboard`);
-    setTimeout(() => setPropertyCopiedToast(null), 2200);
-  }, [selectedPanelIds, appState.panels, handleCopySelected, updateAppStateWithHistory, effectiveEditMode, isClientMode]);
+    showToast(`Cut ${unlockedIds.size} element(s) to clipboard`);
+  }, [selectedPanelIds, handleCopySelected, updateAppStateWithHistory, effectiveEditMode, isClientMode, showToast]);
 
   const handlePasteFromClipboard = useCallback(async (targetPos?: { x: number; y: number }) => {
     if (!effectiveEditMode || isClientMode) return;
+    const latest = appStateRef.current;
     const pasteX = targetPos ? targetPos.x : 140;
     const pasteY = targetPos ? targetPos.y : 140;
-    const activeConnId = appState.connections?.[0]?.connectionId || '';
+    const dashObj = latest.dashboards.find(d => d.dashboardId === activeDashboardId);
+    const activeConnId = dashObj?.connectionId || latest.connections?.[0]?.connectionId || '';
+
+    const instantiatePastedPanels = (srcPanels: Panel[]): Panel[] | null => {
+      const limitCheck = EditionManager.fromState(latest).CanCreateWidget(latest, srcPanels.length);
+      if (!limitCheck.allowed) {
+        store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+        showToast(limitCheck.reason || 'Widget limit reached');
+        return null;
+      }
+      const minX = Math.min(...srcPanels.map(p => p.x ?? 100));
+      const minY = Math.min(...srcPanels.map(p => p.y ?? 100));
+      const groupIdMap = new Map<string, string>();
+      return srcPanels.map(p => {
+        const deltaX = (p.x ?? 100) - minX;
+        const deltaY = (p.y ?? 100) - minY;
+        return clonePanelWithFreshIds(p, {
+          dashboardId: activeDashboardId,
+          connectionId: activeConnId,
+          x: targetPos ? pasteX + deltaX : (p.x ?? 100) + 20,
+          y: targetPos ? pasteY + deltaY : (p.y ?? 100) + 20,
+          groupIdMap,
+        });
+      });
+    };
 
     // Case 1: In-Memory Copied HMI Panels
     if (clipboardPanels.length > 0) {
-      const minX = Math.min(...clipboardPanels.map(p => p.x ?? 100));
-      const minY = Math.min(...clipboardPanels.map(p => p.y ?? 100));
-
-      const newPanels: Panel[] = [];
-      const newIds: string[] = [];
-
-      clipboardPanels.forEach(p => {
-        const newId = generateUniqueId('p');
-        const deltaX = (p.x ?? 100) - minX;
-        const deltaY = (p.y ?? 100) - minY;
-
-        const pasted: Panel = {
-          ...deepClone(p),
-          panelId: newId,
-          dashboardId: activeDashboardId,
-          connectionId: activeConnId,
-          x: targetPos ? pasteX + deltaX : (p.x ?? 100) + 25,
-          y: targetPos ? pasteY + deltaY : (p.y ?? 100) + 25
-        };
-        newPanels.push(pasted);
-        newIds.push(newId);
+      const newPanels = instantiatePastedPanels(clipboardPanels);
+      if (!newPanels) return;
+      const newIds = newPanels.map(p => p.panelId);
+      updateAppStateWithHistory({
+        ...latest,
+        panels: [...latest.panels, ...newPanels]
       });
-
-      const nextAppState = {
-        ...appState,
-        panels: [...appState.panels, ...newPanels]
-      };
-      updateAppStateWithHistory(nextAppState);
       setSelectedPanelIds(newIds);
       setMasterPanelId(newIds[0] || null);
-      setPropertyCopiedToast(`Pasted ${newPanels.length} element(s)`);
-      setTimeout(() => setPropertyCopiedToast(null), 2200);
+      showToast(`Pasted ${newPanels.length} element(s)`);
       return;
     }
 
@@ -874,6 +960,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             reader.onload = (ev) => {
               const dataUrl = ev.target?.result as string;
               if (dataUrl) {
+                const cur = appStateRef.current;
+                const limitCheck = EditionManager.fromState(cur).CanCreateWidget(cur, 1);
+                if (!limitCheck.allowed) {
+                  store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+                  return;
+                }
                 const newId = generateUniqueId('p_img');
                 const newImgPanel: Panel = {
                   panelId: newId,
@@ -894,13 +986,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                   imageFit: 'contain'
                 };
                 updateAppStateWithHistory({
-                  ...appState,
-                  panels: [...appState.panels, newImgPanel]
+                  ...cur,
+                  panels: [...cur.panels, newImgPanel]
                 });
                 setSelectedPanelIds([newId]);
                 setMasterPanelId(newId);
-                setPropertyCopiedToast('Pasted Image from Clipboard');
-                setTimeout(() => setPropertyCopiedToast(null), 2200);
+                showToast('Pasted Image from Clipboard');
               }
             };
             reader.readAsDataURL(blob);
@@ -915,41 +1006,27 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                 const parsed = JSON.parse(text);
                 if (parsed && parsed.type === 'HMI_PANELS' && Array.isArray(parsed.panels) && parsed.panels.length > 0) {
                   setClipboardPanels(parsed.panels);
-                  const minX = Math.min(...parsed.panels.map((p: any) => p.x ?? 100));
-                  const minY = Math.min(...parsed.panels.map((p: any) => p.y ?? 100));
-
-                  const newPanels: Panel[] = [];
-                  const newIds: string[] = [];
-
-                  parsed.panels.forEach((p: any) => {
-                    const newId = generateUniqueId('p');
-                    const deltaX = (p.x ?? 100) - minX;
-                    const deltaY = (p.y ?? 100) - minY;
-
-                    const pasted: Panel = {
-                      ...deepClone(p),
-                      panelId: newId,
-                      dashboardId: activeDashboardId,
-                      connectionId: activeConnId,
-                      x: targetPos ? pasteX + deltaX : (p.x ?? 100) + 25,
-                      y: targetPos ? pasteY + deltaY : (p.y ?? 100) + 25
-                    };
-                    newPanels.push(pasted);
-                    newIds.push(newId);
-                  });
-
+                  const newPanels = instantiatePastedPanels(parsed.panels);
+                  if (!newPanels) return;
+                  const newIds = newPanels.map(p => p.panelId);
+                  const cur = appStateRef.current;
                   updateAppStateWithHistory({
-                    ...appState,
-                    panels: [...appState.panels, ...newPanels]
+                    ...cur,
+                    panels: [...cur.panels, ...newPanels]
                   });
                   setSelectedPanelIds(newIds);
                   setMasterPanelId(newIds[0] || null);
-                  setPropertyCopiedToast(`Pasted ${newPanels.length} element(s)`);
-                  setTimeout(() => setPropertyCopiedToast(null), 2200);
+                  showToast(`Pasted ${newPanels.length} element(s)`);
                   return;
                 }
               } catch { }
 
+              const cur = appStateRef.current;
+              const limitCheck = EditionManager.fromState(cur).CanCreateWidget(cur, 1);
+              if (!limitCheck.allowed) {
+                store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+                return;
+              }
               const newId = generateUniqueId('p_txt');
               const newTextPanel: Panel = {
                 panelId: newId,
@@ -972,13 +1049,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                 textAlign: 'center'
               };
               updateAppStateWithHistory({
-                ...appState,
-                panels: [...appState.panels, newTextPanel]
+                ...cur,
+                panels: [...cur.panels, newTextPanel]
               });
               setSelectedPanelIds([newId]);
               setMasterPanelId(newId);
-              setPropertyCopiedToast('Pasted Text as Static Text Element');
-              setTimeout(() => setPropertyCopiedToast(null), 2200);
+              showToast('Pasted Text as Static Text Element');
               return;
             }
           }
@@ -990,41 +1066,27 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             const parsed = JSON.parse(text);
             if (parsed && parsed.type === 'HMI_PANELS' && Array.isArray(parsed.panels) && parsed.panels.length > 0) {
               setClipboardPanels(parsed.panels);
-              const minX = Math.min(...parsed.panels.map((p: any) => p.x ?? 100));
-              const minY = Math.min(...parsed.panels.map((p: any) => p.y ?? 100));
-
-              const newPanels: Panel[] = [];
-              const newIds: string[] = [];
-
-              parsed.panels.forEach((p: any) => {
-                const newId = generateUniqueId('p');
-                const deltaX = (p.x ?? 100) - minX;
-                const deltaY = (p.y ?? 100) - minY;
-
-                const pasted: Panel = {
-                  ...deepClone(p),
-                  panelId: newId,
-                  dashboardId: activeDashboardId,
-                  connectionId: activeConnId,
-                  x: targetPos ? pasteX + deltaX : (p.x ?? 100) + 25,
-                  y: targetPos ? pasteY + deltaY : (p.y ?? 100) + 25
-                };
-                newPanels.push(pasted);
-                newIds.push(newId);
-              });
-
+              const newPanels = instantiatePastedPanels(parsed.panels);
+              if (!newPanels) return;
+              const newIds = newPanels.map(p => p.panelId);
+              const cur = appStateRef.current;
               updateAppStateWithHistory({
-                ...appState,
-                panels: [...appState.panels, ...newPanels]
+                ...cur,
+                panels: [...cur.panels, ...newPanels]
               });
               setSelectedPanelIds(newIds);
               setMasterPanelId(newIds[0] || null);
-              setPropertyCopiedToast(`Pasted ${newPanels.length} element(s)`);
-              setTimeout(() => setPropertyCopiedToast(null), 2200);
+              showToast(`Pasted ${newPanels.length} element(s)`);
               return;
             }
           } catch { }
 
+          const cur = appStateRef.current;
+          const limitCheck = EditionManager.fromState(cur).CanCreateWidget(cur, 1);
+          if (!limitCheck.allowed) {
+            store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+            return;
+          }
           const newId = generateUniqueId('p_txt');
           const newTextPanel: Panel = {
             panelId: newId,
@@ -1047,34 +1109,32 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             textAlign: 'center'
           };
           updateAppStateWithHistory({
-            ...appState,
-            panels: [...appState.panels, newTextPanel]
+            ...cur,
+            panels: [...cur.panels, newTextPanel]
           });
           setSelectedPanelIds([newId]);
           setMasterPanelId(newId);
-          setPropertyCopiedToast('Pasted Text as Static Text Element');
-          setTimeout(() => setPropertyCopiedToast(null), 2200);
+          showToast('Pasted Text as Static Text Element');
         }
       }
     } catch (err) {
       console.log('System clipboard read fallback:', err);
     }
-  }, [clipboardPanels, activeDashboardId, appState, updateAppStateWithHistory]);
+  }, [clipboardPanels, activeDashboardId, updateAppStateWithHistory, effectiveEditMode, isClientMode, showToast, store]);
 
-  // Delete Confirmation Handler
+  // Delete Confirmation Handler (single modal, no secondary AppContext modal trigger)
   const handleConfirmDelete = useCallback(() => {
     if (deleteModalConfig.panelIds.length === 0) return;
+    const latest = appStateRef.current;
     const targetIds = deleteModalConfig.panelIds;
-    const nextPanels = appState.panels.filter(p => !targetIds.includes(p.panelId));
-    updateAppStateWithHistory({ ...appState, panels: nextPanels });
-    targetIds.forEach(id => onDeletePanel?.(id));
+    const nextPanels = latest.panels.filter(p => !targetIds.includes(p.panelId));
+    updateAppStateWithHistory({ ...latest, panels: nextPanels });
     setSelectedPanelIds([]);
     setMasterPanelId(null);
     setSelectedNodeInfo(null);
     setDeleteModalConfig({ isOpen: false, panelIds: [], panelNames: [] });
-    setPropertyCopiedToast(`Deleted ${targetIds.length} element(s)`);
-    setTimeout(() => setPropertyCopiedToast(null), 2000);
-  }, [deleteModalConfig, appState, updateAppStateWithHistory, onDeletePanel]);
+    showToast(`Deleted ${targetIds.length} element(s)`, 2000);
+  }, [deleteModalConfig, updateAppStateWithHistory, showToast]);
 
   // Select All Elements
   const handleSelectAll = useCallback(() => {
@@ -1084,9 +1144,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     if (allIds.length > 0) setMasterPanelId(allIds[0]);
   }, [effectiveEditMode, isClientMode, appState.panels, activeDashboardId]);
 
-  // Forward refs for Copy & Paste Visual Properties shortcuts
+  // Forward refs for Copy & Paste Visual Properties + Duplicate shortcuts
   const handleCopyPropertiesRef = useRef<() => void>(() => { });
   const handlePastePropertiesRef = useRef<() => void>(() => { });
+  const handleDuplicateSelectedRef = useRef<() => void>(() => { });
 
   // Global Keyboard Shortcut Listener for Undo, Redo, Cut, Copy, Paste, Duplicate, Delete, Format Painter
   useEffect(() => {
@@ -1115,6 +1176,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
           // Format Painter: Paste Visual Properties
           e.preventDefault();
           handlePastePropertiesRef.current();
+        } else if (e.key === 'd' || e.key === 'D') {
+          e.preventDefault();
+          handleDuplicateSelectedRef.current();
         } else if (e.key === 'c' || e.key === 'C') {
           e.preventDefault();
           handleCopySelected();
@@ -1139,20 +1203,22 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       } else if (e.key === 'Delete' || e.key === 'Backspace' || e.code === 'Delete' || e.code === 'Backspace') {
         if (selectedPanelIds.length > 0) {
           e.preventDefault();
-          const names = appState.panels
-            .filter(p => selectedPanelIds.includes(p.panelId))
-            .map(p => p.panelName || p.type || 'Element');
+          const unlocked = appState.panels.filter(p => selectedPanelIds.includes(p.panelId) && !p.isLocked);
+          if (unlocked.length === 0) {
+            showToast('Selected element(s) are locked');
+            return;
+          }
           setDeleteModalConfig({
             isOpen: true,
-            panelIds: [...selectedPanelIds],
-            panelNames: names
+            panelIds: unlocked.map(p => p.panelId),
+            panelNames: unlocked.map(p => p.panelName || p.type || 'Element')
           });
         }
       }
     };
     window.addEventListener('keydown', handleShortcut);
     return () => window.removeEventListener('keydown', handleShortcut);
-  }, [effectiveEditMode, handleUndo, handleRedo, handleCopySelected, handleCutSelected, handlePasteFromClipboard, handleSelectAll, selectedPanelIds, appState.panels]);
+  }, [effectiveEditMode, handleUndo, handleRedo, handleCopySelected, handleCutSelected, handlePasteFromClipboard, handleSelectAll, selectedPanelIds, appState.panels, showToast]);
 
   // Global Window Paste Event Listener for External Images & Text
   useEffect(() => {
@@ -1263,12 +1329,15 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         }
       }
 
-      // Priority 2: Nudge selected panel(s) canvas position
+      // Priority 2: Nudge selected panel(s) canvas position (respecting isLocked)
       if (selectedPanelIds.length > 0) {
         e.preventDefault();
         const nudgeStep = e.shiftKey ? 10 : (gridSnap ? 10 : 1);
-        const updatedPanels = appState.panels.map(p => {
-          if (selectedPanelIds.includes(p.panelId)) {
+        const latest = appStateRef.current;
+        let didMove = false;
+        const updatedPanels = latest.panels.map(p => {
+          if (selectedPanelIds.includes(p.panelId) && !p.isLocked) {
+            didMove = true;
             let newX = p.x ?? 0;
             let newY = p.y ?? 0;
             if (e.key === 'ArrowLeft') newX = Math.max(0, newX - nudgeStep);
@@ -1279,68 +1348,55 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
           }
           return p;
         });
-        onUpdateAppState({ ...appState, panels: updatedPanels });
+        if (didMove) {
+          updateAppStateWithHistory({ ...latest, panels: updatedPanels });
+        }
       }
     };
 
     window.addEventListener('keydown', handleArrowKeys);
     return () => window.removeEventListener('keydown', handleArrowKeys);
-  }, [effectiveEditMode, selectedNodeInfo, selectedPanelIds, appState, gridSnap, onUpdateAppState]);
+  }, [effectiveEditMode, selectedNodeInfo, selectedPanelIds, gridSnap, updateAppStateWithHistory]);
 
-  // Add Geometrical / Vector Shape to Canvas
+  // Add Geometrical / Vector Shape to Canvas using shared SHAPE_DEFINITIONS
   const handleAddVectorShape = (shapeTypeVal: string) => {
     if (!shapeTypeVal) return;
-    const newId = generateUniqueId('p_shape');
-    const activeConnId = appState.connections?.[0]?.connectionId || '';
-
-    let defaultPoints: Array<{ x: number; y: number }> | undefined;
-    if (shapeTypeVal === 'polyline' || shapeTypeVal === 'line' || shapeTypeVal === 'pipe') {
-      defaultPoints = [
-        { x: 0, y: 50 },
-        { x: 50, y: 50 },
-        { x: 100, y: 50 }
-      ];
-    } else if (shapeTypeVal === 'polygon' || shapeTypeVal === 'custom_polygon') {
-      defaultPoints = [
-        { x: 50, y: 5 },
-        { x: 95, y: 35 },
-        { x: 80, y: 95 },
-        { x: 20, y: 95 },
-        { x: 5, y: 35 }
-      ];
+    const latest = appStateRef.current;
+    const limitCheck = EditionManager.fromState(latest).CanCreateWidget(latest, 1);
+    if (!limitCheck.allowed) {
+      store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+      showToast(limitCheck.reason || 'Widget limit reached');
+      return;
     }
+    const dashObj = latest.dashboards.find(d => d.dashboardId === activeDashboardId);
+    const activeConnId = dashObj?.connectionId || latest.connections?.[0]?.connectionId || '';
+    const newShapePanel = createVectorShapePanel(shapeTypeVal, activeDashboardId, activeConnId, 120, 120);
 
-    const newShapePanel: Panel = {
-      panelId: newId,
-      dashboardId: activeDashboardId,
-      connectionId: activeConnId,
-      panelName: '',
-      type: shapeTypeVal === 'pipe' ? PanelType.PIPE : PanelType.SHAPE,
-      shapeType: shapeTypeVal as any,
-      shapePoints: defaultPoints,
-      topic: 'static/shape',
-      x: 120,
-      y: 120,
-      w: shapeTypeVal === 'line' || shapeTypeVal === 'polyline' ? 220 : shapeTypeVal === 'pipe' ? 240 : 160,
-      h: shapeTypeVal === 'line' || shapeTypeVal === 'polyline' ? 70 : shapeTypeVal === 'pipe' ? 40 : 120,
-      bgColor: shapeTypeVal === 'rectangle' ? 'rgba(15, 23, 42, 0.7)' : 'transparent',
-      borderColor: shapeTypeVal === 'star' ? '#f59e0b' : shapeTypeVal === 'arrow' ? '#10b981' : '#38bdf8',
-      borderWidth: 2,
-      borderRadius: shapeTypeVal === 'circle' ? 999 : 0,
-      textColor: '#ffffff'
-    };
-
-    const nextAppState = {
-      ...appState,
-      panels: [...appState.panels, newShapePanel]
-    };
-    updateAppStateWithHistory(nextAppState);
-    setSelectedPanelIds([newId]);
-    setMasterPanelId(newId);
+    updateAppStateWithHistory({
+      ...latest,
+      panels: [...latest.panels, newShapePanel]
+    });
+    setSelectedPanelIds([newShapePanel.panelId]);
+    setMasterPanelId(newShapePanel.panelId);
   };
 
+  const publishWithOptionalConfirm = useCallback((panel: Panel, targetTopic: string, payload: string | number) => {
+    if (!onPublish || !targetTopic) return;
+    if (panel.confirmPublish) {
+      setConfirmPublishDialog({
+        isOpen: true,
+        panelName: panel.panelName || panel.type,
+        topic: targetTopic,
+        payload,
+        panel
+      });
+      return;
+    }
+    onPublish(targetTopic, payload);
+  }, [onPublish]);
+
   const handleSendTextInput = (panel: Panel, rawVal: string) => {
-    const dynEval = evaluatePanelDynamics(panel, latestValues, panels);
+    const dynEval = evaluatePanelDynamics(panel, latestValues, appState.panels);
     if (dynEval.interlock?.isDisabled) {
       return false;
     }
@@ -1352,51 +1408,58 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
     if (panel.dataType !== 'text') {
       const numVal = Number(trimmed);
+      if (!Number.isFinite(numVal)) {
+        setTextInputErrors(prev => ({
+          ...prev,
+          [panel.panelId]: 'Enter a valid numeric value'
+        }));
+        return false;
+      }
       const min = panel.payloadMin ?? 0;
       const max = panel.payloadMax ?? 100;
-      if (!isNaN(numVal)) {
-        if (numVal < min || numVal > max) {
+      if (numVal < min || numVal > max) {
+        setTextInputErrors(prev => ({
+          ...prev,
+          [panel.panelId]: `Limit error: ${min}..${max}`
+        }));
+        return false;
+      }
+
+      // Integer digits check if configured (e.g. 2 digits = max 99)
+      if (panel.enableDecimalScaling && panel.scaleIntegerDigits) {
+        const intDigits = Math.max(1, Math.min(8, Number(panel.scaleIntegerDigits)));
+        const maxInt = Math.pow(10, intDigits) - 1;
+        const absInt = Math.floor(Math.abs(numVal));
+        if (absInt > maxInt) {
           setTextInputErrors(prev => ({
             ...prev,
-            [panel.panelId]: `Limit error: ${min}..${max}`
+            [panel.panelId]: `Max ${intDigits} integer digits (max ${maxInt})`
           }));
           return false;
         }
+      }
 
-        // Integer digits check if configured (e.g. 2 digits = max 99)
-        if (panel.enableDecimalScaling && panel.scaleIntegerDigits) {
-          const intDigits = Math.max(1, Math.min(8, Number(panel.scaleIntegerDigits)));
-          const maxInt = Math.pow(10, intDigits) - 1;
-          const absInt = Math.floor(Math.abs(numVal));
-          if (absInt > maxInt) {
-            setTextInputErrors(prev => ({
-              ...prev,
-              [panel.panelId]: `Max ${intDigits} integer digits (max ${maxInt})`
-            }));
-            return false;
-          }
-        }
-
-        // Decimal Scaling conversion (Real input e.g. 55.73 -> Integer String "5573")
-        if (panel.enableDecimalScaling) {
-          const fracDigits = panel.scaleFractionDigits !== undefined ? Number(panel.scaleFractionDigits) : 2;
-          const multiplier = panel.scaleDivisor ? Number(panel.scaleDivisor) : Math.pow(10, fracDigits);
-          const scaledInt = Math.round(numVal * multiplier);
-          valueToSend = String(scaledInt);
-        }
+      // Decimal Scaling conversion (Real input e.g. 55.73 -> Integer String "5573")
+      if (panel.enableDecimalScaling) {
+        const fracDigits = panel.scaleFractionDigits !== undefined ? Number(panel.scaleFractionDigits) : 2;
+        const multiplier = panel.scaleDivisor ? Number(panel.scaleDivisor) : Math.pow(10, fracDigits);
+        const scaledInt = Math.round(numVal * multiplier);
+        valueToSend = String(scaledInt);
       }
     }
 
     setTextInputErrors(prev => ({ ...prev, [panel.panelId]: null }));
     const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
     if (onPublish && targetTopic) {
-      onPublish(targetTopic, formatPublishPayload(valueToSend, panel));
+      publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(valueToSend, panel));
     }
-    setTextInputValues(prev => {
-      const next = { ...prev };
-      delete next[panel.panelId];
-      return next;
-    });
+    if (panel.clearOnPublish !== false) {
+      setTextInputValues(prev => {
+        const next = { ...prev };
+        delete next[panel.panelId];
+        return next;
+      });
+    }
     setFocusedInputPanelId(null);
     return true;
   };
@@ -1533,7 +1596,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   // Screen background color
   const screenBgColor = activeDashboard?.canvasBgColor || activeDashboard?.bgColor || '#030712';
 
-  // Close context menu on global click or Escape key
+  // Close context menu / cancel active edit overlays on global click or Escape key
   useEffect(() => {
     const handleGlobalClick = () => {
       if (contextMenu.isOpen) setContextMenu({ isOpen: false, x: 0, y: 0 });
@@ -1541,6 +1604,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setContextMenu({ isOpen: false, x: 0, y: 0 });
+        setSelectedNodeInfo(null);
+        setIsDragging(false);
+        setIsMarqueeSelecting(false);
+        setTransformState(null);
       }
     };
     window.addEventListener('click', handleGlobalClick);
@@ -1551,7 +1618,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     };
   }, [contextMenu.isOpen]);
 
-  // Ctrl + Mouse Wheel & Touch Pinch-to-zoom listener
+  // Ctrl + Mouse Wheel & Touch Pinch-to-zoom listener (refs prevent stale closures & avoid setState-during-render)
   useEffect(() => {
     const canvasEl = canvasRef.current;
     if (!canvasEl) return;
@@ -1560,11 +1627,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         const zoomDelta = e.deltaY < 0 ? 0.05 : -0.05;
-        setZoomLevel(prev => {
-          const next = Math.min(2.0, Math.max(0.5, Number((prev + zoomDelta).toFixed(2))));
-          updateDashboardCanvasSettings({ zoomLevel: next, isAutoFit: false });
-          return next;
-        });
+        const next = Math.min(2.0, Math.max(0.5, Number((zoomLevelRef.current + zoomDelta).toFixed(2))));
+        zoomLevelRef.current = next;
+        setZoomLevel(next);
+        updateDashboardCanvasSettingsRef.current({ zoomLevel: next, isAutoFit: false });
       }
     };
 
@@ -1575,8 +1641,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
           e.touches[0].clientY - e.touches[1].clientY
         );
         touchStartDistRef.current = dist;
-        touchStartZoomRef.current = zoomLevel;
-      } else if (e.touches.length === 1 && (zoomLevel > 1.0 || isPanMode || isSpacePressed)) {
+        touchStartZoomRef.current = zoomLevelRef.current;
+      } else if (e.touches.length === 1 && (zoomLevelRef.current > 1.0 || isPanModeRef.current || isSpacePressedRef.current)) {
         const touch = e.touches[0];
         startPanning(touch.clientX, touch.clientY);
       }
@@ -1591,9 +1657,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         );
         const scaleFactor = currentDist / touchStartDistRef.current;
         const newZoom = Math.min(2.0, Math.max(0.5, Number((touchStartZoomRef.current * scaleFactor).toFixed(2))));
+        zoomLevelRef.current = newZoom;
         setZoomLevel(newZoom);
-        updateDashboardCanvasSettings({ zoomLevel: newZoom, isAutoFit: false });
-      } else if (e.touches.length === 1 && isPanning && canvasRef.current) {
+        updateDashboardCanvasSettingsRef.current({ zoomLevel: newZoom, isAutoFit: false });
+      } else if (e.touches.length === 1 && isPanningRef.current && canvasRef.current) {
         e.preventDefault();
         const touch = e.touches[0];
         const deltaX = touch.clientX - panStartPosRef.current.clientX;
@@ -1605,6 +1672,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
     const handleTouchEnd = () => {
       touchStartDistRef.current = null;
+      if (isPanningRef.current) {
+        setIsPanning(false);
+      }
     };
 
     canvasEl.addEventListener('wheel', handleWheel, { passive: false });
@@ -1618,7 +1688,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       canvasEl.removeEventListener('touchmove', handleTouchMove);
       canvasEl.removeEventListener('touchend', handleTouchEnd);
     };
-  }, [zoomLevel]);
+  }, []);
 
   // Ensure panels have default x, y, w, h if missing
   const getPanelPos = (p: Panel, index: number) => {
@@ -1738,7 +1808,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return p;
     });
 
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   // Helper to scale currently selected panels to fill canvas resolution
@@ -1801,7 +1871,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       };
     });
 
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   // Update selected panel properties
@@ -1813,7 +1883,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   // Copy / Paste Element Visual Properties State
@@ -1903,12 +1973,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
       // 6. Action Button / Switch Styles
       buttonStyle: targetPanel.buttonStyle,
-      buttonText: targetPanel.buttonText,
-      payloadOnText: targetPanel.payloadOnText,
-      payloadOffText: targetPanel.payloadOffText,
       switchSize: targetPanel.switchSize,
       imageFit: targetPanel.imageFit,
-      shapeType: targetPanel.shapeType,
 
       // 7. Graph & Industrial Piping Visuals
       penColor: targetPanel.penColor,
@@ -1922,14 +1988,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       pipeAnimStyle: targetPanel.pipeAnimStyle,
       pipeCornerRadius: targetPanel.pipeCornerRadius,
       symbolAnimType: targetPanel.symbolAnimType,
-      clockFormat: targetPanel.clockFormat
     };
 
     setCopiedProperties(propsToCopy);
     const hasIcon = !!propsToCopy.iconOn;
-    setPropertyCopiedToast(`Copied visual properties (Style, Text${hasIcon ? ', Icon' : ''}) from "${targetPanel.panelName || 'Element'}"`);
-    setTimeout(() => setPropertyCopiedToast(null), 2500);
-  }, [selectedPanelIds, masterPanelId, selectedPanel, masterPanel, appState.panels]);
+    showToast(`Copied visual properties (Style, Text${hasIcon ? ', Icon' : ''}) from "${targetPanel.panelName || 'Element'}"`, 2500);
+  }, [selectedPanelIds, masterPanelId, selectedPanel, masterPanel, appState.panels, showToast]);
 
   const handlePasteProperties = useCallback(() => {
     if (!copiedProperties || selectedPanelIds.length === 0) return;
@@ -2155,9 +2219,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
       const deltaX = (e.clientX - dragStartPos.current.mouseX) / (effectiveScaleX || 1);
       const deltaY = (e.clientY - dragStartPos.current.mouseY) / (effectiveScaleY || 1);
+      const latest = appStateRef.current;
 
-      const updatedPanels = appState.panels.map(p => {
-        if (selectedPanelIds.includes(p.panelId)) {
+      const updatedPanels = latest.panels.map(p => {
+        if (selectedPanelIds.includes(p.panelId) && !p.isLocked) {
           const init = dragStartPos.current.initialPositions[p.panelId];
           if (init) {
             let newX = init.x + deltaX;
@@ -2177,7 +2242,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         return p;
       });
 
-      onUpdateAppState({ ...appState, panels: updatedPanels });
+      onUpdateAppState({ ...latest, panels: updatedPanels });
     };
 
     const handleMouseUp = () => {
@@ -2195,7 +2260,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [isDragging, selectedPanelIds, gridSnap, appState, effectiveScale]);
+  }, [isDragging, selectedPanelIds, gridSnap, effectiveScaleX, effectiveScaleY, onUpdateAppState, updateAppStateWithHistory]);
 
   // Effect for Marquee Drag Box Selection
   useEffect(() => {
@@ -2256,46 +2321,65 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     };
   }, [isMarqueeSelecting, panels, getCanvasCoords]);
 
-  // Effect for Node Point Vertex Dragging
+  // Effect for Node Point Vertex Dragging (rotation-aware + undoable)
   useEffect(() => {
     const handleNodeMouseMove = (e: MouseEvent) => {
       if (!draggingNode || !canvasRef.current) return;
       const { panelId, nodeIndex } = draggingNode;
-      const targetPanel = appState.panels.find(p => p.panelId === panelId);
-      if (!targetPanel) return;
+      const latest = appStateRef.current;
+      const targetPanel = latest.panels.find(p => p.panelId === panelId);
+      if (!targetPanel || targetPanel.isLocked) return;
 
-      const el = document.getElementById(`hmi-panel-${panelId}`);
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) return;
+      const dashPanels = latest.panels.filter(p => p.dashboardId === activeDashboardId);
+      const pIdx = dashPanels.findIndex(p => p.panelId === panelId);
+      const pos = getPanelPos(targetPanel, pIdx >= 0 ? pIdx : 0);
+      if (pos.w <= 0 || pos.h <= 0) return;
 
-      const mouseRelX = e.clientX - rect.left;
-      const mouseRelY = e.clientY - rect.top;
+      const { x: mouseCanvasX, y: mouseCanvasY } = getCanvasCoords(e.clientX, e.clientY);
+      const cx = pos.x + pos.w / 2;
+      const cy = pos.y + pos.h / 2;
+      let localX = mouseCanvasX - cx;
+      let localY = mouseCanvasY - cy;
 
-      const pctX = Math.max(0, Math.min(100, Math.round((mouseRelX / rect.width) * 100)));
-      const pctY = Math.max(0, Math.min(100, Math.round((mouseRelY / rect.height) * 100)));
+      if (targetPanel.rotation) {
+        const rad = (-targetPanel.rotation * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const rx = localX * cos - localY * sin;
+        const ry = localX * sin + localY * cos;
+        localX = rx;
+        localY = ry;
+      }
 
+      const mouseRelX = localX + pos.w / 2;
+      const mouseRelY = localY + pos.h / 2;
+
+      const pctX = Math.max(0, Math.min(100, Math.round((mouseRelX / pos.w) * 100)));
+      const pctY = Math.max(0, Math.min(100, Math.round((mouseRelY / pos.h) * 100)));
+
+      const isLinearOrPipe = targetPanel.shapeType === 'polyline' || targetPanel.shapeType === 'line' || targetPanel.shapeType === 'pipe' || targetPanel.type === PanelType.PIPE;
       const currentPoints = targetPanel.shapePoints
         ? [...targetPanel.shapePoints]
-        : targetPanel.shapeType === 'polyline' || targetPanel.shapeType === 'line'
-          ? [{ x: 0, y: 50 }, { x: 50, y: 20 }, { x: 100, y: 50 }]
+        : isLinearOrPipe
+          ? [{ x: 0, y: 50 }, { x: 50, y: 50 }, { x: 100, y: 50 }]
           : [{ x: 50, y: 5 }, { x: 95, y: 35 }, { x: 80, y: 95 }, { x: 20, y: 95 }, { x: 5, y: 35 }];
 
       currentPoints[nodeIndex] = { x: pctX, y: pctY };
 
-      const updatedPanels = appState.panels.map(p => {
+      const updatedPanels = latest.panels.map(p => {
         if (p.panelId === panelId) {
           return { ...p, shapePoints: currentPoints };
         }
         return p;
       });
 
-      onUpdateAppState({ ...appState, panels: updatedPanels });
+      onUpdateAppState({ ...latest, panels: updatedPanels });
     };
 
     const handleNodeMouseUp = () => {
       if (draggingNode) {
         setDraggingNode(null);
+        updateAppStateWithHistory(appStateRef.current);
       }
     };
 
@@ -2307,7 +2391,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         window.removeEventListener('mouseup', handleNodeMouseUp);
       };
     }
-  }, [draggingNode, appState, onUpdateAppState]);
+  }, [draggingNode, activeDashboardId, getCanvasCoords, onUpdateAppState, updateAppStateWithHistory]);
 
   // Motion Path Node Manipulation Handlers
   const handleAddMotionPathNode = (panel: Panel) => {
@@ -2329,7 +2413,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       motionEndY: newPts[newPts.length - 1].y
     };
     const updatedPanels = appState.panels.map(p => p.panelId === panel.panelId ? updated : p);
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleRemoveMotionPathNode = (panel: Panel) => {
@@ -2345,7 +2429,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       motionEndY: newPts[newPts.length - 1].y
     };
     const updatedPanels = appState.panels.map(p => p.panelId === panel.panelId ? updated : p);
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleToggleMotionOrient = (panel: Panel) => {
@@ -2354,7 +2438,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       motionOrientToPath: !panel.motionOrientToPath
     };
     const updatedPanels = appState.panels.map(p => p.panelId === panel.panelId ? updated : p);
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   // Motion Path Node Handle Dragging Handler
@@ -2368,11 +2452,13 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     const handleMotionMouseMove = (e: MouseEvent) => {
       if (!draggingMotionHandle || !canvasRef.current) return;
       const { panelId, nodeIndex } = draggingMotionHandle;
-      const targetPanel = appState.panels.find(p => p.panelId === panelId);
-      if (!targetPanel) return;
+      const latest = appStateRef.current;
+      const targetPanel = latest.panels.find(p => p.panelId === panelId);
+      if (!targetPanel || targetPanel.isLocked) return;
 
-      const idx = panels.findIndex(p => p.panelId === panelId);
-      const pos = getPanelPos(targetPanel, idx);
+      const dashPanels = latest.panels.filter(p => p.dashboardId === activeDashboardId);
+      const idx = dashPanels.findIndex(p => p.panelId === panelId);
+      const pos = getPanelPos(targetPanel, idx >= 0 ? idx : 0);
 
       const { x: mouseCanvasX, y: mouseCanvasY } = getCanvasCoords(e.clientX, e.clientY);
 
@@ -2393,7 +2479,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         return pt;
       });
 
-      const updatedPanels = appState.panels.map(p => {
+      const updatedPanels = latest.panels.map(p => {
         if (p.panelId === panelId) {
           return {
             ...p,
@@ -2407,7 +2493,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         return p;
       });
 
-      onUpdateAppState({ ...appState, panels: updatedPanels });
+      onUpdateAppState({ ...latest, panels: updatedPanels });
     };
 
     const handleMotionMouseUp = () => {
@@ -2425,7 +2511,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         window.removeEventListener('mouseup', handleMotionMouseUp);
       };
     }
-  }, [draggingMotionHandle, appState, effectiveScale, gridSnap, onUpdateAppState, panels, updateAppStateWithHistory]);
+  }, [draggingMotionHandle, activeDashboardId, effectiveScaleX, effectiveScaleY, getCanvasCoords, gridSnap, onUpdateAppState, updateAppStateWithHistory]);
 
   // Resize & Rotation Transformation State
   const [transformState, setTransformState] = useState<{
@@ -2535,8 +2621,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       centerY = rect.top + rect.height / 2;
     } else if (canvasRef.current) {
       const canvasRect = canvasRef.current.getBoundingClientRect();
-      centerX = canvasRect.left + pos.x + pos.w / 2;
-      centerY = canvasRect.top + pos.y + pos.h / 2;
+      const scrollLeft = canvasRef.current.scrollLeft || 0;
+      const scrollTop = canvasRef.current.scrollTop || 0;
+      const offsetX = isAutoFit ? autoFitOffset.left : 0;
+      const offsetY = isAutoFit ? autoFitOffset.top : 0;
+      centerX = canvasRect.left - scrollLeft + offsetX + (pos.x + pos.w / 2) * (effectiveScaleX || 1);
+      centerY = canvasRect.top - scrollTop + offsetY + (pos.y + pos.h / 2) * (effectiveScaleY || 1);
     }
 
     setTransformState({
@@ -2571,12 +2661,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         initialY,
         initialW,
         initialH,
+        initialRotation,
         centerX,
         centerY
       } = transformState;
 
       const deltaX = (e.clientX - initialMouseX) / (effectiveScaleX || 1);
       const deltaY = (e.clientY - initialMouseY) / (effectiveScaleY || 1);
+      const latest = appStateRef.current;
 
       if (type === 'resize' && isGroupTransform && initialGroupBounds && initialPanelsState) {
         let newMinX = initialGroupBounds.minX;
@@ -2632,7 +2724,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         const factorX = initialGroupBounds.w > 0 ? (newW / initialGroupBounds.w) : 1;
         const factorY = initialGroupBounds.h > 0 ? (newH / initialGroupBounds.h) : 1;
 
-        const updatedPanels = appState.panels.map(p => {
+        const updatedPanels = latest.panels.map(p => {
+          if (p.isLocked) return p;
           const init = initialPanelsState[p.panelId];
           if (!init) return p;
 
@@ -2644,7 +2737,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
           let panelW = init.w * factorX;
           let panelH = init.h * factorY;
 
-          // Industrial SCADA protection: Circular gauges, round shapes or lamps never distort into ovals
           const isCircular = p.type === 'gauge' || p.displayType === 'gauge' || p.shapeType === 'circle';
           if (isCircular) {
             const circScale = Math.min(factorX, factorY);
@@ -2675,7 +2767,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
           };
         });
 
-        onUpdateAppState({ ...appState, panels: updatedPanels });
+        onUpdateAppState({ ...latest, panels: updatedPanels });
         return;
       }
 
@@ -2684,43 +2776,74 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         let newY = initialY;
         let newW = initialW;
         let newH = initialH;
-
         const minSize = 20;
 
-        if (handle?.includes('e')) {
-          newW = Math.max(minSize, initialW + deltaX);
-        }
-        if (handle?.includes('s')) {
-          newH = Math.max(minSize, initialH + deltaY);
-        }
-        if (handle?.includes('w')) {
-          const potentialW = Math.max(minSize, initialW - deltaX);
-          newX = initialX + (initialW - potentialW);
-          newW = potentialW;
-        }
-        if (handle?.includes('n')) {
-          const potentialH = Math.max(minSize, initialH - deltaY);
-          newY = initialY + (initialH - potentialH);
-          newH = potentialH;
+        if (initialRotation) {
+          // Project world drag delta into element's rotated local frame and preserve opposite anchor
+          const rad = (initialRotation * Math.PI) / 180;
+          const cos = Math.cos(rad);
+          const sin = Math.sin(rad);
+          const localDeltaX = deltaX * cos + deltaY * sin;
+          const localDeltaY = -deltaX * sin + deltaY * cos;
+
+          if (handle?.includes('e')) newW = Math.max(minSize, initialW + localDeltaX);
+          if (handle?.includes('s')) newH = Math.max(minSize, initialH + localDeltaY);
+          if (handle?.includes('w')) newW = Math.max(minSize, initialW - localDeltaX);
+          if (handle?.includes('n')) newH = Math.max(minSize, initialH - localDeltaY);
+
+          if (gridSnap) {
+            newW = Math.max(minSize, Math.round(newW / 10) * 10);
+            newH = Math.max(minSize, Math.round(newH / 10) * 10);
+          } else {
+            newW = Math.round(newW);
+            newH = Math.round(newH);
+          }
+
+          const localShiftX = handle?.includes('w') ? (initialW - newW) / 2 : handle?.includes('e') ? (newW - initialW) / 2 : 0;
+          const localShiftY = handle?.includes('n') ? (initialH - newH) / 2 : handle?.includes('s') ? (newH - initialH) / 2 : 0;
+          const worldCenterShiftX = localShiftX * cos - localShiftY * sin;
+          const worldCenterShiftY = localShiftX * sin + localShiftY * cos;
+
+          const newCenterX = initialX + initialW / 2 + worldCenterShiftX;
+          const newCenterY = initialY + initialH / 2 + worldCenterShiftY;
+          newX = Math.max(0, Math.round(newCenterX - newW / 2));
+          newY = Math.max(0, Math.round(newCenterY - newH / 2));
+        } else {
+          if (handle?.includes('e')) {
+            newW = Math.max(minSize, initialW + deltaX);
+          }
+          if (handle?.includes('s')) {
+            newH = Math.max(minSize, initialH + deltaY);
+          }
+          if (handle?.includes('w')) {
+            const potentialW = Math.max(minSize, initialW - deltaX);
+            newX = initialX + (initialW - potentialW);
+            newW = potentialW;
+          }
+          if (handle?.includes('n')) {
+            const potentialH = Math.max(minSize, initialH - deltaY);
+            newY = initialY + (initialH - potentialH);
+            newH = potentialH;
+          }
+
+          if (gridSnap) {
+            newX = Math.round(newX / 10) * 10;
+            newY = Math.round(newY / 10) * 10;
+            newW = Math.max(minSize, Math.round(newW / 10) * 10);
+            newH = Math.max(minSize, Math.round(newH / 10) * 10);
+          }
+
+          newX = Math.max(0, newX);
+          newY = Math.max(0, newY);
         }
 
-        if (gridSnap) {
-          newX = Math.round(newX / 10) * 10;
-          newY = Math.round(newY / 10) * 10;
-          newW = Math.round(newW / 10) * 10;
-          newH = Math.round(newH / 10) * 10;
-        }
-
-        newX = Math.max(0, newX);
-        newY = Math.max(0, newY);
-
-        const updatedPanels = appState.panels.map(p => {
-          if (p.panelId === panelId) {
+        const updatedPanels = latest.panels.map(p => {
+          if (p.panelId === panelId && !p.isLocked) {
             return { ...p, x: newX, y: newY, w: newW, h: newH };
           }
           return p;
         });
-        onUpdateAppState({ ...appState, panels: updatedPanels });
+        onUpdateAppState({ ...latest, panels: updatedPanels });
       } else if (type === 'rotate') {
         const radians = Math.atan2(e.clientY - centerY, e.clientX - centerX);
         let deg = Math.round((radians * 180) / Math.PI + 90);
@@ -2734,13 +2857,13 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
         deg = deg % 360;
 
-        const updatedPanels = appState.panels.map(p => {
-          if (p.panelId === panelId) {
+        const updatedPanels = latest.panels.map(p => {
+          if (p.panelId === panelId && !p.isLocked) {
             return { ...p, rotation: deg };
           }
           return p;
         });
-        onUpdateAppState({ ...appState, panels: updatedPanels });
+        onUpdateAppState({ ...latest, panels: updatedPanels });
       }
     };
 
@@ -2758,22 +2881,23 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [transformState, gridSnap, appState, onUpdateAppState, lockGroupRatio, effectiveScaleX, effectiveScaleY]);
+  }, [transformState, gridSnap, onUpdateAppState, updateAppStateWithHistory, lockGroupRatio, effectiveScaleX, effectiveScaleY]);
 
-  // Alignment Tools (With Respect to Master Reference Element)
+  // Alignment Tools (With Respect to Master Reference Element, skipping locked elements)
   const alignSelectedPanels = (
     type: 'left' | 'centerH' | 'right' | 'top' | 'centerV' | 'bottom' | 'sameW' | 'sameH' | 'distH' | 'distV'
   ) => {
     if (selectedPanelIds.length < 2) return;
-    const selectedPanels = appState.panels.filter(p => selectedPanelIds.includes(p.panelId));
+    const latest = appStateRef.current;
+    const selectedPanels = latest.panels.filter(p => selectedPanelIds.includes(p.panelId) && !p.isLocked);
     if (selectedPanels.length === 0) return;
 
     const refMaster = masterPanel || selectedPanels[0];
     const refIdx = panels.findIndex(p => p.panelId === refMaster.panelId);
     const refPos = getPanelPos(refMaster, refIdx);
 
-    let updatedPanels = appState.panels.map(p => {
-      if (!selectedPanelIds.includes(p.panelId)) return p;
+    let updatedPanels = latest.panels.map(p => {
+      if (!selectedPanelIds.includes(p.panelId) || p.isLocked) return p;
       const idx = panels.findIndex(item => item.panelId === p.panelId);
       const pos = getPanelPos(p, idx);
 
@@ -2845,7 +2969,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
     }
 
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   // Grouping & Ungrouping
@@ -2871,22 +2995,23 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleUngroupSingle = (groupId: string) => {
-    const updatedPanels = appState.panels.map(p => {
-      if (p.groupId === groupId) {
+    const cur = appStateRef.current;
+    const updatedPanels = cur.panels.map(p => {
+      if (p.groupId === groupId && p.dashboardId === activeDashboardId) {
         const { groupId: gid, groupName, ...rest } = p;
         return rest;
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...cur, panels: updatedPanels });
   };
 
   const handleSelectGroup = (groupId: string) => {
-    const groupMembers = appState.panels.filter(p => p.groupId === groupId).map(p => p.panelId);
+    const groupMembers = appStateRef.current.panels.filter(p => p.groupId === groupId && p.dashboardId === activeDashboardId).map(p => p.panelId);
     setSelectedPanelIds(groupMembers);
     if (groupMembers.length > 0) setMasterPanelId(groupMembers[0]);
     setActiveSubPartSelection(null);
@@ -2918,7 +3043,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleAddDynamicRule = (panelId: string, partId: string | null, ruleType: DynamicPropertyType) => {
@@ -3043,7 +3168,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return p;
     });
 
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleDeleteDynamicRule = (panelId: string, partId: string | null, ruleId: string) => {
@@ -3074,7 +3199,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return p;
     });
 
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleToggleDynamicRule = (panelId: string, partId: string | null, ruleId: string) => {
@@ -3105,7 +3230,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return p;
     });
 
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleToggleVisibility = (panelId: string) => {
@@ -3115,7 +3240,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleToggleLock = (panelId: string) => {
@@ -3125,41 +3250,44 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleToggleGroupVisibility = (groupId: string) => {
-    const groupPanels = appState.panels.filter(p => p.groupId === groupId);
+    const cur = appStateRef.current;
+    const groupPanels = cur.panels.filter(p => p.groupId === groupId && p.dashboardId === activeDashboardId);
     const isAllHidden = groupPanels.every(p => p.isHidden);
-    const updatedPanels = appState.panels.map(p => {
-      if (p.groupId === groupId) {
+    const updatedPanels = cur.panels.map(p => {
+      if (p.groupId === groupId && p.dashboardId === activeDashboardId) {
         return { ...p, isHidden: !isAllHidden };
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...cur, panels: updatedPanels });
   };
 
   const handleToggleGroupLock = (groupId: string) => {
-    const groupPanels = appState.panels.filter(p => p.groupId === groupId);
+    const cur = appStateRef.current;
+    const groupPanels = cur.panels.filter(p => p.groupId === groupId && p.dashboardId === activeDashboardId);
     const isAllLocked = groupPanels.every(p => p.isLocked);
-    const updatedPanels = appState.panels.map(p => {
-      if (p.groupId === groupId) {
+    const updatedPanels = cur.panels.map(p => {
+      if (p.groupId === groupId && p.dashboardId === activeDashboardId) {
         return { ...p, isLocked: !isAllLocked };
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...cur, panels: updatedPanels });
   };
 
   const handleRenameGroup = (groupId: string, newName: string) => {
-    const updatedPanels = appState.panels.map(p => {
-      if (p.groupId === groupId) {
+    const cur = appStateRef.current;
+    const updatedPanels = cur.panels.map(p => {
+      if (p.groupId === groupId && p.dashboardId === activeDashboardId) {
         return { ...p, groupName: newName };
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...cur, panels: updatedPanels });
   };
 
   const handleReorderZIndex = (panelId: string, action: 'up' | 'down' | 'top' | 'bottom') => {
@@ -3213,13 +3341,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
   const handleDeleteGroup = (groupId: string) => {
-    const updatedPanels = appState.panels.filter(p => p.groupId !== groupId);
-    setSelectedPanelIds(prev => prev.filter(id => !appState.panels.some(p => p.groupId === groupId && p.panelId === id)));
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    const cur = appStateRef.current;
+    const updatedPanels = cur.panels.filter(p => !(p.groupId === groupId && p.dashboardId === activeDashboardId));
+    setSelectedPanelIds(prev => prev.filter(id => !cur.panels.some(p => p.groupId === groupId && p.dashboardId === activeDashboardId && p.panelId === id)));
+    updateAppStateWithHistory({ ...cur, panels: updatedPanels });
   };
 
   const handleUpdatePanelPropSingle = (panelId: string, key: keyof Panel, value: any) => {
@@ -3229,43 +3358,65 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       }
       return p;
     });
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    updateAppStateWithHistory({ ...appStateRef.current, panels: updatedPanels });
   };
 
-  // Duplicate / Clone Selected
-  const handleDuplicateSelected = () => {
+  // Duplicate / Clone Selected (deep clone + EditionManager check + remapped group/rule IDs)
+  const handleDuplicateSelected = useCallback(() => {
     if (!effectiveEditMode || isClientMode) return;
     if (selectedPanelIds.length === 0) return;
-    const selectedPanels = appState.panels.filter(p => selectedPanelIds.includes(p.panelId));
+    const latest = appStateRef.current;
+    const selectedPanels = latest.panels.filter(p => selectedPanelIds.includes(p.panelId));
+    if (selectedPanels.length === 0) return;
+
+    const limitCheck = EditionManager.fromState(latest).CanCreateWidget(latest, selectedPanels.length);
+    if (!limitCheck.allowed) {
+      store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+      showToast(limitCheck.reason || 'Widget limit reached');
+      return;
+    }
+
+    const groupIdMap = new Map<string, string>();
     const newPanels: Panel[] = [];
     const newSelectedIds: string[] = [];
 
     selectedPanels.forEach(p => {
-      const newId = `p_copy_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const cloned: Panel = {
-        ...p,
-        panelId: newId,
-        panelName: `${p.panelName} (Copy)`,
+      const cloned = clonePanelWithFreshIds(p, {
+        appendCopySuffix: true,
         x: (p.x ?? 20) + 20,
-        y: (p.y ?? 20) + 20
-      };
+        y: (p.y ?? 20) + 20,
+        groupIdMap
+      });
       newPanels.push(cloned);
-      newSelectedIds.push(newId);
+      newSelectedIds.push(cloned.panelId);
     });
 
-    updateAppStateWithHistory({ ...appState, panels: [...appState.panels, ...newPanels] });
+    updateAppStateWithHistory({ ...latest, panels: [...latest.panels, ...newPanels] });
     setSelectedPanelIds(newSelectedIds);
     setMasterPanelId(newSelectedIds[0] || null);
-  };
+    showToast(`Duplicated ${newPanels.length} element(s)`);
+  }, [effectiveEditMode, isClientMode, selectedPanelIds, updateAppStateWithHistory, showToast, store]);
 
-  // Delete Selected
+  useEffect(() => {
+    handleDuplicateSelectedRef.current = handleDuplicateSelected;
+  }, [handleDuplicateSelected]);
+
+  // Delete Selected (respects isLocked)
   const handleDeleteSelected = () => {
     if (!effectiveEditMode || isClientMode) return;
     if (selectedPanelIds.length === 0) return;
-    const updatedPanels = appState.panels.filter(p => !selectedPanelIds.includes(p.panelId));
-    updateAppStateWithHistory({ ...appState, panels: updatedPanels });
+    const latest = appStateRef.current;
+    const unlockedIds = new Set(latest.panels.filter(p => selectedPanelIds.includes(p.panelId) && !p.isLocked).map(p => p.panelId));
+    if (unlockedIds.size === 0) {
+      showToast('Selected element(s) are locked');
+      return;
+    }
+    const updatedPanels = latest.panels.filter(p => !unlockedIds.has(p.panelId));
+    updateAppStateWithHistory({ ...latest, panels: updatedPanels });
     setSelectedPanelIds([]);
     setMasterPanelId(null);
+    setSelectedNodeInfo(null);
+    showToast(`Deleted ${unlockedIds.size} element(s)`);
   };
 
 
@@ -3276,13 +3427,23 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     format: 'svg' | 'png',
     bindingConfig?: { dataSourceMode?: 'driver' | 'mqtt'; driverTagId?: string; topic?: string }
   ) => {
-    const activeConnId = appState.connections?.[0]?.connectionId || '';
-    const newId = `p_sym_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const latest = appStateRef.current;
+    const limitCheck = EditionManager.fromState(latest).CanCreateWidget(latest, 1);
+    if (!limitCheck.allowed) {
+      store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+      showToast(limitCheck.reason || 'Widget limit reached');
+      return;
+    }
+    const dashObj = latest.dashboards.find(d => d.dashboardId === activeDashboardId);
+    const activeConnId = dashObj?.connectionId || latest.connections?.[0]?.connectionId || '';
+    const newId = generateUniqueId('p_sym');
 
     let imageUrl = `data:image/svg+xml;utf8,${encodeURIComponent(symbol.svgContent)}`;
+    let renderAsPng = false;
     if (format === 'png') {
       try {
         imageUrl = await convertSvgToPngDataUrl(symbol.svgContent, symbol.defaultW * 2, symbol.defaultH * 2);
+        renderAsPng = true;
       } catch (err) {
         console.warn('PNG conversion fallback to SVG:', err);
       }
@@ -3290,12 +3451,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
     // Determine default symbol state display mode based on category / id
     let defaultAnimType: 'digital_on_off' | 'analog_level' | 'analog_valve_angle' | 'motor_rotation' | 'none' = 'none';
-    if (symbol.category === 'tanks' || symbol.category === 'silos') {
-      defaultAnimType = 'analog_level';
-    } else if (symbol.id === 'valve_control') {
-      defaultAnimType = 'analog_valve_angle';
-    } else if (symbol.category === 'valves') {
-      defaultAnimType = 'digital_on_off';
+    if (!renderAsPng) {
+      if (symbol.category === 'tanks' || symbol.category === 'silos') {
+        defaultAnimType = 'analog_level';
+      } else if (symbol.id === 'valve_control') {
+        defaultAnimType = 'analog_valve_angle';
+      } else if (symbol.category === 'valves') {
+        defaultAnimType = 'digital_on_off';
+      }
     }
 
     const dataSourceMode = bindingConfig?.dataSourceMode || 'driver';
@@ -3311,9 +3474,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       topic: topic,
       dataSourceMode: dataSourceMode,
       driverTagId: driverTagId,
-      symbolId: symbol.id,
+      symbolId: renderAsPng ? undefined : symbol.id,
       symbolCategory: symbol.category,
-      symbolAnimType: defaultAnimType,
+      symbolAnimType: renderAsPng ? undefined : defaultAnimType,
       payloadMin: 0,
       payloadMax: 100,
       lowThreshold: 20,
@@ -3328,7 +3491,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       iconColorOn: '#10b981',
       iconColorOff: '#ef4444',
       imageUrl: imageUrl,
-      staticText: symbol.svgContent,
+      staticText: renderAsPng ? undefined : symbol.svgContent,
       x: 160,
       y: 120,
       w: symbol.defaultW,
@@ -3340,18 +3503,18 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       opacity: 1
     };
 
+    const cur = appStateRef.current;
     updateAppStateWithHistory({
-      ...appState,
-      panels: [...appState.panels, newSymbolPanel]
+      ...cur,
+      panels: [...cur.panels, newSymbolPanel]
     });
     setSelectedPanelIds([newId]);
     setMasterPanelId(newId);
     setIsSymbolLibraryOpen(false);
-    setPropertyCopiedToast(`Added ${symbol.name} (${format.toUpperCase()})`);
-    setTimeout(() => setPropertyCopiedToast(null), 2500);
+    showToast(`Added ${symbol.name} (${format.toUpperCase()})`, 2500);
   };
 
-  // Import Media Files (JPG, JPEG, PNG, GIF, SVG) to Canvas
+  // Import Media Files (JPG, JPEG, PNG, GIF, SVG) to Canvas (reads fresh appStateRef & records history)
   const handleMediaImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
@@ -3360,7 +3523,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     let loadedCount = 0;
     const importedPanels: Panel[] = [];
     const newIds: string[] = [];
-    const activeConnId = appState.connections?.[0]?.connectionId || '';
+    const latestInit = appStateRef.current;
+    const dashObj = latestInit.dashboards.find(d => d.dashboardId === activeDashboardId);
+    const activeConnId = dashObj?.connectionId || latestInit.connections?.[0]?.connectionId || '';
 
     fileList.forEach((file: File, index) => {
       const reader = new FileReader();
@@ -3368,7 +3533,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         const dataUrl = ev.target?.result as string;
         loadedCount++;
         if (dataUrl) {
-          const newId = `p_img_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 6)}`;
+          const newId = generateUniqueId('p_img');
           const cleanName = file.name.replace(/\.[^/.]+$/, "");
           const mediaPanel: Panel = {
             panelId: newId,
@@ -3379,8 +3544,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             topic: `static/media`,
             imageUrl: dataUrl,
             staticText: dataUrl,
-            x: 80 + index * 25,
-            y: 80 + index * 25,
+            x: 80 + index * 20,
+            y: 80 + index * 20,
             w: 220,
             h: 160,
             bgColor: 'transparent',
@@ -3395,9 +3560,16 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         }
 
         if (loadedCount === fileList.length && importedPanels.length > 0) {
-          onUpdateAppState({
-            ...appState,
-            panels: [...appState.panels, ...importedPanels]
+          const cur = appStateRef.current;
+          const limitCheck = EditionManager.fromState(cur).CanCreateWidget(cur, importedPanels.length);
+          if (!limitCheck.allowed) {
+            store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+            showToast(limitCheck.reason || 'Widget limit reached');
+            return;
+          }
+          updateAppStateWithHistory({
+            ...cur,
+            panels: [...cur.panels, ...importedPanels]
           });
           setSelectedPanelIds(newIds);
           setMasterPanelId(newIds[0] || null);
@@ -3448,6 +3620,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
   // Handle Publish / Setpoint click
   const handlePanelInteract = (panel: Panel) => {
+    // Strictly block runtime clicks/navigation while in Design/Edit mode
+    if (effectiveEditMode) return;
+
     // Block interaction on 10+ widgets in Community Mode
     if (isCommunityMode && panels.findIndex(p => p.panelId === panel.panelId) >= 10) {
       store.setCommunityLimitNotice?.("Community Edition Limit: Active HMI is limited to 10 active widgets. Widgets beyond the 10th are disabled. Upgrade to Engineering Studio for unlimited widgets.");
@@ -3468,9 +3643,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return;
     }
 
-    if (effectiveEditMode) return;
-
-    const dynEval = evaluatePanelDynamics(panel, latestValues, panels);
+    const dynEval = evaluatePanelDynamics(panel, latestValues, appState.panels);
     if (dynEval.interlock?.isDisabled) {
       return;
     }
@@ -3489,12 +3662,15 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       const currentVal = liveData?.val;
       const onVal = panel.payloadOn ?? '1';
       const offVal = panel.payloadOff ?? '0';
-      const newPayload = (currentVal === true || String(currentVal) === '1' || String(currentVal).toLowerCase() === 'true' || String(currentVal) === String(onVal)) ? offVal : onVal;
+      const hasExplicitOn = panel.payloadOn !== undefined && panel.payloadOn !== '';
+      const isCurrentlyOn = hasExplicitOn
+        ? String(currentVal) === String(onVal)
+        : (currentVal === true || String(currentVal) === '1' || String(currentVal).toLowerCase() === 'true');
+      const newPayload = isCurrentlyOn ? offVal : onVal;
 
       const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim() || panel.panelId;
       if (onPublish && targetTopic) {
-        const formatted = formatPublishPayload(newPayload, panel);
-        onPublish(targetTopic, formatted);
+        publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(newPayload, panel));
       }
       return;
     }
@@ -3516,17 +3692,11 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         const currentVal = liveData?.val;
         const isCurrentlyOn = String(currentVal) === String(onVal);
         const nextPayload = isCurrentlyOn ? offVal : onVal;
-        onPublish(targetTopic, formatPublishPayload(nextPayload, panel));
+        publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(nextPayload, panel));
       } else if (act === 'set_bit') {
-        onPublish(targetTopic, formatPublishPayload(onVal, panel));
+        publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(onVal, panel));
       } else if (act === 'reset_bit') {
-        onPublish(targetTopic, formatPublishPayload(offVal, panel));
-      } else {
-        // Momentary button triggered on container: pulse ON then reset after 200ms
-        onPublish(targetTopic, formatPublishPayload(onVal, panel));
-        setTimeout(() => {
-          onPublish(targetTopic, formatPublishPayload(offVal, panel));
-        }, 200);
+        publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(offVal, panel));
       }
       return;
     }
@@ -3793,7 +3963,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     }
 
     if (newPanels.length > 0) {
-      onUpdateAppState({ ...appState, panels: [...appState.panels, ...newPanels] });
+      updateAppStateWithHistory({ ...appStateRef.current, panels: [...appStateRef.current.panels, ...newPanels] });
     }
   };
 
@@ -3841,6 +4011,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                     <button
                       type="button"
                       onClick={onOpenAddPanel}
+                      title="Open Element Library (+ Add Element)"
+                      aria-label="Add Element"
                       className="px-2 sm:px-2.5 py-1 bg-sky-500 hover:bg-sky-400 text-slate-950 font-extrabold text-xs uppercase tracking-wider rounded-xl shadow transition-all flex items-center space-x-1 cursor-pointer shrink-0 active:scale-95"
                     >
                       <i className="fas fa-plus text-xs"></i>
@@ -3879,10 +4051,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                     </div>
 
                     {/* Quick Add Geometrical / Vector Shape Dropdown */}
-                    <div className="flex items-center space-x-1 bg-slate-950 px-1.5 py-1 rounded-xl border border-slate-800 shrink-0" title="Quick Add Geometrical / Vector Shape">
+                    <div className="flex items-center space-x-1 bg-slate-950 px-1.5 py-1 rounded-xl border border-slate-800 shrink-0">
                       <i className="fas fa-shapes text-xs text-amber-400"></i>
                       <select
                         defaultValue=""
+                        title="Quick Add Geometrical / Vector Shape"
+                        aria-label="Add Shape"
                         onChange={(e) => {
                           if (e.target.value) {
                             handleAddVectorShape(e.target.value);
@@ -3892,15 +4066,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         className="bg-transparent text-xs font-bold text-amber-300 outline-none cursor-pointer max-w-[100px] sm:max-w-[125px]"
                       >
                         <option value="" disabled className="bg-slate-900 text-slate-400">+ Add Shape...</option>
-                        <option value="rectangle" className="bg-slate-900 text-white">Rectangle</option>
-                        <option value="circle" className="bg-slate-900 text-white">Circle / Ellipse</option>
-                        <option value="line" className="bg-slate-900 text-white">Vector Line</option>
-                        <option value="polyline" className="bg-slate-900 text-white">Bendable Polyline</option>
-                        <option value="pipe" className="bg-slate-900 text-white">Process Pipe</option>
-                        <option value="triangle" className="bg-slate-900 text-white">Triangle</option>
-                        <option value="polygon" className="bg-slate-900 text-white">Custom Polygon</option>
-                        <option value="star" className="bg-slate-900 text-white">Vector Star</option>
-                        <option value="arrow" className="bg-slate-900 text-white">Vector Arrow</option>
+                        {SHAPE_LIST.map(shape => (
+                          <option key={shape.id} value={shape.id} className="bg-slate-900 text-white">{shape.label}</option>
+                        ))}
                       </select>
                     </div>
 
@@ -3941,7 +4109,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                       <i className={`fas ${isLeftDockOpen ? 'fa-table-columns' : 'fa-folder-tree'} text-xs ${isLeftDockOpen ? 'text-sky-400' : 'text-slate-400'}`}></i>
                       <span>Studio Dock</span>
                       <span className="text-[9px] font-mono bg-slate-950/80 px-1 py-0.2 rounded border border-slate-800 text-slate-400">
-                        {activeDockTab === 'explorer' ? 'Tree' : 'Config'}
+                        {activeDockTab === 'explorer' ? 'Tree' : activeDockTab === 'dynamics' ? 'Dynamics' : 'Config'}
                       </span>
                     </button>
 
@@ -3998,6 +4166,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                 {/* Quick HMI Preset Template Dropdown */}
                 {panels.length === 0 && (
                   <select
+                    title="Load Quick Demo HMI Template"
+                    aria-label="Load Template"
                     onChange={(e) => {
                       if (e.target.value) {
                         handleLoadPresetTemplate(e.target.value);
@@ -4056,13 +4226,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                   >
                     <i className="fas fa-minus"></i>
                   </button>
-                  <span
+                  <button
+                    type="button"
                     onClick={() => handleUpdateZoom(1.0, true)}
                     className="text-[11px] font-mono font-bold text-sky-300 hover:text-white cursor-pointer px-0.5 min-w-[32px] text-center"
                     title="Click to Reset Zoom to 100%"
                   >
                     {Math.round(zoomLevel * 100)}%
-                  </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleUpdateZoom(zoomLevel + 0.1, false)}
@@ -4268,7 +4439,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
             {/* Corner Radius Slider (0-100px) */}
             <div
-              id="hmi-canvas-element"
               className="flex items-center space-x-1 bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-800 shrink-0"
               title="Corner Radius (0-100px)"
             >
@@ -4289,12 +4459,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             </div>
 
             {/* Shadow / Glow Effect Controls */}
-            <div
-              className="flex items-center space-x-1 bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-800 shrink-0"
-              title={selectedPanel?.type === PanelType.STATIC_TEXT ? "Font Glow / Shadow Effect" : "Element Shadow / Glow Effect"}
-            >
+            <div className="flex items-center space-x-1 bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-800 shrink-0">
               <button
                 type="button"
+                title={selectedPanel?.type === PanelType.STATIC_TEXT ? "Toggle Font Glow / Shadow Effect" : "Toggle Element Shadow / Glow Effect"}
                 onClick={() => updateSelectedPanelProp('shadowEnabled', !selectedPanel?.shadowEnabled)}
                 className={`flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-bold border transition-colors cursor-pointer ${selectedPanel?.shadowEnabled
                   ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/50 shadow-[0_0_8px_rgba(6,182,212,0.4)]'
@@ -4334,42 +4502,50 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             {/* If Single Element Selected: Show Precise Coordinates X, Y, W, H */}
             {selectedPanel && selectedPanelIds.length === 1 && (
               <>
-                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0">
+                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0" title="X Position (px)">
                   <span className="text-[9px] text-slate-400 font-mono font-bold">X:</span>
                   <input
                     type="number"
+                    aria-label="X Position"
+                    title="X Position (px)"
                     value={selectedPanel.x ?? 0}
                     onChange={(e) => updateSelectedPanelProp('x', Math.max(0, parseInt(e.target.value) || 0))}
                     className="w-8 sm:w-10 bg-transparent font-mono text-[11px] font-bold text-sky-400 outline-none text-right"
                   />
                 </div>
 
-                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0">
+                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0" title="Y Position (px)">
                   <span className="text-[9px] text-slate-400 font-mono font-bold">Y:</span>
                   <input
                     type="number"
+                    aria-label="Y Position"
+                    title="Y Position (px)"
                     value={selectedPanel.y ?? 0}
                     onChange={(e) => updateSelectedPanelProp('y', Math.max(0, parseInt(e.target.value) || 0))}
                     className="w-8 sm:w-10 bg-transparent font-mono text-[11px] font-bold text-sky-400 outline-none text-right"
                   />
                 </div>
 
-                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0">
+                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0" title="Width (px)">
                   <span className="text-[9px] text-slate-400 font-mono font-bold">W:</span>
                   <input
                     type="number"
+                    aria-label="Width"
+                    title="Width (px)"
                     value={selectedPanel.w ?? 180}
-                    onChange={(e) => updateSelectedPanelProp('w', Math.max(40, parseInt(e.target.value) || 40))}
+                    onChange={(e) => updateSelectedPanelProp('w', Math.max(20, parseInt(e.target.value) || 20))}
                     className="w-8 sm:w-10 bg-transparent font-mono text-[11px] font-bold text-emerald-400 outline-none text-right"
                   />
                 </div>
 
-                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0">
+                <div className="flex items-center space-x-0.5 bg-slate-900 px-1 py-0.5 rounded-lg border border-slate-800 shrink-0" title="Height (px)">
                   <span className="text-[9px] text-slate-400 font-mono font-bold">H:</span>
                   <input
                     type="number"
+                    aria-label="Height"
+                    title="Height (px)"
                     value={selectedPanel.h ?? 60}
-                    onChange={(e) => updateSelectedPanelProp('h', Math.max(25, parseInt(e.target.value) || 25))}
+                    onChange={(e) => updateSelectedPanelProp('h', Math.max(20, parseInt(e.target.value) || 20))}
                     className="w-8 sm:w-10 bg-transparent font-mono text-[11px] font-bold text-emerald-400 outline-none text-right"
                   />
                 </div>
@@ -4391,47 +4567,48 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                   <span>Wrap: {selectedPanel.textWrap ? 'ON' : 'OFF'}</span>
                 </button>
 
-                {/* Geometrical & Vector Shape Dropdown */}
-                <div className="flex items-center space-x-1 bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-800 shrink-0" title="Geometrical / Vector Shape Dropdown Selection">
-                  <i className="fas fa-shapes text-[10px] text-amber-400"></i>
-                  <select
-                    value={
-                      selectedPanel.type === PanelType.PIPE
-                        ? 'pipe'
-                        : (selectedPanel.type === PanelType.SHAPE ? (selectedPanel.shapeType || 'rectangle') : 'none')
-                    }
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === 'none') {
-                        return;
+                {/* Geometrical & Vector Shape Switcher (only shown for Shapes & Pipes so standard widgets aren't destructively converted) */}
+                {(selectedPanel.type === PanelType.SHAPE || selectedPanel.type === PanelType.PIPE || (selectedPanel.type as string) === 'shape' || (selectedPanel.type as string) === 'pipe') && (
+                  <div className="flex items-center space-x-1 bg-slate-900 px-1.5 py-0.5 rounded-lg border border-slate-800 shrink-0">
+                    <i className="fas fa-shapes text-[10px] text-amber-400"></i>
+                    <select
+                      title="Change Shape / Pipe Variant"
+                      aria-label="Shape Variant"
+                      value={
+                        selectedPanel.type === PanelType.PIPE
+                          ? 'pipe'
+                          : (selectedPanel.shapeType === 'custom_polygon' ? 'polygon' : (selectedPanel.shapeType || 'rectangle'))
                       }
-                      const isPipe = val === 'pipe';
-                      const updatedPanels = appState.panels.map(p => {
-                        if (selectedPanelIds.includes(p.panelId)) {
-                          return {
-                            ...p,
-                            type: isPipe ? PanelType.PIPE : PanelType.SHAPE,
-                            shapeType: isPipe ? 'pipe' : (val as any)
-                          };
-                        }
-                        return p;
-                      });
-                      updateAppStateWithHistory({ ...appState, panels: updatedPanels });
-                    }}
-                    className="bg-transparent font-mono text-[11px] font-bold text-amber-300 outline-none cursor-pointer max-w-[100px] sm:max-w-none"
-                  >
-                    <option value="none" className="bg-slate-900 text-slate-400">Standard Widget</option>
-                    <option value="rectangle" className="bg-slate-900 text-white">Rectangle</option>
-                    <option value="circle" className="bg-slate-900 text-white">Circle / Ellipse</option>
-                    <option value="line" className="bg-slate-900 text-white">Vector Line</option>
-                    <option value="polyline" className="bg-slate-900 text-white">Polyline</option>
-                    <option value="pipe" className="bg-slate-900 text-white">Process Pipe</option>
-                    <option value="triangle" className="bg-slate-900 text-white">Triangle</option>
-                    <option value="polygon" className="bg-slate-900 text-white">Polygon</option>
-                    <option value="star" className="bg-slate-900 text-white">Vector Star</option>
-                    <option value="arrow" className="bg-slate-900 text-white">Vector Arrow</option>
-                  </select>
-                </div>
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const def = SHAPE_LIST.find(s => s.id === val);
+                        if (!def) return;
+                        const isPipe = def.id === 'pipe';
+                        const latest = appStateRef.current;
+                        const updatedPanels = latest.panels.map(p => {
+                          if (selectedPanelIds.includes(p.panelId)) {
+                            return {
+                              ...p,
+                              type: isPipe ? PanelType.PIPE : PanelType.SHAPE,
+                              shapeType: def.id as any,
+                              shapePoints: p.shapePoints || (def.defaultPoints ? deepClone(def.defaultPoints) : undefined),
+                              borderRadius: def.id === 'circle' ? 999 : (p.borderRadius === 999 ? 0 : p.borderRadius),
+                              borderWidth: isPipe && (!p.borderWidth || p.borderWidth < 4) ? 10 : p.borderWidth,
+                              pipeCornerRadius: isPipe ? (p.pipeCornerRadius ?? 16) : p.pipeCornerRadius
+                            };
+                          }
+                          return p;
+                        });
+                        updateAppStateWithHistory({ ...latest, panels: updatedPanels });
+                      }}
+                      className="bg-transparent font-mono text-[11px] font-bold text-amber-300 outline-none cursor-pointer max-w-[110px] sm:max-w-none"
+                    >
+                      {SHAPE_LIST.map(shape => (
+                        <option key={shape.id} value={shape.id} className="bg-slate-900 text-white">{shape.selectLabel}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
                 {/* Dynamics & Animation Studio Dock Quick Links */}
                 <div className="flex items-center space-x-1 shrink-0">
@@ -4543,6 +4720,27 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                 >
                   =H
                 </button>
+                {selectedPanelIds.length >= 3 && (
+                  <>
+                    <div className="w-px h-3 bg-slate-800 mx-0.5"></div>
+                    <button
+                      type="button"
+                      onClick={() => alignSelectedPanels('distH')}
+                      className="p-1 hover:bg-slate-800 text-cyan-400 rounded transition-colors"
+                      title="Distribute Horizontally"
+                    >
+                      <i className="fas fa-arrows-left-right text-xs w-3.5 text-center"></i>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => alignSelectedPanels('distV')}
+                      className="p-1 hover:bg-slate-800 text-cyan-400 rounded transition-colors"
+                      title="Distribute Vertically"
+                    >
+                      <i className="fas fa-arrows-up-down text-xs w-3.5 text-center"></i>
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
@@ -4700,6 +4898,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
               <button
                 type="button"
                 onClick={() => onEditPanel(selectedPanel)}
+                title="Open Full Configuration Modal"
                 className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-amber-300 rounded-lg text-[10px] font-bold transition-colors cursor-pointer flex items-center space-x-1 shrink-0"
               >
                 <i className="fas fa-gear text-[9px]"></i>
@@ -4707,23 +4906,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
               </button>
             )}
 
-            {/* Find & Replace inside Selection */}
-            <button
-              type="button"
-              onClick={() => {
-                setFindReplaceMode('find');
-                setIsFindReplaceOpen(true);
-              }}
-              className="px-2 py-0.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 rounded-lg text-[10px] font-bold border border-amber-500/40 transition-colors cursor-pointer flex items-center space-x-1 shrink-0"
-              title="Find & Replace inside selected element(s)"
-            >
-              <i className="fas fa-magnifying-glass text-[9px] text-amber-400"></i>
-              <span>Find / Replace</span>
-            </button>
-
             <button
               type="button"
               onClick={handleDeleteSelected}
+              title="Delete Selected Elements (Del)"
               className="px-2 py-0.5 bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 rounded-lg text-[10px] font-bold border border-rose-500/30 transition-colors cursor-pointer flex items-center space-x-1 shrink-0"
             >
               <i className="fas fa-trash text-[9px]"></i>
@@ -4822,6 +5008,15 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             backgroundSize: '15px 15px'
           }}
         >
+          {/* Scroll spacer ensures zoom > 100% expands scrollbars cleanly in manual zoom mode */}
+          <div
+            style={!isAutoFit ? {
+              width: `${Math.ceil(contentBounds.totalW * effectiveScaleX)}px`,
+              height: `${Math.ceil(contentBounds.totalH * effectiveScaleY)}px`,
+              position: 'relative',
+              flexShrink: 0
+            } : { width: '100%', height: '100%', position: 'relative' }}
+          >
           {/* Scaled Canvas Inner Container */}
           <div
             id="hmi-canvas-inner-area"
@@ -4881,8 +5076,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                       </p>
                     </div>
 
-                    {/* Grid of 8 Small Buttons / Cards */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 text-left">
+                    {/* Grid of Preset Template Cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 text-left">
                       {DEMO_PRESETS.map((preset) => (
                         <button
                           key={preset.id}
@@ -4935,7 +5130,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
             ) : (
               panels.map((panel, idx) => {
                 const isSelected = selectedPanelIds.includes(panel.panelId);
-                const dynEval = evaluatePanelDynamics(panel, latestValues, panels);
+                const dynEval = evaluatePanelDynamics(panel, latestValues, appState.panels);
                 const isDynHidden = !!dynEval.visibility?.isHidden;
                 const isInterlocked = !!dynEval.interlock?.isDisabled;
 
@@ -5014,7 +5209,18 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                 const hasCustomExplicitBg = !!panel.bgColor && panel.bgColor !== 'transparent' && !panel.bgColor.includes('15, 23, 42') && panel.bgColor !== '#0f172a' && panel.bgColor !== '#1e293b';
                 const is3dCanvas = panel.type === PanelType.CANVAS_3D || (panel.type as string) === 'canvas_3d';
                 const isTascGrid = panel.type === PanelType.TASC_GRID || (panel.type as string) === 'tasc_grid';
-                const isPureShapeWithoutBox = isPipePanel || is3dCanvas || isTascGrid || (isSymbolOrImagePanel && !hasCustomExplicitBg) || (isVectorShape && panel.shapeType !== 'rectangle');
+                const isPureShapeWithoutBox = isPipePanel || is3dCanvas || isTascGrid || (isSymbolOrImagePanel && !hasCustomExplicitBg) || isVectorShape;
+                const hasNativeChildControls =
+                  panel.type === PanelType.LINE_GRAPH ||
+                  panel.type === PanelType.ALARM_LOG ||
+                  isTascGrid ||
+                  panel.type === PanelType.TEXT_INPUT ||
+                  panel.type === PanelType.SLIDER ||
+                  panel.type === PanelType.COMBO_BOX ||
+                  panel.type === PanelType.RADIO_BUTTONS ||
+                  panel.type === PanelType.MULTI_STATE ||
+                  panel.type === PanelType.COLOR_PICKER ||
+                  panel.type === PanelType.DATE_PICKER;
 
                 const hasAnyBinding = Boolean(panel.topic?.trim() || panel.driverTagId || dynamicTag);
 
@@ -5109,7 +5315,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                       }
                     }}
                     onClick={(e) => {
-                      e.preventDefault();
+                      if (!hasNativeChildControls || effectiveEditMode) {
+                        e.preventDefault();
+                      }
                       e.stopPropagation();
                       if (isOverCommunityLimit) {
                         store.setCommunityLimitNotice?.("Community Edition Limit: Active HMI is limited to 10 widgets. Upgrade to Engineering Studio for unlimited widgets.");
@@ -5118,7 +5326,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                       if (isInterlocked) {
                         return;
                       }
-                      handlePanelInteract(panel);
+                      if (!hasNativeChildControls) {
+                        handlePanelInteract(panel);
+                      }
                     }}
                     className={`absolute transition-all group select-none ${effectiveEditMode ? (panel.isLocked || isOverCommunityLimit ? 'cursor-not-allowed' : 'cursor-move') : (isOverCommunityLimit || isInterlocked ? 'cursor-not-allowed' : 'cursor-pointer')
                       } ${isSelected && effectiveEditMode
@@ -5350,9 +5560,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         };
 
                         const handleTriggerRelease = () => {
-                          if (effectiveEditMode || isInterlocked || !onPublish || !targetTopic) return;
-                          if (isMomentary && pressedButtonPanelId === panel.panelId) {
+                          const wasPressed = pressedButtonPanelId === panel.panelId;
+                          if (wasPressed) {
                             setPressedButtonPanelId(null);
+                          }
+                          if (effectiveEditMode || !onPublish || !targetTopic) return;
+                          if (isMomentary && wasPressed) {
                             onPublish(targetTopic, formatPublishPayload(offVal, panel));
                           }
                         };
@@ -5360,7 +5573,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         const handleTriggerClick = (e: React.MouseEvent) => {
                           e.preventDefault();
                           e.stopPropagation();
-                          if (effectiveEditMode || isInterlocked || !onPublish || !targetTopic) return;
+                          if (effectiveEditMode || isInterlocked || isOverCommunityLimit || !onPublish || !targetTopic) return;
 
                           if (isToggle) {
                             const now = Date.now();
@@ -5368,19 +5581,19 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                             lastToggleClickTimeRef.current[panel.panelId] = now;
 
                             const nextPayload = isLiveOn ? offVal : onVal;
-                            onPublish(targetTopic, formatPublishPayload(nextPayload, panel));
+                            publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(nextPayload, panel));
                           } else if (isSetBit) {
-                            onPublish(targetTopic, formatPublishPayload(onVal, panel));
+                            publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(onVal, panel));
                           } else if (isResetBit) {
-                            onPublish(targetTopic, formatPublishPayload(offVal, panel));
+                            publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(offVal, panel));
                           }
                         };
 
                         return (
-                          <div className="w-full h-full p-1.5 flex items-center justify-center select-none">
+                          <div className="w-full h-full p-1.5 flex items-center justify-center select-none overflow-hidden">
                             <button
                               type="button"
-                              disabled={effectiveEditMode || isInterlocked}
+                              disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
                               onClick={handleTriggerClick}
                               onMouseDown={handleTriggerPressDown}
                               onMouseUp={handleTriggerRelease}
@@ -5404,10 +5617,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               style={{
                                 backgroundColor: isBtnActive
                                   ? (panel.firstColor || '#10b981')
-                                  : (panel.bgColor || '#1e293b'),
+                                  : (effectiveBg || '#1e293b'),
                                 borderColor: isBtnActive
                                   ? (panel.firstColor || '#10b981')
-                                  : (panel.borderColor || '#334155'),
+                                  : (effectiveBorder || '#334155'),
                                 borderRadius: panel.borderRadius !== undefined ? `${panel.borderRadius}px` : undefined
                               }}
                             >
@@ -5457,11 +5670,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         const swHeight = Math.max(18, Math.round(swWidth * 0.52));
                         const knobSize = Math.max(12, swHeight - 6);
                         const align = panel.textAlign || 'left';
-                        const isOn = liveValue === true || String(liveValue) === '1' || String(liveValue).toLowerCase() === 'true' || String(liveValue) === String(panel.payloadOn ?? '1');
+                        const hasExplicitOn = panel.payloadOn !== undefined && panel.payloadOn !== '';
+                        const isOn = hasExplicitOn
+                          ? String(liveValue) === String(panel.payloadOn)
+                          : (liveValue === true || String(liveValue) === '1' || String(liveValue).toLowerCase() === 'true');
 
                         return (
                           <div
-                            className={`w-full h-full p-2 flex items-center px-3 ${align === 'center'
+                            className={`w-full h-full p-2 flex items-center px-3 overflow-hidden ${align === 'center'
                               ? 'justify-center space-x-3 text-center'
                               : align === 'right'
                                 ? 'justify-between flex-row-reverse space-x-reverse space-x-2 text-right'
@@ -5490,7 +5706,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
                             <div
                               onClick={(e) => {
-                                if (effectiveEditMode || isInterlocked) return;
+                                if (effectiveEditMode || isInterlocked || isOverCommunityLimit) return;
                                 e.stopPropagation();
                                 const now = Date.now();
                                 if (now - (lastToggleClickTimeRef.current[panel.panelId] || 0) < 400) return;
@@ -5499,7 +5715,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                 const targetVal = isOn ? (panel.payloadOff ?? '0') : (panel.payloadOn ?? '1');
                                 const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim() || panel.panelId;
                                 if (onPublish && targetTopic) {
-                                  onPublish(targetTopic, formatPublishPayload(targetVal, panel));
+                                  publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(targetVal, panel));
                                 }
                               }}
                               className={`border-2 transition-all flex items-center shrink-0 ${isInterlocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'} ${isOn
@@ -5546,18 +5762,19 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         const iconFontSize = Math.max(9, Math.round(jumpFontSize * 0.85));
                         const alignJustify = panel.textAlign === 'center' ? 'justify-center' : panel.textAlign === 'right' ? 'justify-end' : 'justify-between';
                         return (
-                          <div className={`w-full h-full ${isReturnBtn ? 'p-1' : 'p-1.5'} flex items-center justify-center`}>
+                          <div className={`w-full h-full ${isReturnBtn ? 'p-1' : 'p-1.5'} flex items-center justify-center overflow-hidden`}>
                             <button
                               type="button"
-                              disabled={effectiveEditMode}
+                              disabled={effectiveEditMode || isOverCommunityLimit}
                               onClick={(e) => {
                                 e.preventDefault();
                                 e.stopPropagation();
+                                if (effectiveEditMode || isOverCommunityLimit) return;
                                 handlePanelInteract(panel);
                               }}
                               style={{
-                                backgroundColor: panel.bgColor,
-                                borderColor: panel.borderColor,
+                                backgroundColor: effectiveBg,
+                                borderColor: effectiveBorder,
                                 color: panel.textColor || '#e0f2fe',
                                 fontSize: `${jumpFontSize}px`,
                                 letterSpacing: isReturnBtn ? '-0.02em' : undefined
@@ -5594,9 +5811,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               {panel.panelName || 'SLIDER'}
                             </span>
                             {panel.showActiveZoneName && (() => {
+                              const rawNum = liveValue !== undefined && liveValue !== null ? Number(liveValue) : NaN;
                               const currentSliderVal = sliderValues[panel.panelId] !== undefined
                                 ? sliderValues[panel.panelId]
-                                : (liveValue !== undefined ? Number(liveValue) : (panel.payloadMin ?? 0));
+                                : (Number.isFinite(rawNum) ? rawNum : (panel.payloadMin ?? 0));
                               const resolvedSlider = getResolvedZones(panel);
                               const matchedSlider = getZoneForValue(currentSliderVal, resolvedSlider);
                               if (matchedSlider?.zone?.label) {
@@ -5618,9 +5836,11 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                           </div>
                           {(() => {
                             const sliderValueFontSize = panel.fontSize ? Number(panel.fontSize) : 12;
-                            const sliderDisplayVal = sliderValues[panel.panelId] !== undefined
-                              ? formatProcessValue(sliderValues[panel.panelId], panel.decimalPrecision ?? 2)
-                              : (liveValue !== undefined ? formatProcessValue(Number(liveValue), panel.decimalPrecision ?? 2) : formatProcessValue(panel.payloadMin ?? 0, panel.decimalPrecision ?? 2));
+                            const rawSliderNum = liveValue !== undefined && liveValue !== null ? Number(liveValue) : NaN;
+                            const numericSliderVal = sliderValues[panel.panelId] !== undefined
+                              ? sliderValues[panel.panelId]
+                              : (Number.isFinite(rawSliderNum) ? rawSliderNum : (panel.payloadMin ?? 0));
+                            const sliderDisplayVal = formatProcessValue(numericSliderVal, panel.decimalPrecision ?? 2);
                             return (
                               <span
                                 className="font-extrabold font-mono text-sky-400 bg-sky-500/10 border border-sky-500/20 px-1.5 py-0.5 rounded-md shrink-0"
@@ -5636,22 +5856,53 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         <div className="relative w-full my-1 flex flex-col justify-center">
                           <input
                             type="range"
-                            disabled={effectiveEditMode || isInterlocked}
+                            disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
                             min={panel.payloadMin ?? 0}
                             max={panel.payloadMax ?? 100}
                             step={panel.sliderStep || 1}
-                            value={
-                              sliderValues[panel.panelId] !== undefined
-                                ? sliderValues[panel.panelId]
-                                : (liveValue !== undefined ? Number(liveValue) : (panel.payloadMin ?? 0))
-                            }
+                            value={(() => {
+                              if (sliderValues[panel.panelId] !== undefined) return sliderValues[panel.panelId];
+                              const n = liveValue !== undefined && liveValue !== null ? Number(liveValue) : NaN;
+                              return Number.isFinite(n) ? n : (panel.payloadMin ?? 0);
+                            })()}
                             onChange={(e) => {
-                              if (isInterlocked) return;
+                              if (isInterlocked || isOverCommunityLimit) return;
                               const val = Number(e.target.value);
                               setSliderValues(prev => ({ ...prev, [panel.panelId]: val }));
                               const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
+                              if (onPublish && targetTopic && !panel.confirmPublish) {
+                                const now = Date.now();
+                                const lastSent = sliderPublishTimerRef.current[panel.panelId] || 0;
+                                if (now - lastSent >= 50) {
+                                  sliderPublishTimerRef.current[panel.panelId] = now;
+                                  onPublish(targetTopic, formatPublishPayload(val, panel));
+                                }
+                              }
+                            }}
+                            onMouseUp={(e) => {
+                              if (isInterlocked || isOverCommunityLimit) return;
+                              const val = Number((e.target as HTMLInputElement).value);
+                              setSliderValues(prev => {
+                                const next = { ...prev };
+                                delete next[panel.panelId];
+                                return next;
+                              });
+                              const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
                               if (onPublish && targetTopic) {
-                                onPublish(targetTopic, formatPublishPayload(val, panel));
+                                publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(val, panel));
+                              }
+                            }}
+                            onTouchEnd={(e) => {
+                              if (isInterlocked || isOverCommunityLimit) return;
+                              const val = Number((e.target as HTMLInputElement).value);
+                              setSliderValues(prev => {
+                                const next = { ...prev };
+                                delete next[panel.panelId];
+                                return next;
+                              });
+                              const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
+                              if (onPublish && targetTopic) {
+                                publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(val, panel));
                               }
                             }}
                             onMouseDown={(e) => {
@@ -5679,14 +5930,16 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                       </div>
                     ) : panel.type === PanelType.PROGRESS || (panel.type as string) === 'progress_bar' ? (
                       /* Visual Progress Bar Element */
-                      ((min: number, max: number) => {
+                      ((rawMin: number, rawMax: number) => {
+                        const min = Number.isFinite(Number(rawMin)) ? Number(rawMin) : 0;
+                        const max = Number.isFinite(Number(rawMax)) && Number(rawMax) > min ? Number(rawMax) : min + 100;
                         let rawNum = Number(liveValue !== undefined ? liveValue : min);
                         if (panel.enableDecimalScaling) {
                           const frac = panel.scaleFractionDigits !== undefined ? Number(panel.scaleFractionDigits) : 2;
                           const divisor = panel.scaleDivisor ? Number(panel.scaleDivisor) : Math.pow(10, frac);
                           if (divisor > 0 && !isNaN(rawNum)) rawNum = rawNum / divisor;
                         }
-                        const numVal = rawNum;
+                        const numVal = Number.isFinite(rawNum) ? rawNum : min;
                         const range = (max - min) || 1;
                         const pct = Math.max(0, Math.min(100, ((numVal - min) / range) * 100));
                         const resolvedProgress = getResolvedZones(panel);
@@ -5893,6 +6146,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                             className="w-full h-full p-2 flex flex-col justify-between overflow-hidden"
                             onMouseDown={(e) => {
                               if (effectiveEditMode) {
+                                e.stopPropagation();
                                 handlePanelSelect(panel.panelId, e.shiftKey || e.ctrlKey || e.metaKey);
                               }
                             }}
@@ -5914,7 +6168,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                   {panel.panelName || 'TEXT INPUT'}
                                 </span>
                                 {panel.showActiveZoneName && (() => {
-                                  const rawN = liveValue !== undefined && liveValue !== null ? Number(liveValue) : NaN;
+                                  let rawN = liveValue !== undefined && liveValue !== null ? Number(liveValue) : NaN;
+                                  if (!isNaN(rawN) && isScaled && scaleDivisor > 0) {
+                                    rawN = rawN / scaleDivisor;
+                                  }
                                   if (!isNaN(rawN)) {
                                     const resolvedInput = getResolvedZones(panel);
                                     const matchedInput = getZoneForValue(rawN, resolvedInput);
@@ -5999,10 +6256,10 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                 <input
                                   type={panel.dataType === 'text' ? 'text' : 'number'}
                                   step="any"
-                                  disabled={effectiveEditMode || isInterlocked}
+                                  disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
                                   value={displayValue}
                                   onFocus={() => {
-                                    if (isInterlocked) return;
+                                    if (isInterlocked || isOverCommunityLimit) return;
                                     setFocusedInputPanelId(panel.panelId);
                                     setTextInputValues(prev => ({
                                       ...prev,
@@ -6014,11 +6271,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                   }}
                                   onBlur={() => {
                                     setFocusedInputPanelId(null);
-                                    setTextInputValues(prev => {
-                                      const next = { ...prev };
-                                      delete next[panel.panelId];
-                                      return next;
-                                    });
                                   }}
                                   onChange={(e) => {
                                     if (isInterlocked) return;
@@ -6104,18 +6356,18 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               </div>
                               <button
                                 type="button"
-                                disabled={effectiveEditMode || isInterlocked}
+                                disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
                                 style={{
                                   height: `${inHeight}px`,
                                   fontSize: `${btnFontSize}px`
                                 }}
                                 onMouseDown={(e) => {
                                   e.preventDefault();
-                                  if (!effectiveEditMode && !isInterlocked) e.stopPropagation();
+                                  if (!effectiveEditMode && !isInterlocked && !isOverCommunityLimit) e.stopPropagation();
                                 }}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (isInterlocked) return;
+                                  if (isInterlocked || isOverCommunityLimit) return;
                                   const val = textInputValues[panel.panelId] ?? (liveValue !== undefined && liveValue !== null ? formatVal(liveValue) : '');
                                   const ok = handleSendTextInput(panel, val);
                                   if (ok) {
@@ -6161,7 +6413,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
                         return (
                           <div
-                            className={`w-full h-full p-2 flex items-center ${align === 'center'
+                            className={`w-full h-full p-2 flex items-center overflow-hidden ${align === 'center'
                               ? 'justify-center space-x-3 text-center'
                               : align === 'right'
                                 ? 'justify-between flex-row-reverse space-x-reverse space-x-2 text-right'
@@ -6204,7 +6456,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                             </div>
                           </div>
                         );
-                      })(liveValue === true || String(liveValue) === '1' || String(liveValue).toLowerCase() === 'true' || String(liveValue) === String(panel.payloadOn ?? '1'))
+                      })((panel.payloadOn !== undefined && panel.payloadOn !== '')
+                        ? String(liveValue) === String(panel.payloadOn)
+                        : (liveValue === true || String(liveValue) === '1' || String(liveValue).toLowerCase() === 'true'))
                     ) : panel.type === PanelType.COMBO_BOX ? (
                       /* Combo Box Dropdown Element */
                       (() => {
@@ -6215,16 +6469,16 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               {panel.panelName}
                             </span>
                             <select
-                              disabled={effectiveEditMode || isInterlocked}
+                              disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
                               value={rawStringValue}
                               onMouseDown={(e) => e.stopPropagation()}
                               onClick={(e) => e.stopPropagation()}
                               onChange={(e) => {
                                 e.stopPropagation();
-                                if (isInterlocked) return;
+                                if (isInterlocked || isOverCommunityLimit) return;
                                 const selectedVal = e.target.value;
                                 const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
-                                if (onPublish && targetTopic) onPublish(targetTopic, formatPublishPayload(selectedVal, panel));
+                                if (onPublish && targetTopic) publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(selectedVal, panel));
                               }}
                               style={{ color: panel.textColor || '#fcd34d', fontSize: `${selectFontSize}px` }}
                               className={`w-full bg-slate-950 border border-slate-700 font-bold rounded-lg px-2 py-1.5 outline-none font-mono ${isInterlocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
@@ -6256,14 +6510,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                   <button
                                     key={i}
                                     type="button"
-                                    disabled={effectiveEditMode || isInterlocked}
+                                    disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
                                     onMouseDown={(e) => e.stopPropagation()}
                                     onClick={(e) => {
                                       e.preventDefault();
                                       e.stopPropagation();
-                                      if (effectiveEditMode || isInterlocked) return;
+                                      if (effectiveEditMode || isInterlocked || isOverCommunityLimit) return;
                                       const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
-                                      if (onPublish && targetTopic) onPublish(targetTopic, formatPublishPayload(opt.value, panel));
+                                      if (onPublish && targetTopic) publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(opt.value, panel));
                                     }}
                                     style={{ fontSize: `${radioFontSize}px` }}
                                     className={`px-2 py-1 rounded-lg font-semibold flex items-center space-x-1.5 border transition-colors ${isInterlocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
@@ -6371,7 +6625,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                       <LiveClockWidget panel={panel} />
                     ) : panel.type === PanelType.ALARM_LOG || (panel.type as string) === 'alarm_log' ? (
                       /* Alarm Historian Live Log Canvas Widget */
-                      <AlarmHistorianWidget panel={panel} />
+                      <AlarmHistorianWidget panel={panel} onAckAlarm={store.handleAcknowledgeAlarm} />
                     ) : panel.type === PanelType.CANVAS_3D || (panel.type as string) === 'canvas_3d' ? (
                       /* Embedded 3D Assembly Viewport — independent WebGL renderer per widget.
                          Transparent background so the 3D model floats over the 2D canvas.
@@ -6388,6 +6642,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         className="w-full h-full flex flex-col overflow-hidden select-none pointer-events-auto rounded-xl shadow-2xl p-0"
                         onMouseDown={(e) => {
                           if (effectiveEditMode && !isClientMode) {
+                            e.stopPropagation();
                             handlePanelSelect(panel.panelId, e.shiftKey || e.ctrlKey || e.metaKey);
                           }
                         }}
@@ -6404,93 +6659,188 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                           handleContextMenu(e, panel.panelId);
                         }}
                       >
-                        <TASCGrid
-                          tabs={panel.sqlTabs}
-                          dataSourceId={panel.sqlDataSourceId}
-                          database={panel.sqlDatabase || 'DAIKIN_EMS'}
-                          table={panel.sqlTableName || 'MeterName'}
-                          schema={panel.sqlSchema || 'dbo'}
-                          customQuery={panel.sqlCustomQuery}
-                          title={panel.panelName}
-                          pollIntervalMs={panel.sqlPollIntervalMs ?? 3000}
-                          pageSize={panel.pageSize || 5}
-                          thresholdRules={panel.sqlThresholdRules}
-                          manipulatorIds={panel.sqlManipulatorIds}
-                          showToolbar={true}
-                          showSearch={true}
-                          showExport={true}
-                        />
+                        {!editionMgrInstance.CanUseSqlTableGrid().allowed ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center p-4 bg-slate-900/95 border border-amber-500/30 text-center">
+                            <i className="fas fa-lock text-amber-400 text-xl mb-2"></i>
+                            <div className="text-xs font-bold text-white mb-1">{panel.panelName || 'SQL Data Grid'}</div>
+                            <div className="text-[10px] text-amber-300/90 max-w-xs">
+                              {editionMgrInstance.CanUseSqlTableGrid().reason}
+                            </div>
+                          </div>
+                        ) : (
+                          <TASCGrid
+                            tabs={panel.sqlTabs}
+                            dataSourceId={panel.sqlDataSourceId}
+                            database={panel.sqlDatabase || 'DAIKIN_EMS'}
+                            table={panel.sqlTableName || 'MeterName'}
+                            schema={panel.sqlSchema || 'dbo'}
+                            customQuery={panel.sqlCustomQuery}
+                            title={panel.panelName}
+                            pollIntervalMs={panel.sqlPollIntervalMs ?? 3000}
+                            pageSize={panel.pageSize || 5}
+                            thresholdRules={panel.sqlThresholdRules}
+                            manipulatorIds={panel.sqlManipulatorIds}
+                            isHmiMode={true}
+                            showToolbar={true}
+                            showSearch={true}
+                            showExport={true}
+                          />
+                        )}
                       </div>
+                    ) : panel.type === PanelType.NODE_STATUS || (panel.type as string) === 'node_status' ? (
+                      /* Live Node / Device Connection Heartbeat Status */
+                      (() => {
+                        const rawStatus = rawStringValue.trim().toLowerCase();
+                        const isNodeOnline = !isOffline && (rawStatus === '1' || rawStatus === 'true' || rawStatus === 'online' || rawStatus === 'connected' || rawStatus === 'ok' || rawStatus === 'active');
+                        const statusText = rawStringValue ? String(liveValue).toUpperCase() : (isOffline ? 'OFFLINE' : 'WAITING');
+                        return (
+                          <div className="w-full h-full p-2.5 flex items-center justify-between gap-2 overflow-hidden">
+                            <div className="flex flex-col min-w-0">
+                              <span className={`text-[10px] font-bold uppercase tracking-wider ${panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate'}`} style={{ color: panel.textColor || '#cbd5e1' }}>
+                                {panel.panelName || 'NODE STATUS'}
+                              </span>
+                              <span className={`text-xs font-mono font-extrabold mt-0.5 truncate ${isNodeOnline ? 'text-emerald-400' : isOffline ? 'text-amber-400' : 'text-rose-400'}`}>
+                                {statusText}
+                              </span>
+                            </div>
+                            <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${isNodeOnline ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-400' : isOffline ? 'bg-amber-500/20 border-amber-500/50 text-amber-400' : 'bg-rose-500/20 border-rose-500/50 text-rose-400'}`}>
+                              <i className={`fas ${isNodeOnline ? 'fa-heart-pulse animate-pulse' : 'fa-triangle-exclamation'} text-sm`}></i>
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : panel.type === PanelType.COLOR_PICKER || (panel.type as string) === 'color_picker' ? (
+                      /* Interactive Color Picker Publisher Widget */
+                      (() => {
+                        const currentColor = /^#[0-9a-f]{3,8}$/i.test(rawStringValue) ? rawStringValue : (panel.bgColor && panel.bgColor !== 'transparent' ? panel.bgColor : '#38bdf8');
+                        const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
+                        return (
+                          <div className="w-full h-full p-2.5 flex items-center justify-between gap-2 overflow-hidden">
+                            <div className="flex flex-col min-w-0">
+                              <span className={`text-[10px] font-bold uppercase tracking-wider ${panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate'}`} style={{ color: panel.textColor || '#cbd5e1' }}>
+                                {panel.panelName || 'COLOR PICKER'}
+                              </span>
+                              <span className="text-xs font-mono font-bold text-slate-300 mt-0.5 truncate uppercase">
+                                {currentColor}
+                              </span>
+                            </div>
+                            <input
+                              type="color"
+                              disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
+                              value={currentColor.slice(0, 7)}
+                              onMouseDown={(e) => { if (!effectiveEditMode) e.stopPropagation(); }}
+                              onClick={(e) => { if (!effectiveEditMode) e.stopPropagation(); }}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                if (effectiveEditMode || isInterlocked || isOverCommunityLimit) return;
+                                if (onPublish && targetTopic) {
+                                  publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(e.target.value, panel));
+                                }
+                              }}
+                              className="w-10 h-8 rounded-lg border border-slate-700 bg-transparent cursor-pointer shrink-0 disabled:opacity-50"
+                              title="Select & publish color hex"
+                            />
+                          </div>
+                        );
+                      })()
+                    ) : panel.type === PanelType.DATE_PICKER || (panel.type as string) === 'date_picker' ? (
+                      /* Interactive Date / Timestamp Picker Widget */
+                      (() => {
+                        const currentDate = /^\d{4}-\d{2}-\d{2}/.test(rawStringValue) ? rawStringValue.slice(0, 10) : '';
+                        const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
+                        return (
+                          <div className="w-full h-full p-2.5 flex flex-col justify-between gap-1 overflow-hidden">
+                            <span className={`text-[10px] font-bold uppercase tracking-wider ${panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate'}`} style={{ color: panel.textColor || '#cbd5e1' }}>
+                              {panel.panelName || 'DATE PICKER'}
+                            </span>
+                            <input
+                              type="date"
+                              disabled={effectiveEditMode || isInterlocked || isOverCommunityLimit}
+                              value={currentDate}
+                              onMouseDown={(e) => { if (!effectiveEditMode) e.stopPropagation(); }}
+                              onClick={(e) => { if (!effectiveEditMode) e.stopPropagation(); }}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                if (effectiveEditMode || isInterlocked || isOverCommunityLimit) return;
+                                if (onPublish && targetTopic && e.target.value) {
+                                  publishWithOptionalConfirm(panel, targetTopic, formatPublishPayload(e.target.value, panel));
+                                }
+                              }}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-sky-300 outline-none disabled:opacity-50"
+                            />
+                          </div>
+                        );
+                      })()
                     ) : panel.type === PanelType.SHAPE || (panel.type as string) === 'shape' || panel.type === PanelType.PIPE || (panel.type as string) === 'pipe' ? (
-                      /* Vector / Geometric Shape Element */
-                      ((shapePts) => (
-                        <div className="w-full h-full relative flex items-center justify-center select-none overflow-visible">
+                      /* Vector / Geometric Shape Element (Pixel viewBox avoids non-uniform stroke distortion) */
+                      ((shapePts) => {
+                        const boxW = Math.max(10, pos.w);
+                        const boxH = Math.max(10, pos.h);
+                        const resolveShapeFill = (fallback: string) => {
+                          if (!effectiveBg) return fallback;
+                          if (effectiveBg === 'transparent' || effectiveBg === 'none') return 'transparent';
+                          return effectiveBg;
+                        };
+                        const svgShadowFilter = panel.shadowEnabled
+                          ? `drop-shadow(0 0 ${Math.max(2, Math.round((panel.shadowIntensity ?? 15) / 2))}px ${panel.shadowColor || '#38bdf8'})`
+                          : undefined;
+
+                        return (
+                        <div className="w-full h-full relative flex items-center justify-center select-none overflow-visible" style={{ filter: isVectorShape && !isPipePanel ? svgShadowFilter : undefined }}>
                           {panel.shapeType === 'circle' ? (
-                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
-                              <defs>
-                                <clipPath id={`clip_circle_${panel.panelId}`}>
-                                  <ellipse cx="50" cy="50" rx="46" ry="46" />
-                                </clipPath>
-                                <linearGradient id={`grad_meniscus_circle_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
-                                  <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
-                                  <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
-                                  <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
-                                </linearGradient>
-                              </defs>
-                              {/* Background Shape */}
-                              <ellipse
-                                cx="50" cy="50" rx="46" ry="46"
-                                fill={effectiveBg && effectiveBg !== 'transparent' && !effectiveBg.includes('15, 23, 42') ? effectiveBg : 'rgba(15, 23, 42, 0.6)'}
-                              />
-                              {/* Liquid Level Fill Layer */}
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
-                                <g clipPath={`url(#clip_circle_${panel.panelId})`}>
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={dynEval.levelFill.fillColor || '#10b981'}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={`url(#grad_meniscus_circle_${panel.panelId})`}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                </g>
-                              )}
-                              {/* Outer Border */}
-                              <ellipse
-                                cx="50" cy="50" rx="46" ry="46"
-                                fill="none"
-                                stroke={effectiveBorder || '#38bdf8'}
-                                strokeWidth={panel.borderWidth || 2}
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
-                                <text x="50" y="54" fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
-                                  {Math.round(dynEval.levelFill.percentage)}%
-                                </text>
-                              )}
-                            </svg>
-                          ) : panel.shapeType === 'line' ? (
-                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
+                            (() => {
+                              const strokeW = panel.borderWidth ?? 2;
+                              const pad = Math.max(2, strokeW / 2 + 1);
+                              const rx = Math.max(2, boxW / 2 - pad);
+                              const ry = Math.max(2, boxH / 2 - pad);
+                              const cx = boxW / 2;
+                              const cy = boxH / 2;
+                              return (
+                                <svg className="w-full h-full overflow-visible" viewBox={`0 0 ${boxW} ${boxH}`}>
+                                  <defs>
+                                    <clipPath id={`clip_circle_${panel.panelId}`}>
+                                      <ellipse cx={cx} cy={cy} rx={rx} ry={ry} />
+                                    </clipPath>
+                                    <linearGradient id={`grad_meniscus_circle_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                                      <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
+                                      <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
+                                      <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
+                                    </linearGradient>
+                                  </defs>
+                                  <ellipse cx={cx} cy={cy} rx={rx} ry={ry} fill={resolveShapeFill('transparent')} />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
+                                    <g clipPath={`url(#clip_circle_${panel.panelId})`}>
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={dynEval.levelFill.fillColor || '#10b981'}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={`url(#grad_meniscus_circle_${panel.panelId})`}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                    </g>
+                                  )}
+                                  <ellipse cx={cx} cy={cy} rx={rx} ry={ry} fill="none" stroke={effectiveBorder || '#38bdf8'} strokeWidth={strokeW} />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
+                                    <text x={cx} y={cy + 4} fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
+                                      {Math.round(dynEval.levelFill.percentage)}%
+                                    </text>
+                                  )}
+                                </svg>
+                              );
+                            })()
+                          ) : panel.shapeType === 'line' || panel.shapeType === 'polyline' ? (
+                            <svg className="w-full h-full overflow-visible" viewBox={`0 0 ${boxW} ${boxH}`}>
                               <polyline
-                                points={shapePts.map(p => `${p.x},${p.y}`).join(' ')}
-                                fill="none"
-                                stroke={effectiveBorder || '#38bdf8'}
-                                strokeWidth={panel.borderWidth || 3}
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          ) : panel.shapeType === 'polyline' ? (
-                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
-                              <polyline
-                                points={shapePts.map(p => `${p.x},${p.y}`).join(' ')}
+                                points={shapePts.map(p => `${(p.x / 100) * boxW},${(p.y / 100) * boxH}`).join(' ')}
                                 fill="none"
                                 stroke={effectiveBorder || '#38bdf8'}
                                 strokeWidth={panel.borderWidth || 3}
@@ -6500,8 +6850,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                             </svg>
                           ) : panel.shapeType === 'polygon' || panel.shapeType === 'custom_polygon' ? (
                             (() => {
-                              const boxW = Math.max(10, pos.w);
-                              const boxH = Math.max(10, pos.h);
                               const polyPts = shapePts.map(p => `${(p.x / 100) * boxW},${(p.y / 100) * boxH}`).join(' ');
                               return (
                                 <svg className="w-full h-full overflow-visible" viewBox={`0 0 ${boxW} ${boxH}`}>
@@ -6517,7 +6865,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                   </defs>
                                   <polygon
                                     points={polyPts}
-                                    fill={effectiveBg && effectiveBg !== 'transparent' && !effectiveBg.includes('15, 23, 42') ? effectiveBg : 'rgba(15, 23, 42, 0.6)'}
+                                    fill={resolveShapeFill('transparent')}
                                   />
                                   {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
                                     <g clipPath={`url(#clip_poly_${panel.panelId})`}>
@@ -6555,15 +6903,13 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               );
                             })()
                           ) : panel.shapeType === 'pipe' || panel.type === PanelType.PIPE || (panel.type as string) === 'pipe' ? (
-                            /* TASC HMI 3D Process Pipe with Realistic Turning Radius, Midline Highlight & Bubble Flow Mechanics */
+                            /* TASC HMI 3D Process Pipe with Realistic Turning Radius, Midline Highlight & Flow Mechanics */
                             (() => {
-                              const boxW = Math.max(10, pos.w);
-                              const boxH = Math.max(10, pos.h);
                               const pixelPts = shapePts.map(p => ({
                                 x: (p.x / 100) * boxW,
                                 y: (p.y / 100) * boxH
                               }));
-                              const dPath = getPipeFilletPath(pixelPts, panel.pipeCornerRadius || 16);
+                              const dPath = getPipeFilletPath(pixelPts, panel.pipeCornerRadius ?? 16);
                               const pipeThick = Math.min(60, Math.max(2, panel.borderWidth ?? 10));
                               const pipeRadius = Math.max(1.5, pipeThick / 2);
 
@@ -6606,16 +6952,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                       <stop offset="75%" stopColor={panel.borderColor || '#64748b'} />
                                       <stop offset="100%" stopColor="#0f172a" />
                                     </linearGradient>
-                                    <style>{`
-                                  @keyframes pipeFlowLtr {
-                                    from { stroke-dashoffset: 40; }
-                                    to { stroke-dashoffset: 0; }
-                                  }
-                                  @keyframes pipeFlowRtl {
-                                    from { stroke-dashoffset: 0; }
-                                    to { stroke-dashoffset: 40; }
-                                  }
-                                `}</style>
                                   </defs>
 
                                   {/* Layer 1: Outer Dark Boundary Wall / Shadow */}
@@ -6638,7 +6974,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                     strokeLinejoin="round"
                                   />
 
-                                  {/* Layer 3: Midline Center Specular Light Gradient Highlight (3D Cylindrical Sheen) */}
+                                  {/* Layer 3: Midline Center Specular Light Gradient Highlight */}
                                   <path
                                     d={dPath}
                                     fill="none"
@@ -6657,13 +6993,12 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                     strokeWidth={Math.max(2, Math.floor(pipeThick * 0.48))}
                                     strokeLinecap="round"
                                     strokeLinejoin="round"
-                                    style={{ opacity: 0.85 }}
+                                    style={{ opacity: animStyle === 'solid' && !isFlowAnimating ? 0.35 : 0.85 }}
                                   />
 
-                                  {/* Layer 5: Bubble Flow Mechanics Animation */}
-                                  {animStyle === 'bubbles' ? (
+                                  {/* Layer 5: Flow Animation (Solid stream shows energized bright pulse, otherwise bubbles or dashes) */}
+                                  {animStyle === 'solid' ? null : animStyle === 'bubbles' ? (
                                     <g>
-                                      {/* Big Bubbles */}
                                       <path
                                         d={dPath}
                                         fill="none"
@@ -6679,7 +7014,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                           opacity: isFlowAnimating ? 0.95 : 0.25
                                         }}
                                       />
-                                      {/* Medium Bubbles */}
                                       <path
                                         d={dPath}
                                         fill="none"
@@ -6695,7 +7029,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                           opacity: isFlowAnimating ? 0.85 : 0.2
                                         }}
                                       />
-                                      {/* Small Bubbles */}
                                       <path
                                         d={dPath}
                                         fill="none"
@@ -6713,7 +7046,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                       />
                                     </g>
                                   ) : (
-                                    /* Dashed Flow Pattern Fallback */
                                     <path
                                       d={dPath}
                                       fill="none"
@@ -6739,21 +7071,17 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                       angle = Math.atan2(pixelPts[1].y - pt.y, pixelPts[1].x - pt.x) * (180 / Math.PI);
                                     } else if (idx === pixelPts.length - 1 && pixelPts.length > 1) {
                                       angle = Math.atan2(pt.y - pixelPts[idx - 1].y, pt.x - pixelPts[idx - 1].x) * (180 / Math.PI);
-                                    } else if (idx > 0 && idx < pixelPts.length - 1) {
-                                      angle = Math.atan2(pixelPts[idx + 1].y - pixelPts[idx - 1].y, pixelPts[idx + 1].x - pixelPts[idx - 1].x) * (180 / Math.PI);
                                     }
 
                                     return (
                                       <g key={idx} transform={`translate(${pt.x}, ${pt.y}) rotate(${angle})`}>
                                         {isStartOrEnd ? (
                                           endType === 'round' ? (
-                                            /* Round Dome Cap End Fitting */
                                             <g>
                                               <circle r={pipeRadius + 1.8} fill={panel.borderColor || '#64748b'} stroke="#0f172a" strokeWidth="0.8" />
                                               <circle r={Math.max(1, pipeRadius - 0.8)} fill="#ffffff" opacity="0.8" />
                                             </g>
                                           ) : endType === 'triangle' ? (
-                                            /* Triangle / Nozzle Conical End Fitting */
                                             <g>
                                               <polygon
                                                 points={`-${pipeRadius},-${pipeRadius + 3} ${pipeRadius + 4},0 -${pipeRadius},${pipeRadius + 3}`}
@@ -6768,7 +7096,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                               />
                                             </g>
                                           ) : (
-                                            /* Industrial Collar Flange with Bolt Anchors */
                                             <g>
                                               <rect x="-3" y={-(pipeRadius + 3)} width="6" height={(pipeRadius + 3) * 2} rx="1.5" fill={panel.borderColor || '#64748b'} stroke="#0f172a" strokeWidth="0.8" />
                                               <rect x="-1" y={-(pipeRadius + 1.5)} width="2" height={(pipeRadius + 1.5) * 2} fill="#ffffff" opacity="0.8" />
@@ -6784,160 +7111,160 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               );
                             })()
                           ) : panel.shapeType === 'triangle' ? (
-                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
-                              <defs>
-                                <clipPath id={`clip_tri_${panel.panelId}`}>
-                                  <polygon points="50,5 95,95 5,95" />
-                                </clipPath>
-                                <linearGradient id={`grad_meniscus_tri_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
-                                  <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
-                                  <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
-                                  <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
-                                </linearGradient>
-                              </defs>
-                              <polygon
-                                points="50,5 95,95 5,95"
-                                fill={effectiveBg && effectiveBg !== 'transparent' && !effectiveBg.includes('15, 23, 42') ? effectiveBg : 'rgba(15, 23, 42, 0.6)'}
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
-                                <g clipPath={`url(#clip_tri_${panel.panelId})`}>
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={dynEval.levelFill.fillColor || '#10b981'}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={`url(#grad_meniscus_tri_${panel.panelId})`}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                </g>
-                              )}
-                              <polygon
-                                points="50,5 95,95 5,95"
-                                fill="none"
-                                stroke={effectiveBorder || '#38bdf8'}
-                                strokeWidth={panel.borderWidth || 2}
-                                strokeLinejoin="round"
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
-                                <text x="50" y="65" fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
-                                  {Math.round(dynEval.levelFill.percentage)}%
-                                </text>
-                              )}
-                            </svg>
+                            (() => {
+                              const pts = `50,5 95,95 5,95`.split(' ').map(pair => {
+                                const [px, py] = pair.split(',').map(Number);
+                                return `${(px / 100) * boxW},${(py / 100) * boxH}`;
+                              }).join(' ');
+                              return (
+                                <svg className="w-full h-full overflow-visible" viewBox={`0 0 ${boxW} ${boxH}`}>
+                                  <defs>
+                                    <clipPath id={`clip_tri_${panel.panelId}`}>
+                                      <polygon points={pts} />
+                                    </clipPath>
+                                    <linearGradient id={`grad_meniscus_tri_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                                      <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
+                                      <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
+                                      <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
+                                    </linearGradient>
+                                  </defs>
+                                  <polygon points={pts} fill={resolveShapeFill('transparent')} />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
+                                    <g clipPath={`url(#clip_tri_${panel.panelId})`}>
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={dynEval.levelFill.fillColor || '#10b981'}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={`url(#grad_meniscus_tri_${panel.panelId})`}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                    </g>
+                                  )}
+                                  <polygon points={pts} fill="none" stroke={effectiveBorder || '#38bdf8'} strokeWidth={panel.borderWidth || 2} strokeLinejoin="round" />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
+                                    <text x={boxW / 2} y={boxH * 0.65} fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
+                                      {Math.round(dynEval.levelFill.percentage)}%
+                                    </text>
+                                  )}
+                                </svg>
+                              );
+                            })()
                           ) : panel.shapeType === 'star' ? (
-                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
-                              <defs>
-                                <clipPath id={`clip_star_${panel.panelId}`}>
-                                  <polygon points="50,5 63,35 95,38 71,60 78,92 50,75 22,92 29,60 5,38 37,35" />
-                                </clipPath>
-                                <linearGradient id={`grad_meniscus_star_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
-                                  <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
-                                  <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
-                                  <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
-                                </linearGradient>
-                              </defs>
-                              <polygon
-                                points="50,5 63,35 95,38 71,60 78,92 50,75 22,92 29,60 5,38 37,35"
-                                fill={effectiveBg && effectiveBg !== 'transparent' && !effectiveBg.includes('15, 23, 42') ? effectiveBg : 'rgba(15, 23, 42, 0.6)'}
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
-                                <g clipPath={`url(#clip_star_${panel.panelId})`}>
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={dynEval.levelFill.fillColor || '#f59e0b'}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={`url(#grad_meniscus_star_${panel.panelId})`}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                </g>
-                              )}
-                              <polygon
-                                points="50,5 63,35 95,38 71,60 78,92 50,75 22,92 29,60 5,38 37,35"
-                                fill="none"
-                                stroke={effectiveBorder || '#f59e0b'}
-                                strokeWidth={panel.borderWidth || 2}
-                                strokeLinejoin="round"
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
-                                <text x="50" y="58" fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
-                                  {Math.round(dynEval.levelFill.percentage)}%
-                                </text>
-                              )}
-                            </svg>
+                            (() => {
+                              const pts = `50,5 63,35 95,38 71,60 78,92 50,75 22,92 29,60 5,38 37,35`.split(' ').map(pair => {
+                                const [px, py] = pair.split(',').map(Number);
+                                return `${(px / 100) * boxW},${(py / 100) * boxH}`;
+                              }).join(' ');
+                              return (
+                                <svg className="w-full h-full overflow-visible" viewBox={`0 0 ${boxW} ${boxH}`}>
+                                  <defs>
+                                    <clipPath id={`clip_star_${panel.panelId}`}>
+                                      <polygon points={pts} />
+                                    </clipPath>
+                                    <linearGradient id={`grad_meniscus_star_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                                      <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
+                                      <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
+                                      <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
+                                    </linearGradient>
+                                  </defs>
+                                  <polygon points={pts} fill={resolveShapeFill('transparent')} />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
+                                    <g clipPath={`url(#clip_star_${panel.panelId})`}>
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={dynEval.levelFill.fillColor || '#f59e0b'}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={`url(#grad_meniscus_star_${panel.panelId})`}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                    </g>
+                                  )}
+                                  <polygon points={pts} fill="none" stroke={effectiveBorder || '#f59e0b'} strokeWidth={panel.borderWidth || 2} strokeLinejoin="round" />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
+                                    <text x={boxW / 2} y={boxH * 0.58} fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
+                                      {Math.round(dynEval.levelFill.percentage)}%
+                                    </text>
+                                  )}
+                                </svg>
+                              );
+                            })()
                           ) : panel.shapeType === 'arrow' ? (
-                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none">
-                              <defs>
-                                <clipPath id={`clip_arrow_${panel.panelId}`}>
-                                  <polygon points="0,35 60,35 60,10 100,50 60,90 60,65 0,65" />
-                                </clipPath>
-                                <linearGradient id={`grad_meniscus_arrow_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
-                                  <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
-                                  <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
-                                  <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
-                                </linearGradient>
-                              </defs>
-                              <polygon
-                                points="0,35 60,35 60,10 100,50 60,90 60,65 0,65"
-                                fill={effectiveBg && effectiveBg !== 'transparent' && !effectiveBg.includes('15, 23, 42') ? effectiveBg : 'rgba(15, 23, 42, 0.6)'}
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
-                                <g clipPath={`url(#clip_arrow_${panel.panelId})`}>
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={dynEval.levelFill.fillColor || '#10b981'}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                  <rect
-                                    x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${100 - dynEval.levelFill.percentage}` : '0'}
-                                    width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${dynEval.levelFill.percentage}` : '100'}
-                                    fill={`url(#grad_meniscus_arrow_${panel.panelId})`}
-                                    className="transition-all duration-300 ease-out"
-                                  />
-                                </g>
-                              )}
-                              <polygon
-                                points="0,35 60,35 60,10 100,50 60,90 60,65 0,65"
-                                fill="none"
-                                stroke={effectiveBorder || '#10b981'}
-                                strokeWidth={panel.borderWidth || 2}
-                                strokeLinejoin="round"
-                              />
-                              {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
-                                <text x="50" y="54" fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
-                                  {Math.round(dynEval.levelFill.percentage)}%
-                                </text>
-                              )}
-                            </svg>
+                            (() => {
+                              const pts = `0,35 60,35 60,10 100,50 60,90 60,65 0,65`.split(' ').map(pair => {
+                                const [px, py] = pair.split(',').map(Number);
+                                return `${(px / 100) * boxW},${(py / 100) * boxH}`;
+                              }).join(' ');
+                              return (
+                                <svg className="w-full h-full overflow-visible" viewBox={`0 0 ${boxW} ${boxH}`}>
+                                  <defs>
+                                    <clipPath id={`clip_arrow_${panel.panelId}`}>
+                                      <polygon points={pts} />
+                                    </clipPath>
+                                    <linearGradient id={`grad_meniscus_arrow_${panel.panelId}`} x1="0%" y1="0%" x2="0%" y2="100%">
+                                      <stop offset="0%" stopColor="#ffffff" stopOpacity="0.35" />
+                                      <stop offset="50%" stopColor="#000000" stopOpacity="0.0" />
+                                      <stop offset="100%" stopColor="#000000" stopOpacity="0.3" />
+                                    </linearGradient>
+                                  </defs>
+                                  <polygon points={pts} fill={resolveShapeFill('transparent')} />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && (
+                                    <g clipPath={`url(#clip_arrow_${panel.panelId})`}>
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={dynEval.levelFill.fillColor || '#10b981'}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                      <rect
+                                        x={dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        y={dynEval.levelFill.fillDirection === 'bottom_to_top' ? `${boxH * (1 - dynEval.levelFill.percentage / 100)}` : '0'}
+                                        width={dynEval.levelFill.fillDirection === 'left_to_right' || dynEval.levelFill.fillDirection === 'right_to_left' ? `${boxW * (dynEval.levelFill.percentage / 100)}` : boxW}
+                                        height={dynEval.levelFill.fillDirection === 'bottom_to_top' || dynEval.levelFill.fillDirection === 'top_to_bottom' ? `${boxH * (dynEval.levelFill.percentage / 100)}` : boxH}
+                                        fill={`url(#grad_meniscus_arrow_${panel.panelId})`}
+                                        className="transition-all duration-300 ease-out"
+                                      />
+                                    </g>
+                                  )}
+                                  <polygon points={pts} fill="none" stroke={effectiveBorder || '#10b981'} strokeWidth={panel.borderWidth || 2} strokeLinejoin="round" />
+                                  {dynEval.levelFill && dynEval.levelFill.isLevelFill && dynEval.levelFill.showPercentage !== false && (
+                                    <text x={boxW / 2} y={boxH * 0.54} fontSize="12" fill="#ffffff" fontWeight="bold" fontFamily="monospace" textAnchor="middle" filter="drop-shadow(0px 1px 2px rgba(0,0,0,0.8))">
+                                      {Math.round(dynEval.levelFill.percentage)}%
+                                    </text>
+                                  )}
+                                </svg>
+                              );
+                            })()
                           ) : (
-                            /* Rectangle / Shape Box with Dynamic Liquid Level Fill */
+                            /* Rectangle Shape (single box, respects borderWidth, bgColor transparent, & shadowEnabled) */
                             <div
-                              className="w-full h-full border-2 flex items-center justify-center transition-all overflow-hidden relative"
+                              className="w-full h-full flex items-center justify-center transition-all overflow-hidden relative"
                               style={{
-                                backgroundColor: effectiveBg || 'rgba(15, 23, 42, 0.6)',
+                                backgroundColor: resolveShapeFill('rgba(15, 23, 42, 0.7)'),
                                 borderColor: effectiveBorder || '#38bdf8',
-                                borderRadius: `${panel.borderRadius ?? 8}px`
+                                borderWidth: `${panel.borderWidth ?? 2}px`,
+                                borderStyle: 'solid',
+                                borderRadius: `${panel.borderRadius ?? 0}px`,
+                                boxShadow: panel.shadowEnabled ? `0 0 ${panel.shadowIntensity ?? 15}px ${panel.shadowColor || '#38bdf8'}` : undefined
                               }}
                             >
                               {/* Liquid Level Fill Overlay Layer */}
@@ -6956,7 +7283,6 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                     )
                                   }}
                                 >
-                                  {/* Fluid wave / meniscus sheen highlight */}
                                   <div className="w-full h-full bg-gradient-to-t from-black/20 via-transparent to-white/30" />
                                 </div>
                               )}
@@ -6964,7 +7290,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               {/* Shape Label / Numeric Readout Overlay */}
                               <div className={`relative z-10 flex flex-col items-center justify-center p-1 text-center max-w-full ${panel.textWrap ? '' : 'truncate'}`}>
                                 {panel.panelName && (
-                                  <span className={`text-[10px] font-bold text-slate-200 px-2 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)] ${panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate'}`}>
+                                  <span className={`text-[10px] font-bold px-2 drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)] ${panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate'}`} style={{ color: panel.textColor || '#e2e8f0' }}>
                                     {panel.panelName}
                                   </span>
                                 )}
@@ -7000,7 +7326,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                 })}
                               </div>
 
-                              <div className={`absolute ${pos.y < 45 ? 'top-2 left-2' : '-top-9 left-0'} flex items-center space-x-1 bg-slate-950/95 border border-amber-500/60 text-amber-300 px-2 py-0.5 rounded-lg text-[10px] font-bold shadow-xl z-[75] pointer-events-auto`}>
+                              <div className={`absolute ${pos.y < 45 ? 'top-2 left-2' : (pos.w < 240 ? '-top-16 left-0' : '-top-9 left-0')} flex items-center space-x-1 bg-slate-950/95 border border-amber-500/60 text-amber-300 px-2 py-0.5 rounded-lg text-[10px] font-bold shadow-xl z-[75] pointer-events-auto whitespace-nowrap`}>
                                 <i className="fas fa-draw-polygon text-amber-400 text-xs"></i>
                                 <span className="hidden sm:inline">Nodes ({shapePts.length}):</span>
                                 <button
@@ -7036,7 +7362,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                             </>
                           )}
                         </div>
-                      ))(panel.shapePoints || (
+                        );
+                      })(panel.shapePoints || (
                         panel.shapeType === 'polyline' || panel.shapeType === 'line' || panel.shapeType === 'pipe' || panel.type === PanelType.PIPE || (panel.type as string) === 'pipe'
                           ? [{ x: 0, y: 50 }, { x: 50, y: 50 }, { x: 100, y: 50 }]
                           : [{ x: 50, y: 5 }, { x: 95, y: 35 }, { x: 80, y: 95 }, { x: 20, y: 95 }, { x: 5, y: 35 }]
@@ -7438,6 +7765,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
               );
             })()}
           </div>
+          </div>
         </div>
       </div>
 
@@ -7490,7 +7818,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  handlePasteFromClipboard(contextMenu.canvasX ? { x: contextMenu.canvasX, y: contextMenu.canvasY || 100 } : undefined);
+                  handlePasteFromClipboard(contextMenu.canvasX !== undefined ? { x: contextMenu.canvasX, y: contextMenu.canvasY ?? 100 } : undefined);
                   setContextMenu({ isOpen: false, x: 0, y: 0 });
                 }}
                 className="w-full text-left px-3 py-1.5 rounded-xl hover:bg-slate-800 text-emerald-300 hover:text-emerald-200 flex items-center justify-between transition-colors font-semibold"
@@ -7732,7 +8060,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  handlePasteFromClipboard(contextMenu.canvasX ? { x: contextMenu.canvasX, y: contextMenu.canvasY || 100 } : undefined);
+                  handlePasteFromClipboard(contextMenu.canvasX !== undefined ? { x: contextMenu.canvasX, y: contextMenu.canvasY ?? 100 } : undefined);
                   setContextMenu({ isOpen: false, x: 0, y: 0 });
                 }}
                 className="w-full text-left px-3 py-1.5 rounded-xl hover:bg-slate-800 text-emerald-300 hover:text-emerald-200 flex items-center justify-between transition-colors font-bold"
@@ -7762,11 +8090,18 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  const latest = appStateRef.current;
                   const targetDashId = activeDashboard?.dashboardId;
-                  const targetConnId = appState.connections[0]?.connectionId || 'conn_demo';
+                  const targetConnId = activeDashboard?.connectionId || latest.connections[0]?.connectionId || 'conn_demo';
                   if (!targetDashId) return; // no dashboard selected, ignore
+                  const limitCheck = EditionManager.fromState(latest).CanCreateWidget(latest, 1);
+                  if (!limitCheck.allowed) {
+                    store.setCommunityLimitNotice?.(limitCheck.reason || 'Edition limit reached.');
+                    setContextMenu({ isOpen: false, x: 0, y: 0 });
+                    return;
+                  }
                   const newPanel: Panel = {
-                    panelId: `panel_3d_${Date.now()}`,
+                    panelId: generateUniqueId('panel_3d'),
                     panelName: '3D Viewport',
                     type: PanelType.CANVAS_3D,
                     dashboardId: targetDashId,
@@ -7780,7 +8115,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                     canvas3dShowAxes: true,
                     canvas3dBgAlpha: 0,
                   } as Panel;
-                  store.handleSavePanel(newPanel);
+                  updateAppStateWithHistory({ ...latest, panels: [...latest.panels, newPanel] });
+                  setSelectedPanelIds([newPanel.panelId]);
+                  setMasterPanelId(newPanel.panelId);
                   setContextMenu({ isOpen: false, x: 0, y: 0 });
                 }}
                 className="w-full text-left px-3 py-1.5 rounded-xl hover:bg-indigo-500/20 text-indigo-300 hover:text-indigo-200 flex items-center space-x-2.5 transition-colors font-bold"
@@ -7952,12 +8289,58 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         }}
         onUpdateAppState={updateAppStateWithHistory}
         onHighlightPanel={handleHighlightPanel}
-        onToast={(msg) => {
-          setPropertyCopiedToast(msg);
-          setTimeout(() => setPropertyCopiedToast(null), 2500);
-        }}
+        onToast={(msg) => showToast(msg, 2500)}
         initialMode={findReplaceMode}
       />
+
+      {/* Publish Confirmation Dialog (when panel.confirmPublish is enabled) */}
+      {confirmPublishDialog?.isOpen && (
+        <div
+          className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onClick={() => setConfirmPublishDialog(null)}
+        >
+          <div
+            className="bg-[#0f172a] border border-amber-500/50 rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-4 text-left"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start space-x-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shrink-0">
+                <i className="fas fa-shield-halved text-base"></i>
+              </div>
+              <div className="flex-1 min-w-0">
+                <h3 className="text-sm font-bold text-white">Confirm Write Operation</h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Send <span className="text-amber-300 font-mono font-bold">{String(confirmPublishDialog.payload)}</span> to{' '}
+                  <span className="text-sky-300 font-semibold">{confirmPublishDialog.panelName}</span>?
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setConfirmPublishDialog(null)}
+                className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => {
+                  const dlg = confirmPublishDialog;
+                  setConfirmPublishDialog(null);
+                  if (dlg && onPublish && dlg.topic) {
+                    onPublish(dlg.topic, dlg.payload);
+                  }
+                }}
+                className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-xl text-xs font-extrabold cursor-pointer"
+              >
+                Confirm Write
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Assign Sub-Customer .tasc Package Modal */}
       {assignFleetModalPanel && (
@@ -7967,11 +8350,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
           panel={assignFleetModalPanel}
           appState={appState}
           onSaveFleetPanel={(updatedPanel, newAppState) => {
-            if (onUpdateAppState) {
-              onUpdateAppState(newAppState);
-            } else if (store.setAppState) {
-              store.setAppState(newAppState);
-            }
+            updateAppStateWithHistory(newAppState);
             setAssignFleetModalPanel(null);
           }}
         />

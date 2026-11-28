@@ -212,7 +212,9 @@ export const LineGraph: React.FC<LineGraphProps> = ({
   } | null>(null);
   const [hoveredPenId, setHoveredPenId] = useState<string | null>(null);
 
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const isPanningRef = useRef(false);
+  const wasPanMovedRef = useRef(false);
   const panStartXRef = useRef(0);
   const initialPanOffsetRef = useRef(0);
   const initialPinchDistRef = useRef(0);
@@ -307,6 +309,12 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     }];
   }, [pens, panel, color, penThickness, unit, hiddenPens]);
 
+  const penQuerySignature = useMemo(() => {
+    return effectivePens
+      .map(p => `${p.id}|${p.name || ''}|${p.topic || ''}|${(p as any).driverTagId || ''}|${(p as any).tagId || ''}`)
+      .join('||');
+  }, [effectivePens]);
+
   // Auto-fetch historical database points on mount or time-window changes so existing logged data is immediately visible
   useEffect(() => {
     let isCancelled = false;
@@ -358,7 +366,7 @@ export const LineGraph: React.FC<LineGraphProps> = ({
       isCancelled = true;
       clearTimeout(retryTimer);
     };
-  }, [effectivePens, selectedTimeRange]);
+  }, [panel?.panelId, penQuerySignature, selectedTimeRange]);
 
   const handleHistoricalQuery = useCallback(async () => {
     if (!panel?.pens && !panel?.topic && !panel?.driverTagId) return;
@@ -579,7 +587,7 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     });
   }, [effectivePens, historyValues, panel, history, timeWindow, historicalData, dynamicMaxPoints]);
 
-  const allValues = penSeries.flatMap(s => s.points.map(p => p.value));
+  const allValues = penSeries.flatMap(s => s.points.map(p => p.value).filter(v => Number.isFinite(v)));
   effectivePens.forEach(pen => {
     const penTopic = pen.topic ? pen.topic.trim() : undefined;
     const penDriverTagId = (pen as any).driverTagId ? String((pen as any).driverTagId).trim() : undefined;
@@ -587,13 +595,22 @@ export const LineGraph: React.FC<LineGraphProps> = ({
       (pen.name ? latestValues[pen.name] : undefined) ||
       (penTopic ? latestValues[penTopic] : undefined) ||
       (penDriverTagId ? latestValues[penDriverTagId] : undefined);
-    if (liveVal && typeof liveVal.val === 'number' && !isNaN(liveVal.val)) {
+    if (liveVal && typeof liveVal.val === 'number' && Number.isFinite(liveVal.val)) {
       allValues.push(liveVal.val);
     }
   });
 
-  let minDataVal = allValues.length > 0 ? Math.min(...allValues) : 0;
-  let maxDataVal = allValues.length > 0 ? Math.max(...allValues) : 100;
+  let minDataVal = 0;
+  let maxDataVal = 100;
+  if (allValues.length > 0) {
+    minDataVal = Infinity;
+    maxDataVal = -Infinity;
+    for (let i = 0; i < allValues.length; i++) {
+      const v = allValues[i];
+      if (v < minDataVal) minDataVal = v;
+      if (v > maxDataVal) maxDataVal = v;
+    }
+  }
 
   const autoScale = panel?.autoScaleY ?? true;
 
@@ -823,17 +840,24 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     return `${hrs}h`;
   };
 
-  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
-    e.stopPropagation();
-    e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.18 : 0.82;
-    setZoomScale(prev => Math.max(0.1, Math.min(25.0, prev * zoomFactor)));
-  };
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    if (!svgEl) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const zoomFactor = e.deltaY < 0 ? 1.18 : 0.82;
+      setZoomScale(prev => Math.max(0.1, Math.min(25.0, prev * zoomFactor)));
+    };
+    svgEl.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => svgEl.removeEventListener('wheel', onNativeWheel);
+  }, []);
 
   const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     e.stopPropagation();
     if (e.button !== 0) return;
     isPanningRef.current = true;
+    wasPanMovedRef.current = false;
     panStartXRef.current = e.clientX;
     initialPanOffsetRef.current = panOffsetMs;
   };
@@ -842,6 +866,9 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     e.stopPropagation();
     if (isPanningRef.current) {
       const deltaX = e.clientX - panStartXRef.current;
+      if (Math.abs(deltaX) > 3) {
+        wasPanMovedRef.current = true;
+      }
       const timeShiftMs = (deltaX / Math.max(100, chartWidth)) * timeWindow.spanMs;
       setPanOffsetMs(initialPanOffsetRef.current + timeShiftMs);
       return;
@@ -910,6 +937,7 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     e.stopPropagation();
     if (e.touches.length === 1) {
       isPanningRef.current = true;
+      wasPanMovedRef.current = false;
       panStartXRef.current = e.touches[0].clientX;
       initialPanOffsetRef.current = panOffsetMs;
       touchStartTime.current = Date.now();
@@ -928,6 +956,9 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     e.stopPropagation();
     if (e.touches.length === 1 && isPanningRef.current) {
       const deltaX = e.touches[0].clientX - panStartXRef.current;
+      if (Math.abs(deltaX) > 3) {
+        wasPanMovedRef.current = true;
+      }
       const timeShiftMs = (deltaX / Math.max(100, chartWidth)) * timeWindow.spanMs;
       setPanOffsetMs(initialPanOffsetRef.current + timeShiftMs);
     } else if (e.touches.length === 2 && initialPinchDistRef.current > 0) {
@@ -948,12 +979,13 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     if (e.touches.length < 2) {
       initialPinchDistRef.current = 0;
     }
-    if (e.changedTouches.length === 1 && showCursors) {
+    if (e.changedTouches.length === 1 && showCursors && !wasPanMovedRef.current) {
       const elapsed = Date.now() - touchStartTime.current;
       if (elapsed < 300) {
         const rect = (e.target as SVGElement).closest('svg')?.getBoundingClientRect();
-        if (rect && maxPts > 0) {
-          const ratio = Math.max(0, Math.min(1, (e.changedTouches[0].clientX - rect.left) / rect.width));
+        if (rect && rect.width > 0 && maxPts > 0) {
+          const svgX = ((e.changedTouches[0].clientX - rect.left) / rect.width) * svgWidth;
+          const ratio = Math.max(0, Math.min(1, (svgX - LEFT_AXIS_PADDING) / Math.max(1, chartWidth)));
           const clickedIdx = Math.round(ratio * (maxPts - 1));
           if (isDualCursor) {
             if (activeCursorSelect === 1) setCursor1Idx(clickedIdx);
@@ -965,14 +997,20 @@ export const LineGraph: React.FC<LineGraphProps> = ({
         }
       }
     }
+    wasPanMovedRef.current = false;
   };
 
   const handleGraphClick = (e: React.MouseEvent<SVGSVGElement>) => {
     e.stopPropagation();
+    if (wasPanMovedRef.current) {
+      wasPanMovedRef.current = false;
+      return;
+    }
     if (!showCursors) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    if (maxPts === 0) return;
+    if (rect.width <= 0 || maxPts === 0) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * svgWidth;
+    const ratio = Math.max(0, Math.min(1, (svgX - LEFT_AXIS_PADDING) / Math.max(1, chartWidth)));
     const clickedIdx = Math.round(ratio * (maxPts - 1));
     if (isDualCursor) {
       if (activeCursorSelect === 1) setCursor1Idx(clickedIdx);
@@ -1002,19 +1040,23 @@ export const LineGraph: React.FC<LineGraphProps> = ({
 
   const handleExportCSV = () => {
     if (penCoordsList.length === 0) return;
-    let csvContent = 'data:text/csv;charset=utf-8,Pen Name,Timestamp,Value\n';
+    const lines = ['Pen Name,Timestamp,Value'];
     penCoordsList.forEach(s => {
+      const safeName = String(s.pen.name || '').replace(/"/g, '""');
       s.coords.forEach(c => {
-        csvContent += `"${s.pen.name}","${c.time}",${c.value}\n`;
+        const safeTime = String(c.time || '').replace(/"/g, '""');
+        lines.push(`"${safeName}","${safeTime}",${c.value}`);
       });
     });
-    const encodedUri = encodeURI(csvContent);
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blobUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.setAttribute('href', blobUrl);
     link.setAttribute('download', `trend_export_${panel?.panelName || 'chart'}_${Date.now()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   };
 
   const primarySeries = penCoordsList[0];
@@ -1278,8 +1320,8 @@ export const LineGraph: React.FC<LineGraphProps> = ({
               onClick={() => {
                 const now = new Date();
                 const from = new Date(now.getTime() - 15 * 60 * 1000);
-                setCustomFrom(from.toISOString().slice(0, 16));
-                setCustomTo(now.toISOString().slice(0, 16));
+                setCustomFrom(formatLocalDateTimeInput(from));
+                setCustomTo(formatLocalDateTimeInput(now));
               }}
               className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-[10px] rounded text-slate-300 cursor-pointer"
             >
@@ -1290,8 +1332,8 @@ export const LineGraph: React.FC<LineGraphProps> = ({
               onClick={() => {
                 const now = new Date();
                 const from = new Date(now.getTime() - 60 * 60 * 1000);
-                setCustomFrom(from.toISOString().slice(0, 16));
-                setCustomTo(now.toISOString().slice(0, 16));
+                setCustomFrom(formatLocalDateTimeInput(from));
+                setCustomTo(formatLocalDateTimeInput(now));
               }}
               className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-[10px] rounded text-slate-300 cursor-pointer"
             >
@@ -1302,8 +1344,8 @@ export const LineGraph: React.FC<LineGraphProps> = ({
               onClick={() => {
                 const now = new Date();
                 const from = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-                setCustomFrom(from.toISOString().slice(0, 16));
-                setCustomTo(now.toISOString().slice(0, 16));
+                setCustomFrom(formatLocalDateTimeInput(from));
+                setCustomTo(formatLocalDateTimeInput(now));
               }}
               className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-[10px] rounded text-slate-300 cursor-pointer"
             >
@@ -1338,10 +1380,10 @@ export const LineGraph: React.FC<LineGraphProps> = ({
         onClick={() => !showToolbar && setShowToolbar(true)}
       >
         <svg
+          ref={svgRef}
           viewBox={`0 0 ${svgWidth} ${svgHeight}`}
           className="w-full h-full text-slate-300 cursor-grab active:cursor-grabbing"
           onClick={handleGraphClick}
-          onWheel={handleWheel}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
@@ -1364,7 +1406,7 @@ export const LineGraph: React.FC<LineGraphProps> = ({
             {penCoordsList.map(s => {
               const cleanColor = (s.pen.color || '#38bdf8').replace('#', '');
               return (
-                <linearGradient key={s.pen.id} id={`trend-grad-${cleanColor}`} x1="0" y1="0" x2="0" y2="1">
+                <linearGradient key={s.pen.id} id={`trend-grad-${safePanelId}-${cleanColor}`} x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor={s.pen.color || '#38bdf8'} stopOpacity="0.35" />
                   <stop offset="60%" stopColor={s.pen.color || '#38bdf8'} stopOpacity="0.08" />
                   <stop offset="100%" stopColor={s.pen.color || '#38bdf8'} stopOpacity="0.0" />
@@ -1570,7 +1612,7 @@ export const LineGraph: React.FC<LineGraphProps> = ({
                   {effectiveFillArea && (
                     <path
                       d={s.areaD}
-                      fill={`url(#trend-grad-${pColor.replace('#', '')})`}
+                      fill={`url(#trend-grad-${safePanelId}-${pColor.replace('#', '')})`}
                       style={{ transition: 'd 0.3s ease-out, fill 0.3s ease-out' }}
                     />
                   )}
@@ -1802,6 +1844,8 @@ export const LineGraph: React.FC<LineGraphProps> = ({
                       <input
                         type="checkbox"
                         checked={s.pen.visible}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
                         onChange={() => setHiddenPens(prev => ({ ...prev, [s.pen.id]: !prev[s.pen.id] }))}
                         className="rounded accent-sky-500 cursor-pointer"
                       />

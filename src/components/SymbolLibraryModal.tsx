@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { SymbolMetadata, SymbolStyleVariant } from '../types/symbol';
 import { symbolRegistry } from '../services/symbolRegistryService';
 import { generatePngPreviewFromSvg } from '../utils/symbolPreviewGenerator';
+import { prepareSvgForRender } from '../utils/svgUtils';
 import { useAppContext } from '../store/AppContext';
 import TagAutocompleteInput from './TagAutocompleteInput';
 import TopicAutocompleteInput from './TopicAutocompleteInput';
@@ -65,6 +66,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
   const { appState } = useAppContext();
   const [selectedSector, setSelectedSector] = useState<string>('all');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [selectedSubcategory, setSelectedSubcategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [variantFilter, setVariantFilter] = useState<'all' | 'flat2d' | '3d'>('all');
   const [activeTag, setActiveTag] = useState<string | null>(null);
@@ -75,6 +77,14 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
   const [previewBg, setPreviewBg] = useState<'dark' | 'grid' | 'light'>('dark');
   const [sizePreset, setSizePreset] = useState<'default' | 'sm' | 'md' | 'lg' | 'hero'>('default');
   const [favoriteIds, setFavoriteIds] = useState<string[]>(() => symbolRegistry.getFavoriteIds());
+  const [recentIds, setRecentIds] = useState<string[]>(() => symbolRegistry.getRecentIds());
+
+  useEffect(() => {
+    if (isOpen) {
+      setFavoriteIds(symbolRegistry.getFavoriteIds());
+      setRecentIds(symbolRegistry.getRecentIds());
+    }
+  }, [isOpen]);
 
   // Sectors & categories from registry
   const sectors = useMemo(() => symbolRegistry.getSectors(), []);
@@ -86,22 +96,23 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
       query: searchQuery,
       sector: selectedSector !== 'all' ? selectedSector : undefined,
       category: selectedCategory !== 'all' ? selectedCategory : undefined,
+      subcategory: selectedSubcategory !== 'all' ? selectedSubcategory : undefined,
       styleVariant: variantFilter,
       tags: activeTag ? [activeTag] : undefined,
       favoritesOnly: viewMode === 'favorites',
       recentOnly: viewMode === 'recent'
     });
-  }, [searchQuery, selectedSector, selectedCategory, variantFilter, activeTag, viewMode]);
+  }, [searchQuery, selectedSector, selectedCategory, selectedSubcategory, variantFilter, activeTag, viewMode, favoriteIds, recentIds]);
+
+  const topTags = useMemo(() => symbolRegistry.getTopTags(10), []);
 
   // Set default selection on load or filter change
   useEffect(() => {
-    if (filteredSymbols.length > 0) {
-      if (!selectedSymbol || !filteredSymbols.some(s => s.id === selectedSymbol.id)) {
-        setSelectedSymbol(filteredSymbols[0]);
-      }
-    } else {
-      setSelectedSymbol(null);
-    }
+    setSelectedSymbol(prev => {
+      if (filteredSymbols.length === 0) return null;
+      if (prev && filteredSymbols.some(s => s.id === prev.id)) return prev;
+      return filteredSymbols[0];
+    });
   }, [filteredSymbols]);
 
   if (!isOpen) return null;
@@ -122,6 +133,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
 
   const handleInsert = (symbol: SymbolMetadata, format: 'svg' | 'png') => {
     symbolRegistry.addRecent(symbol.id);
+    setRecentIds(symbolRegistry.getRecentIds());
 
     const bindingConfig = {
       dataSourceMode: bindingSourceMode,
@@ -156,7 +168,12 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
   ) : undefined;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200 select-none">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Industrial Graphics Library"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200 select-none"
+    >
       <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-7xl h-[92vh] max-h-[900px] flex flex-col shadow-2xl overflow-hidden">
         
         {/* ── Top Header & Global Search Bar ── */}
@@ -242,6 +259,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
             <button
               type="button"
               onClick={onClose}
+              aria-label="Close Symbol Library"
               className="w-8 h-8 rounded-xl bg-slate-800/80 hover:bg-rose-500/20 hover:text-rose-400 text-slate-400 flex items-center justify-center transition-all cursor-pointer"
             >
               <i className="fas fa-xmark"></i>
@@ -263,10 +281,11 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                   setViewMode('all');
                   setSelectedSector('all');
                   setSelectedCategory('all');
+                  setSelectedSubcategory('all');
                   setActiveTag(null);
                 }}
                 className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all ${
-                  viewMode === 'all' && selectedSector === 'all' && selectedCategory === 'all'
+                  viewMode === 'all' && selectedSector === 'all' && selectedCategory === 'all' && !activeTag
                     ? 'bg-sky-500 text-slate-950 font-black shadow-lg shadow-sky-500/20'
                     : 'text-slate-300 hover:bg-slate-900 hover:text-white'
                 }`}
@@ -284,6 +303,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                   setViewMode('favorites');
                   setSelectedSector('all');
                   setSelectedCategory('all');
+                  setSelectedSubcategory('all');
                 }}
                 className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all ${
                   viewMode === 'favorites'
@@ -304,6 +324,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                   setViewMode('recent');
                   setSelectedSector('all');
                   setSelectedCategory('all');
+                  setSelectedSubcategory('all');
                 }}
                 className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all ${
                   viewMode === 'recent'
@@ -315,6 +336,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                   <i className="fas fa-clock-rotate-left text-xs text-emerald-400"></i>
                   <span>Recently Used</span>
                 </span>
+                <span className="text-[10px] opacity-75 font-mono">{recentIds.length}</span>
               </button>
             </div>
 
@@ -337,6 +359,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                           setViewMode('all');
                           setSelectedSector(isSecSelected ? 'all' : sec.name);
                           setSelectedCategory('all');
+                          setSelectedSubcategory('all');
                           setActiveTag(null);
                         }}
                         className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-all ${
@@ -349,24 +372,50 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                         <span className="text-[10px] font-mono opacity-60 shrink-0">{sec.count}</span>
                       </button>
 
-                      {/* Subcategory tree under active sector */}
+                      {/* Category & subcategory tree under active sector */}
                       {isSecSelected && sec.categories.length > 0 && (
                         <div className="pl-3 py-1 space-y-0.5 border-l border-sky-500/30 ml-2">
-                          {sec.categories.map((cat) => (
-                            <button
-                              key={cat.name}
-                              type="button"
-                              onClick={() => setSelectedCategory(cat.name)}
-                              className={`w-full flex items-center justify-between px-2 py-1 rounded text-[11px] transition-all ${
-                                selectedCategory === cat.name
-                                  ? 'bg-sky-500 text-slate-950 font-bold'
-                                  : 'text-slate-400 hover:text-white hover:bg-slate-900'
-                              }`}
-                            >
-                              <span className="truncate pr-1">{cat.name}</span>
-                              <span className="text-[9px] font-mono opacity-70">{cat.count}</span>
-                            </button>
-                          ))}
+                          {sec.categories.map((cat) => {
+                            const isCatSelected = selectedCategory === cat.name;
+                            return (
+                              <div key={cat.name} className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCategory(isCatSelected ? 'all' : cat.name);
+                                    setSelectedSubcategory('all');
+                                  }}
+                                  className={`w-full flex items-center justify-between px-2 py-1 rounded text-[11px] transition-all ${
+                                    isCatSelected
+                                      ? 'bg-sky-500 text-slate-950 font-bold'
+                                      : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                                  }`}
+                                >
+                                  <span className="truncate pr-1">{cat.name}</span>
+                                  <span className="text-[9px] font-mono opacity-70">{cat.count}</span>
+                                </button>
+                                {isCatSelected && cat.subcategories && cat.subcategories.length > 1 && (
+                                  <div className="pl-2.5 py-0.5 space-y-0.5 border-l border-indigo-500/30 ml-1.5">
+                                    {cat.subcategories.map(sub => (
+                                      <button
+                                        key={sub.id}
+                                        type="button"
+                                        onClick={() => setSelectedSubcategory(selectedSubcategory === sub.name ? 'all' : sub.name)}
+                                        className={`w-full flex items-center justify-between px-1.5 py-0.5 rounded text-[10px] transition-all ${
+                                          selectedSubcategory === sub.name
+                                            ? 'bg-indigo-500/30 text-indigo-200 font-bold'
+                                            : 'text-slate-500 hover:text-slate-200 hover:bg-slate-900/60'
+                                        }`}
+                                      >
+                                        <span className="truncate pr-1">{sub.name}</span>
+                                        <span className="text-[8.5px] font-mono opacity-70">{sub.count}</span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -381,40 +430,93 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
           <div className="flex-1 flex flex-col min-w-0 bg-slate-950/40">
             
             {/* Filter Bar */}
-            <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 bg-slate-900/40">
-              <div className="flex items-center space-x-2 text-xs">
-                <span className="text-slate-400 font-medium">Showing:</span>
-                <span className="font-bold text-white">
-                  {filteredSymbols.length} symbol{filteredSymbols.length !== 1 ? 's' : ''}
-                </span>
-                {selectedSector !== 'all' && (
-                  <span className="px-2 py-0.5 bg-sky-500/20 border border-sky-500/40 text-sky-300 rounded text-[10px] font-mono">
-                    {selectedSector}
+            <div className="px-4 py-2.5 border-b border-slate-800 space-y-2 shrink-0 bg-slate-900/40">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-slate-400 font-medium">Showing:</span>
+                  <span className="font-bold text-white">
+                    {filteredSymbols.length} symbol{filteredSymbols.length !== 1 ? 's' : ''}
                   </span>
-                )}
-                {selectedCategory !== 'all' && (
-                  <span className="px-2 py-0.5 bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 rounded text-[10px] font-mono">
-                    {selectedCategory}
-                  </span>
-                )}
+                  {selectedSector !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => { setSelectedSector('all'); setSelectedCategory('all'); setSelectedSubcategory('all'); }}
+                      className="px-2 py-0.5 bg-sky-500/20 border border-sky-500/40 text-sky-300 rounded text-[10px] font-mono flex items-center gap-1 hover:bg-sky-500/30 cursor-pointer"
+                    >
+                      <span>{selectedSector}</span>
+                      <i className="fas fa-xmark text-[9px]"></i>
+                    </button>
+                  )}
+                  {selectedCategory !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => { setSelectedCategory('all'); setSelectedSubcategory('all'); }}
+                      className="px-2 py-0.5 bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 rounded text-[10px] font-mono flex items-center gap-1 hover:bg-indigo-500/30 cursor-pointer"
+                    >
+                      <span>{selectedCategory}</span>
+                      <i className="fas fa-xmark text-[9px]"></i>
+                    </button>
+                  )}
+                  {selectedSubcategory !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSubcategory('all')}
+                      className="px-2 py-0.5 bg-purple-500/20 border border-purple-500/40 text-purple-300 rounded text-[10px] font-mono flex items-center gap-1 hover:bg-purple-500/30 cursor-pointer"
+                    >
+                      <span>{selectedSubcategory}</span>
+                      <i className="fas fa-xmark text-[9px]"></i>
+                    </button>
+                  )}
+                  {activeTag && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTag(null)}
+                      className="px-2 py-0.5 bg-amber-500/20 border border-amber-500/40 text-amber-300 rounded text-[10px] font-mono flex items-center gap-1 hover:bg-amber-500/30 cursor-pointer"
+                    >
+                      <span>#{activeTag}</span>
+                      <i className="fas fa-xmark text-[9px]"></i>
+                    </button>
+                  )}
+                </div>
+
+                {/* Sizing Chips */}
+                <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[10px] font-mono">
+                  <span className="text-slate-400 px-1.5 font-bold">Size:</span>
+                  {(['default', 'sm', 'md', 'lg', 'hero'] as const).map(preset => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setSizePreset(preset)}
+                      className={`px-1.5 py-0.5 rounded capitalize font-bold transition-all cursor-pointer ${
+                        sizePreset === preset ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {preset === 'default' ? 'Orig' : preset}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              {/* Sizing Chips */}
-              <div className="flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-[10px] font-mono">
-                <span className="text-slate-400 px-1.5 font-bold">Size:</span>
-                {(['default', 'sm', 'md', 'lg', 'hero'] as const).map(preset => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setSizePreset(preset)}
-                    className={`px-1.5 py-0.5 rounded capitalize font-bold transition-all ${
-                      sizePreset === preset ? 'bg-sky-500 text-slate-950' : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {preset === 'default' ? 'Orig' : preset}
-                  </button>
-                ))}
-              </div>
+              {/* Popular Tag Filter Chips */}
+              {topTags.length > 0 && (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[10px] font-mono">
+                  <span className="text-slate-500 shrink-0">Tags:</span>
+                  {topTags.map(t => (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      onClick={() => setActiveTag(activeTag === t.tag ? null : t.tag)}
+                      className={`px-2 py-0.5 rounded-full border shrink-0 transition-all cursor-pointer ${
+                        activeTag === t.tag
+                          ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
+                          : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                      }`}
+                    >
+                      #{t.tag}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Grid of Symbol Cards */}
@@ -436,9 +538,12 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                       setSearchQuery('');
                       setSelectedSector('all');
                       setSelectedCategory('all');
+                      setSelectedSubcategory('all');
                       setVariantFilter('all');
+                      setActiveTag(null);
+                      setViewMode('all');
                     }}
-                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all"
+                    className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all cursor-pointer"
                   >
                     Clear All Filters
                   </button>
@@ -452,8 +557,16 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                     return (
                       <div
                         key={sym.id}
+                        role="button"
+                        tabIndex={0}
                         onClick={() => setSelectedSymbol(sym)}
-                        className={`group relative rounded-2xl border p-2.5 flex flex-col transition-all cursor-pointer ${
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedSymbol(sym);
+                          }
+                        }}
+                        className={`group relative rounded-2xl border p-2.5 flex flex-col transition-all cursor-pointer focus:outline-none focus:ring-2 focus:ring-sky-500 ${
                           isSelected
                             ? 'bg-sky-500/10 border-sky-500 shadow-xl shadow-sky-500/10 ring-1 ring-sky-500'
                             : 'bg-slate-900/80 border-slate-800 hover:border-slate-700 hover:bg-slate-900'
@@ -472,8 +585,9 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                           <button
                             type="button"
                             onClick={(e) => handleToggleFavorite(e, sym.id)}
-                            className={`p-1 rounded-lg transition-all ${
-                              isFav ? 'text-amber-400' : 'text-slate-600 hover:text-amber-400 opacity-0 group-hover:opacity-100'
+                            aria-label={isFav ? `Remove ${sym.name} from favorites` : `Add ${sym.name} to favorites`}
+                            className={`p-1 rounded-lg transition-all cursor-pointer ${
+                              isFav ? 'text-amber-400' : 'text-slate-600 hover:text-amber-400 opacity-0 group-hover:opacity-100 focus:opacity-100'
                             }`}
                             title={isFav ? 'Remove from favorites' : 'Add to favorites'}
                           >
@@ -485,7 +599,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                         <div className="w-full aspect-square bg-slate-950 rounded-xl p-2 flex items-center justify-center relative overflow-hidden border border-slate-800/80 group-hover:border-slate-700">
                           <div
                             className="w-full h-full flex items-center justify-center transform group-hover:scale-105 transition-transform duration-200"
-                            dangerouslySetInnerHTML={{ __html: sym.svgContent || '' }}
+                            dangerouslySetInnerHTML={{ __html: prepareSvgForRender(sym.svgContent || '', `${sym.id}_thumb`) }}
                           />
                         </div>
 
@@ -572,7 +686,7 @@ export const SymbolLibraryModal: React.FC<SymbolLibraryModalProps> = ({
                   }`}>
                     <div 
                       className="w-full h-full flex items-center justify-center"
-                      dangerouslySetInnerHTML={{ __html: selectedSymbol.svgContent || '' }}
+                      dangerouslySetInnerHTML={{ __html: prepareSvgForRender(selectedSymbol.svgContent || '', `${selectedSymbol.id}_preview`) }}
                     />
                   </div>
                 </div>

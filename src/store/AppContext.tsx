@@ -23,6 +23,7 @@ import { sanitizeAppState } from '../utils/EditionManager';
 import { OperatorAuthContext } from './OperatorAuthContext';
 import { operatorAuthClient } from '../services/operatorAuthClientService';
 import { generateUniqueId } from '../utils/idGenerator';
+import { clonePanelWithFreshIds } from '../utils/hmiShapes';
 
 export interface AppContextType {
   // Session / State
@@ -113,7 +114,6 @@ export interface AppContextType {
   brokerStatusMap: Record<string, 'connected' | 'connecting' | 'disconnected'>;
   isSimulated: boolean;
   setIsSimulated: (v: boolean) => void;
-  nowMs: number;
 
   // Alarms
   activeAlarms: ActiveAlarm[];
@@ -383,7 +383,6 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     brokerStatusMap,
     isSimulated,
     setIsSimulated,
-    nowMs,
     executePublish
   } = mqttEngine;
 
@@ -576,26 +575,64 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     }
 
     const isTableOrGraph = type === 'tasc_grid' || type === 'line_graph' || type === 'alarm_log' || type === 'canvas_3d';
+    const isNonTelemetryType =
+      type === 'static_text' ||
+      type === 'clock' ||
+      type === 'screen_jump' ||
+      type === 'alarm_log' ||
+      type === 'image' ||
+      type === 'shape' ||
+      type === 'pipe' ||
+      type === 'canvas_3d' ||
+      type === 'tasc_grid' ||
+      type === 'date_picker' ||
+      type === 'fleet_client_card';
 
     setEditingPanel({
       type,
       dashboardId: targetDashId,
       connectionId: targetConnId,
       panelName: type === 'tasc_grid' ? 'SQL Telemetry Table' : type === 'canvas_3d' ? '3D Viewport' : `New ${type.toUpperCase()}`,
-      topic: type === 'canvas_3d' ? '' : `sensors/${type}`,
+      topic: isNonTelemetryType ? '' : `sensors/${type}`,
       qos: 0,
       colSpan: isTableOrGraph ? 2 : 1,
       rowSpan: isTableOrGraph ? 2 : 1,
-      w: type === 'tasc_grid' ? 640 : type === 'canvas_3d' ? 400 : undefined,
-      h: (type === 'tasc_grid' || type === 'canvas_3d') ? 320 : undefined,
+      w: type === 'tasc_grid' ? 640 : type === 'canvas_3d' ? 400 : type === 'pipe' ? 240 : type === 'shape' ? 140 : undefined,
+      h: (type === 'tasc_grid' || type === 'canvas_3d') ? 320 : type === 'pipe' ? 40 : type === 'shape' ? 100 : undefined,
+      ...(type === 'pipe'
+        ? {
+            shapeType: 'pipe' as const,
+            shapePoints: [{ x: 0, y: 50 }, { x: 50, y: 50 }, { x: 100, y: 50 }],
+            borderWidth: 10,
+            borderColor: '#64748b',
+            bgColor: 'transparent',
+            pipeCornerRadius: 16,
+            pipeFlowDirection: 'ltr' as const,
+            pipeEndType: 'flange' as const,
+            pipeAnimStyle: 'bubbles' as const,
+          }
+        : {}),
+      ...(type === 'shape'
+        ? {
+            shapeType: 'rectangle' as const,
+            bgColor: '#1e293b',
+            borderColor: '#38bdf8',
+            borderWidth: 2,
+            borderRadius: 8,
+          }
+        : {}),
       canvas3dCameraPreset: type === 'canvas_3d' ? 'isometric' : undefined,
       canvas3dShowGrid: type === 'canvas_3d' ? true : undefined,
       canvas3dShowAxes: type === 'canvas_3d' ? true : undefined,
       canvas3dBgAlpha: type === 'canvas_3d' ? 0 : undefined,
-      sqlDatabase: 'DAIKIN_EMS',
-      sqlTableName: 'MeterName',
-      sqlSchema: 'dbo',
-      sqlPollIntervalMs: 3000,
+      ...(type === 'tasc_grid'
+        ? {
+            sqlDatabase: 'DAIKIN_EMS',
+            sqlTableName: 'MeterName',
+            sqlSchema: 'dbo',
+            sqlPollIntervalMs: 3000,
+          }
+        : {}),
     });
   }, [editionMgr, appState, activeDashboard, activeConnection, setAppState, setActiveDashboardId, setEditingPanel, setShowClientReadOnlyNotice, setCommunityLimitNotice]);
 
@@ -730,14 +767,19 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
       return;
     }
 
+    const groupIdMap = new Map<string, string>();
     const cloned = appState.panels
       .filter(p => panelIds.includes(p.panelId))
-      .map(p => ({
-        ...p,
-        panelId: generateUniqueId('panel_clone'),
-        dashboardId: activeDashboard?.dashboardId || p.dashboardId,
-        panelName: `${p.panelName} (Copy)`
-      }));
+      .map((p, idx) =>
+        clonePanelWithFreshIds(p, {
+          dashboardId: activeDashboard?.dashboardId || p.dashboardId,
+          connectionId: activeDashboard?.connectionId || p.connectionId,
+          x: (p.x ?? 20) + 24 * (idx + 1),
+          y: (p.y ?? 20) + 24 * (idx + 1),
+          appendCopySuffix: true,
+          groupIdMap,
+        })
+      );
 
     setAppState(prev => ({ ...prev, panels: [...prev.panels, ...cloned] }));
     setIsCloneModalOpen(false);
@@ -911,12 +953,16 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     });
 
     const sourcePanels = appState.panels.filter(p => sourceDashboards.some(d => d.dashboardId === p.dashboardId));
-    const newPanels: Panel[] = sourcePanels.map(p => ({
-      ...p,
-      panelId: generateUniqueId('panel'),
-      connectionId: newConnId,
-      dashboardId: dashIdMap[p.dashboardId] || p.dashboardId
-    }));
+    const connGroupIdMap = new Map<string, string>();
+    const newPanels: Panel[] = sourcePanels.map(p =>
+      clonePanelWithFreshIds(p, {
+        connectionId: newConnId,
+        dashboardId: dashIdMap[p.dashboardId] || p.dashboardId,
+        x: p.x ?? 20,
+        y: p.y ?? 20,
+        groupIdMap: connGroupIdMap,
+      })
+    );
 
     setAppState(prev => ({
       ...prev,
@@ -1115,11 +1161,15 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     };
 
     const sourcePanels = appState.panels.filter(p => p.dashboardId === dashId);
-    const newPanels: Panel[] = sourcePanels.map(p => ({
-      ...p,
-      panelId: generateUniqueId('panel'),
-      dashboardId: newDashId
-    }));
+    const dashGroupIdMap = new Map<string, string>();
+    const newPanels: Panel[] = sourcePanels.map(p =>
+      clonePanelWithFreshIds(p, {
+        dashboardId: newDashId,
+        x: p.x ?? 20,
+        y: p.y ?? 20,
+        groupIdMap: dashGroupIdMap,
+      })
+    );
 
     setAppState(prev => ({
       ...prev,
@@ -1314,7 +1364,6 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     brokerStatusMap,
     isSimulated,
     setIsSimulated,
-    nowMs,
 
     activeAlarms,
     acknowledgedAlarms,
@@ -1463,7 +1512,6 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     brokerStatusMap,
     isSimulated,
     setIsSimulated,
-    nowMs,
     activeAlarms,
     acknowledgedAlarms,
     latestAlarmTriggered,

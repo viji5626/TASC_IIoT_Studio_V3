@@ -18,6 +18,7 @@ import { PanelAlarmLogConfigSection } from './editPanel/sections/PanelAlarmLogCo
 import { PanelTASCGridConfigSection } from './editPanel/sections/PanelTASCGridConfigSection';
 import { PanelCanvas3dConfigSection } from './editPanel/sections/PanelCanvas3dConfigSection';
 import { PanelTextDisplaySection } from './editPanel/sections/PanelTextDisplaySection';
+import { PanelShapeSection } from './editPanel/sections/PanelShapeSection';
 import { getResolvedZones } from '../utils/gaugeThresholds';
 import { inspectFleetPackage, mergeFleetPackageIntoAppState } from '../utils/fleetPackageMerger';
 
@@ -56,9 +57,29 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
   const [dataSourceMode, setDataSourceMode] = useState<'mqtt' | 'driver'>(
     panel.dataSourceMode ?? 'mqtt'
   );
+  const [activeTab, setActiveTab] = useState<'source' | 'behavior' | 'alarms' | 'appearance'>('behavior');
+  const [pendingFleetAppState, setPendingFleetAppState] = useState<{
+    connections: any[];
+    dashboards: any[];
+    panels: any[];
+  } | null>(null);
 
   useEffect(() => {
     if (isOpen) {
+      setPendingFleetAppState(null);
+      const t = panel.type;
+      const startsOnBehavior = [
+        PanelType.STATIC_TEXT,
+        PanelType.CLOCK,
+        PanelType.SCREEN_JUMP,
+        PanelType.SHAPE,
+        PanelType.PIPE,
+        PanelType.ALARM_LOG,
+        PanelType.TASC_GRID,
+        PanelType.CANVAS_3D,
+        PanelType.FLEET_CLIENT_CARD
+      ].includes(t as any);
+      setActiveTab(startsOnBehavior ? 'behavior' : 'source');
       setDataSourceMode(panel.dataSourceMode ?? 'mqtt');
       const resolved = getResolvedZones(panel);
       const pMin = resolved.min;
@@ -89,7 +110,6 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
       setFormData({
         ...panel,
         qos: panel.qos ?? 0,
-        messageFactor: panel.messageFactor ?? 1,
         decimalPrecision: panel.decimalPrecision !== undefined ? panel.decimalPrecision : 2,
         enableDecimalScaling: panel.enableDecimalScaling ?? false,
         scaleIntegerDigits: panel.scaleIntegerDigits ?? 2,
@@ -128,7 +148,6 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
         payloadOff: panel.payloadOff ?? '0',
         showReceivedTimeStamp: panel.showReceivedTimeStamp ?? true,
         showSentTimeStamp: panel.showSentTimeStamp ?? true,
-        buttonPayload: panel.buttonPayload ?? '1',
         sliderStep: panel.sliderStep ?? 1,
         publishPattern: panel.publishPattern ?? (panel.jsonPath && panel.jsonPath.includes('<payload>') ? panel.jsonPath : ''),
         publishTopic: panel.publishTopic ?? '',
@@ -216,8 +235,27 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Commit deferred sub-customer .tasc package merge only on explicit Save
+    if (pendingFleetAppState && store?.setAppState) {
+      store.setAppState((prev: AppState) => ({
+        ...prev,
+        connections: pendingFleetAppState.connections,
+        dashboards: pendingFleetAppState.dashboards,
+        panels: pendingFleetAppState.panels
+      }));
+    }
+
+    const sanitizedMin = formData.payloadMin === '' || !Number.isFinite(Number(formData.payloadMin)) ? 0 : Number(formData.payloadMin);
+    const rawMax = formData.payloadMax === '' || !Number.isFinite(Number(formData.payloadMax)) ? sanitizedMin + 100 : Number(formData.payloadMax);
+    const sanitizedMax = rawMax > sanitizedMin ? rawMax : sanitizedMin + 1;
+
     onSave({
       ...formData,
+      payloadMin: sanitizedMin,
+      payloadMax: sanitizedMax,
+      sliderStep: formData.sliderStep === '' ? 1 : Number(formData.sliderStep) || 1,
+      fontSize: formData.fontSize === '' ? 18 : Number(formData.fontSize) || 18,
       dataSourceMode,
       options: optionItems.map(o => `${o.label}:${o.value}`),
       optionItems
@@ -231,7 +269,10 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
     PanelType.SLIDER,
     PanelType.TEXT_INPUT,
     PanelType.COMBO_BOX,
-    PanelType.RADIO_BUTTONS
+    PanelType.RADIO_BUTTONS,
+    PanelType.MULTI_STATE,
+    PanelType.COLOR_PICKER,
+    PanelType.DATE_PICKER
   ].includes(formData.type);
 
   const isGauge = [
@@ -271,6 +312,16 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
   const isSetpointInput = isSlider || isTextInput;
   const isTextOutput = formData.type === PanelType.TEXT_OUTPUT || (formData.type as string) === 'text_output' || (formData.type as string) === 'text_display' || formData.type === PanelType.LOG;
   const isStaticOrDecorative = isStaticText || isClock || isScreenJump || isPipe || isShape || isFleetClientCard;
+
+  const showSourceTab = !isTascGrid && !isCanvas3d && !isStaticText && !isClock && !isScreenJump && !isAlarmLog && !isShape;
+  const showAlarmsTab = !isTascGrid && !isCanvas3d && !isStaticOrDecorative && !isLineGraph && !isAlarmLog;
+
+  const effectiveTab =
+    activeTab === 'source' && !showSourceTab
+      ? 'behavior'
+      : activeTab === 'alarms' && !showAlarmsTab
+      ? 'behavior'
+      : activeTab;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4 overflow-y-auto">
@@ -346,356 +397,416 @@ const EditPanelModal: React.FC<EditPanelModalProps> = ({
             </div>
           </div>
 
-          {/* If TASCGrid: ONLY render TASCGrid dedicated multi-source & table configuration */}
-          {isTascGrid ? (
-            <PanelTASCGridConfigSection
+          {/* Compact Category Tabs */}
+          <div className="flex items-center gap-1.5 bg-[#0b0f17] p-1 rounded-xl border border-slate-800/90 overflow-x-auto">
+            {showSourceTab && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('source')}
+                className={`flex-1 py-1.5 px-3 rounded-lg text-[11px] font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shrink-0 ${
+                  effectiveTab === 'source' ? 'bg-sky-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fas fa-satellite-dish text-[10px]"></i>
+                <span>Data Source</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('behavior')}
+              className={`flex-1 py-1.5 px-3 rounded-lg text-[11px] font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shrink-0 ${
+                effectiveTab === 'behavior' ? 'bg-amber-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <i className="fas fa-sliders text-[10px]"></i>
+              <span>Widget &amp; Behavior</span>
+            </button>
+            {showAlarmsTab && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('alarms')}
+                className={`flex-1 py-1.5 px-3 rounded-lg text-[11px] font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shrink-0 ${
+                  effectiveTab === 'alarms' ? 'bg-rose-500 text-slate-950 shadow' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fas fa-bell text-[10px]"></i>
+                <span>Alarms &amp; Watchdog</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('appearance')}
+              className={`flex-1 py-1.5 px-3 rounded-lg text-[11px] font-bold flex items-center justify-center space-x-1.5 transition-all cursor-pointer shrink-0 ${
+                effectiveTab === 'appearance' ? 'bg-indigo-500 text-white shadow' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <i className="fas fa-palette text-[10px]"></i>
+              <span>Appearance</span>
+            </button>
+          </div>
+
+          {/* ── TAB 1: DATA SOURCE ── */}
+          {effectiveTab === 'source' && showSourceTab && (
+            <PanelDataSourceSection
               formData={formData}
               setFormData={setFormData}
+              dataSourceMode={dataSourceMode}
+              setDataSourceMode={setDataSourceMode}
+              appState={appState}
               handleChange={handleChange}
+              isActionable={isActionable}
+              isStaticText={isStaticText}
+              isClock={isClock}
+              isScreenJump={isScreenJump}
+              isLineGraph={isLineGraph}
+              isShape={isShape}
+              isImage={isImage}
             />
-          ) : isCanvas3d ? (
-            <PanelCanvas3dConfigSection
-              formData={formData}
-              setFormData={setFormData}
-            />
-          ) : (
-            <>
-              {/* 1. Data Source Section (MQTT & Driver Tags) */}
-              <PanelDataSourceSection
-                formData={formData}
-                setFormData={setFormData}
-                dataSourceMode={dataSourceMode}
-                setDataSourceMode={setDataSourceMode}
-                appState={appState}
-                handleChange={handleChange}
-                isActionable={isActionable}
-                isStaticText={isStaticText}
-                isClock={isClock}
-                isScreenJump={isScreenJump}
-                isLineGraph={isLineGraph}
-              />
+          )}
 
-              {/* 2. Media, Pipe, Clock, ScreenJump, StaticText */}
-              <PanelMediaAndPipeSection
+          {/* ── TAB 2: WIDGET & BEHAVIOR ── */}
+          {effectiveTab === 'behavior' && (
+            isTascGrid ? (
+              <PanelTASCGridConfigSection
                 formData={formData}
                 setFormData={setFormData}
                 handleChange={handleChange}
-                isStaticText={isStaticText}
-                isScreenJump={isScreenJump}
-                isImage={isImage}
-                isClock={isClock}
-                isPipe={isPipe}
-                dashboards={appState?.dashboards || store?.appState?.dashboards || []}
-                connections={appState?.connections || store?.appState?.connections || []}
               />
+            ) : isCanvas3d ? (
+              <PanelCanvas3dConfigSection
+                formData={formData}
+                setFormData={setFormData}
+              />
+            ) : (
+              <>
+                <PanelMediaAndPipeSection
+                  formData={formData}
+                  setFormData={setFormData}
+                  handleChange={handleChange}
+                  isStaticText={isStaticText}
+                  isScreenJump={isScreenJump}
+                  isImage={isImage}
+                  isClock={isClock}
+                  isPipe={isPipe}
+                  dashboards={appState?.dashboards || store?.appState?.dashboards || []}
+                  connections={appState?.connections || store?.appState?.connections || []}
+                />
 
-              {/* Fleet Client Card Configuration Section */}
-              {isFleetClientCard && (() => {
-                const allConnections = appState?.connections || store?.appState?.connections || [];
-                const allDashboards = appState?.dashboards || store?.appState?.dashboards || [];
-                const targetConnId = formData.brokerConnectionId || formData.connectionId;
-                const boundBroker = allConnections.find((c: any) => c.connectionId === targetConnId);
+                {isShape && (
+                  <PanelShapeSection
+                    formData={formData}
+                    setFormData={setFormData}
+                    handleChange={handleChange}
+                  />
+                )}
 
-                const handleDirectFleetFile = async (selectedFile: File) => {
-                  if (!selectedFile) return;
-                  try {
-                    const text = await selectedFile.text();
-                    const parsed = JSON.parse(text);
-                    const result = await inspectFleetPackage(parsed, selectedFile.name);
-                    if (!result.isValid) {
-                      alert(result.error || 'Invalid .tasc package format.');
-                      return;
-                    }
+                {isFleetClientCard && (() => {
+                  const sourceConnections = pendingFleetAppState?.connections || appState?.connections || store?.appState?.connections || [];
+                  const sourceDashboards = pendingFleetAppState?.dashboards || appState?.dashboards || store?.appState?.dashboards || [];
+                  const targetConnId = formData.brokerConnectionId || formData.connectionId;
+                  const boundBroker = sourceConnections.find((c: any) => c.connectionId === targetConnId);
 
-                    const activeMasterDashboardId = allDashboards.find((d: any) => d.isHome)?.dashboardId || allDashboards[0]?.dashboardId || 'dash_home';
-                    const currentAppState = appState || store?.appState;
-
-                    const defaultHeartbeatTag = result.candidateHeartbeatTags.find((t: any) => t.isLikelyHeartbeat)?.topic ||
-                      result.candidateHeartbeatTags[0]?.topic ||
-                      (result.panels.find((p: any) => p.topic)?.topic || 'TASC_R1');
-
-                    const mergeResult = mergeFleetPackageIntoAppState(
-                      currentAppState,
-                      {
-                        connections: result.connections,
-                        dashboards: result.dashboards,
-                        panels: result.panels
-                      },
-                      {
-                        clientName: result.clientName,
-                        plantLocation: result.notes || '',
-                        selectedConnectionId: result.primaryConnection?.connectionId,
-                        selectedHeartbeatTopic: defaultHeartbeatTag,
-                        heartbeatTimeoutSec: Number(formData.heartbeatTimeoutSec) || 15,
-                        selectedDashboardId: result.primaryDashboard?.dashboardId,
-                        masterDashboardId: activeMasterDashboardId
+                  const handleDirectFleetFile = async (selectedFile: File) => {
+                    if (!selectedFile) return;
+                    try {
+                      const text = await selectedFile.text();
+                      const parsed = JSON.parse(text);
+                      const result = await inspectFleetPackage(parsed, selectedFile.name);
+                      if (!result.isValid) {
+                        alert(result.error || 'Invalid .tasc package format.');
+                        return;
                       }
-                    );
 
-                    if (store?.setAppState) {
-                      store.setAppState({
-                        ...currentAppState,
+                      const activeMasterDashboardId = sourceDashboards.find((d: any) => d.isHome)?.dashboardId || sourceDashboards[0]?.dashboardId || 'dash_home';
+                      const currentAppState = appState || store?.appState;
+
+                      const defaultHeartbeatTag = result.candidateHeartbeatTags.find((t: any) => t.isLikelyHeartbeat)?.topic ||
+                        result.candidateHeartbeatTags[0]?.topic ||
+                        (result.panels.find((p: any) => p.topic)?.topic || 'TASC_R1');
+
+                      const mergeResult = mergeFleetPackageIntoAppState(
+                        currentAppState,
+                        {
+                          connections: result.connections,
+                          dashboards: result.dashboards,
+                          panels: result.panels
+                        },
+                        {
+                          clientName: result.clientName,
+                          plantLocation: result.notes || '',
+                          selectedConnectionId: result.primaryConnection?.connectionId,
+                          selectedHeartbeatTopic: defaultHeartbeatTag,
+                          heartbeatTimeoutSec: Number(formData.heartbeatTimeoutSec) || 15,
+                          selectedDashboardId: result.primaryDashboard?.dashboardId,
+                          masterDashboardId: activeMasterDashboardId
+                        }
+                      );
+
+                      // Defer commit until Save Changes
+                      setPendingFleetAppState({
                         connections: mergeResult.updatedConnections,
                         dashboards: mergeResult.updatedDashboards,
                         panels: mergeResult.updatedPanels
                       });
+
+                      setFormData((prev: any) => ({
+                        ...prev,
+                        ...mergeResult.fleetCardConfig,
+                        panelName: result.clientName,
+                        subCustomerName: result.clientName,
+                        plantLocation: result.notes || '',
+                        brokerConnectionId: mergeResult.assignedBrokerConnectionId,
+                        targetDashboardId: mergeResult.assignedTargetDashboardId,
+                        heartbeatTopic: mergeResult.assignedHeartbeatTopic,
+                        heartbeatTimeoutSec: Number(formData.heartbeatTimeoutSec) || 15
+                      }));
+                    } catch (err: any) {
+                      alert(`Failed to load .tasc package: ${err.message}`);
                     }
+                  };
 
-                    setFormData((prev: any) => ({
-                      ...prev,
-                      ...mergeResult.fleetCardConfig,
-                      panelName: result.clientName,
-                      subCustomerName: result.clientName,
-                      plantLocation: result.notes || '',
-                      brokerConnectionId: mergeResult.assignedBrokerConnectionId,
-                      targetDashboardId: mergeResult.assignedTargetDashboardId,
-                      heartbeatTopic: mergeResult.assignedHeartbeatTopic,
-                      heartbeatTimeoutSec: Number(formData.heartbeatTimeoutSec) || 15
-                    }));
-                  } catch (err: any) {
-                    alert(`Failed to load .tasc package: ${err.message}`);
-                  }
-                };
-
-                return (
-                  <div className="bg-[#181818] border border-sky-500/30 rounded-2xl p-4 space-y-4">
-                    <div className="flex items-center justify-between border-b border-gray-800 pb-2.5">
-                      <div className="flex items-center space-x-2 text-sky-400 font-bold text-xs uppercase tracking-wider">
-                        <i className="fas fa-industry"></i>
-                        <span>Sub-Customer Fleet Configuration</span>
-                      </div>
-                      <span className="text-[11px] text-slate-400 font-mono">
-                        Auto-grabs broker & screens from .tasc
-                      </span>
-                    </div>
-
-                    {/* 1-Click .tasc Package Loader */}
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
-                          <i className="fas fa-file-code text-sky-400"></i>
-                          Sub-Customer Package (.tasc)
+                  return (
+                    <div className="bg-[#181818] border border-sky-500/30 rounded-2xl p-4 space-y-4">
+                      <div className="flex items-center justify-between border-b border-gray-800 pb-2.5">
+                        <div className="flex items-center space-x-2 text-sky-400 font-bold text-xs uppercase tracking-wider">
+                          <i className="fas fa-industry"></i>
+                          <span>Sub-Customer Fleet Configuration</span>
+                        </div>
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          {pendingFleetAppState ? 'Staged — Save Changes to apply' : 'Auto-grabs broker & screens from .tasc'}
                         </span>
-                        {formData.subCustomerName && (
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                            ✓ Assigned: {formData.subCustomerName}
-                          </span>
-                        )}
                       </div>
 
-                      <label className="border-2 border-dashed border-slate-700 hover:border-sky-400/80 rounded-xl p-3 flex items-center justify-center gap-2 cursor-pointer transition-colors bg-slate-900/40 hover:bg-sky-500/5 group text-center">
-                        <input
-                          type="file"
-                          accept=".tasc,.json"
-                          className="hidden"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) handleDirectFleetFile(f);
-                          }}
-                        />
-                        <i className="fas fa-folder-open text-sky-400 text-sm group-hover:scale-110 transition-transform"></i>
-                        <span className="text-xs text-sky-200 font-semibold group-hover:text-sky-100">
-                          {formData.subCustomerName ? `Assigned: ${formData.subCustomerName} (Click to Change .tasc)` : 'Click to Select Sub-Customer .tasc File (Downloads)'}
-                        </span>
-                      </label>
-                    </div>
-
-                    {/* Auto-Grabbed Broker Details */}
-                    <div className="bg-slate-900/90 border border-slate-700/80 rounded-xl p-3 flex items-center justify-between">
-                      <div className="space-y-0.5 min-w-0">
-                        <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">
-                          MQTT Broker (Auto-Grabbed from .tasc)
-                        </span>
-                        <div className="text-xs text-emerald-400 font-mono font-bold flex items-center gap-1.5 mt-0.5 truncate">
-                          <i className="fas fa-network-wired text-emerald-400 shrink-0"></i>
-                          <span className="truncate">
-                            {boundBroker
-                              ? `${boundBroker.protocol || 'TCP'}://${boundBroker.brokerAddress}:${boundBroker.port}`
-                              : 'Auto-configured from package (e.g. test.mosquitto.org / hivemq.com)'}
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
+                            <i className="fas fa-file-code text-sky-400"></i>
+                            Sub-Customer Package (.tasc)
                           </span>
+                          {formData.subCustomerName && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                              ✓ Assigned: {formData.subCustomerName}
+                            </span>
+                          )}
+                        </div>
+
+                        <label className="border-2 border-dashed border-slate-700 hover:border-sky-400/80 rounded-xl p-3 flex items-center justify-center gap-2 cursor-pointer transition-colors bg-slate-900/40 hover:bg-sky-500/5 group text-center">
+                          <input
+                            type="file"
+                            accept=".tasc,.json"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) handleDirectFleetFile(f);
+                            }}
+                          />
+                          <i className="fas fa-folder-open text-sky-400 text-sm group-hover:scale-110 transition-transform"></i>
+                          <span className="text-xs text-sky-200 font-semibold group-hover:text-sky-100">
+                            {formData.subCustomerName ? `Assigned: ${formData.subCustomerName} (Click to Change .tasc)` : 'Click to Select Sub-Customer .tasc File (Downloads)'}
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="bg-slate-900/90 border border-slate-700/80 rounded-xl p-3 flex items-center justify-between">
+                        <div className="space-y-0.5 min-w-0">
+                          <span className="text-[10px] text-slate-400 uppercase tracking-wider block font-semibold">
+                            MQTT Broker (Auto-Grabbed from .tasc)
+                          </span>
+                          <div className="text-xs text-emerald-400 font-mono font-bold flex items-center gap-1.5 mt-0.5 truncate">
+                            <i className="fas fa-network-wired text-emerald-400 shrink-0"></i>
+                            <span className="truncate">
+                              {boundBroker
+                                ? `${boundBroker.protocol || 'TCP'}://${boundBroker.brokerAddress}:${boundBroker.port}`
+                                : 'Auto-configured from package'}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shrink-0">
+                          <i className="fas fa-check-circle mr-1"></i> Auto-Configured
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-[11px] text-gray-400 block mb-1">Customer / Facility Name (from .tasc)</label>
+                          <input
+                            type="text"
+                            name="subCustomerName"
+                            value={formData.subCustomerName || formData.panelName || ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setFormData((prev: any) => ({ ...prev, subCustomerName: val, panelName: val }));
+                            }}
+                            className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs outline-none focus:border-sky-500"
+                            placeholder="Auto-grabbed from package"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] text-gray-400 block mb-1">Plant Location / Area (from .tasc notes)</label>
+                          <input
+                            type="text"
+                            name="plantLocation"
+                            value={formData.plantLocation || ''}
+                            onChange={handleChange}
+                            className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs outline-none focus:border-sky-500"
+                            placeholder="Auto-grabbed from notes"
+                          />
                         </div>
                       </div>
-                      <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 shrink-0">
-                        <i className="fas fa-check-circle mr-1"></i> Auto-Configured
-                      </span>
-                    </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="text-[11px] text-gray-400 block mb-1">Customer / Facility Name (from .tasc)</label>
-                        <input
-                          type="text"
-                          name="subCustomerName"
-                          value={formData.subCustomerName || formData.panelName || ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setFormData((prev: any) => ({ ...prev, subCustomerName: val, panelName: val }));
-                          }}
-                          className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs outline-none focus:border-sky-500"
-                          placeholder="Auto-grabbed from package"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[11px] text-gray-400 block mb-1">Plant Location / Area (from .tasc notes)</label>
-                        <input
-                          type="text"
-                          name="plantLocation"
-                          value={formData.plantLocation || ''}
-                          onChange={handleChange}
-                          className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs outline-none focus:border-sky-500"
-                          placeholder="Auto-grabbed from notes"
-                        />
-                      </div>
-                    </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="text-[11px] text-gray-400 block mb-1">Target SCADA Screen (1-Click Drilldown)</label>
+                          <select
+                            name="targetDashboardId"
+                            value={formData.targetDashboardId || ''}
+                            onChange={handleChange}
+                            className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs outline-none focus:border-sky-500"
+                          >
+                            <option value="">-- Auto-Linked Screen --</option>
+                            {sourceDashboards.map((d: any) => (
+                              <option key={d.dashboardId} value={d.dashboardId}>
+                                {d.dashboardName} {d.isHome ? '★ (Home)' : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="text-[11px] text-gray-400 block mb-1">Target SCADA Screen (1-Click Drilldown)</label>
-                        <select
-                          name="targetDashboardId"
-                          value={formData.targetDashboardId || ''}
-                          onChange={handleChange}
-                          className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs outline-none focus:border-sky-500"
-                        >
-                          <option value="">-- Auto-Linked Screen --</option>
-                          {allDashboards.map((d: any) => (
-                            <option key={d.dashboardId} value={d.dashboardId}>
-                              {d.dashboardName} {d.isHome ? '★ (Home)' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label className="text-[11px] text-gray-400 block mb-1">
-                          Watchdog Topic (Green Pulsing Dot)
-                        </label>
-                        <input
-                          type="text"
-                          name="heartbeatTopic"
-                          value={formData.heartbeatTopic || formData.topic || ''}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setFormData((prev: any) => ({ ...prev, heartbeatTopic: val, topic: val }));
-                          }}
-                          className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs font-mono outline-none focus:border-sky-500"
-                          placeholder="Auto-detected watchdog topic (e.g. TASC_R1)"
-                        />
+                        <div>
+                          <label className="text-[11px] text-gray-400 block mb-1">
+                            Watchdog Topic (Green Pulsing Dot)
+                          </label>
+                          <input
+                            type="text"
+                            name="heartbeatTopic"
+                            value={formData.heartbeatTopic || formData.topic || ''}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setFormData((prev: any) => ({ ...prev, heartbeatTopic: val, topic: val }));
+                            }}
+                            className="w-full bg-[#121212] border border-gray-700 rounded-lg px-3 py-2 text-white text-xs font-mono outline-none focus:border-sky-500"
+                            placeholder="Auto-detected watchdog topic (e.g. TASC_R1)"
+                          />
+                        </div>
                       </div>
                     </div>
+                  );
+                })()}
+
+                <PanelControlsSection
+                  formData={formData}
+                  setFormData={setFormData}
+                  handleChange={handleChange}
+                  setPickingIconFor={setPickingIconFor}
+                  setPickingColorFor={setPickingColorFor}
+                  isLED={isLED}
+                  isSwitch={isSwitch}
+                  isButton={isButton}
+                />
+
+                {isSetpointInput && (
+                  <PanelSetpointSection
+                    formData={formData}
+                    setFormData={setFormData}
+                    handleChange={handleChange}
+                    isSlider={isSlider}
+                    isTextInput={isTextInput}
+                  />
+                )}
+
+                {isTextOutput && (
+                  <PanelTextDisplaySection
+                    formData={formData}
+                    setFormData={setFormData}
+                    handleChange={handleChange}
+                  />
+                )}
+
+                {isOptionsType && (
+                  <PanelOptionsEditor
+                    formData={formData}
+                    setFormData={setFormData}
+                    optionItems={optionItems}
+                    setOptionItems={setOptionItems}
+                    optionsStr={optionsStr}
+                    setOptionsStr={setOptionsStr}
+                    isRadioButtons={isRadioButtons}
+                    isComboBox={isComboBox}
+                  />
+                )}
+
+                <PanelSymbolSection
+                  formData={formData}
+                  setFormData={setFormData}
+                  handleChange={handleChange}
+                  handleLowThresholdChange={handleLowThresholdChange}
+                  handleHighThresholdChange={handleHighThresholdChange}
+                  setPickingColorFor={setPickingColorFor}
+                />
+
+                {isAlarmLog && (
+                  <PanelAlarmLogConfigSection
+                    formData={formData}
+                    setFormData={setFormData}
+                    handleChange={handleChange}
+                  />
+                )}
+
+                {isLineGraph && (
+                  <PanelTrendSection
+                    formData={formData}
+                    setFormData={setFormData}
+                    appState={appState}
+                    dataSourceMode={dataSourceMode}
+                    handleChange={handleChange}
+                    onAddHistorianTag={onAddHistorianTag}
+                  />
+                )}
+
+                {!isStaticText && !isScreenJump && !isImage && !isClock && !isPipe && !isShape && !isFleetClientCard && !isLED && !isSwitch && !isButton && !isSetpointInput && !isTextOutput && !isOptionsType && !formData.symbolId && !isAlarmLog && !isLineGraph && (
+                  <div className="p-4 rounded-xl bg-slate-900/50 border border-slate-800 text-xs text-slate-400">
+                    Use <strong>Data Source</strong>, <strong>Alarms &amp; Watchdog</strong>, and <strong>Appearance</strong> tabs to configure this element.
                   </div>
-                );
-              })()}
+                )}
+              </>
+            )
+          )}
 
-              {/* 3. Controls (Buttons, Switches, LEDs) */}
-              <PanelControlsSection
-                formData={formData}
-                setFormData={setFormData}
-                handleChange={handleChange}
-                setPickingIconFor={setPickingIconFor}
-                setPickingColorFor={setPickingColorFor}
-                isLED={isLED}
-                isSwitch={isSwitch}
-                isButton={isButton}
-              />
+          {/* ── TAB 3: ALARMS & WATCHDOG ── */}
+          {effectiveTab === 'alarms' && showAlarmsTab && (
+            <PanelAlarmsSection
+              formData={formData}
+              setFormData={setFormData}
+              appState={appState}
+              handleChange={handleChange}
+              handleLowThresholdChange={handleLowThresholdChange}
+              handleHighThresholdChange={handleHighThresholdChange}
+              setPickingColorFor={setPickingColorFor}
+              isGauge={isGauge}
+              isStaticOrDecorative={isStaticOrDecorative}
+              isLineGraph={isLineGraph}
+              hasSymbol={!!formData.symbolId}
+            />
+          )}
 
-              {/* 4. Setpoint Input Limits */}
-              {isSetpointInput && (
-                <PanelSetpointSection
-                  formData={formData}
-                  setFormData={setFormData}
-                  handleChange={handleChange}
-                  isSlider={isSlider}
-                  isTextInput={isTextInput}
-                />
-              )}
-
-              {/* 4b. Text Display Readout & Decimal Scaling */}
-              {isTextOutput && (
-                <PanelTextDisplaySection
-                  formData={formData}
-                  setFormData={setFormData}
-                  handleChange={handleChange}
-                />
-              )}
-
-              {/* 5. Options Editor (Combo Box & Radio Buttons) */}
-              {isOptionsType && (
-                <PanelOptionsEditor
-                  formData={formData}
-                  setFormData={setFormData}
-                  optionItems={optionItems}
-                  setOptionItems={setOptionItems}
-                  optionsStr={optionsStr}
-                  setOptionsStr={setOptionsStr}
-                  isRadioButtons={isRadioButtons}
-                  isComboBox={isComboBox}
-                />
-              )}
-
-              {/* 6. Industrial Symbol Animation & Alarming */}
-              <PanelSymbolSection
-                formData={formData}
-                setFormData={setFormData}
-                handleChange={handleChange}
-                handleLowThresholdChange={handleLowThresholdChange}
-                handleHighThresholdChange={handleHighThresholdChange}
-                setPickingColorFor={setPickingColorFor}
-              />
-
-              {/* 7. Alarm Log Configuration */}
-              {isAlarmLog && (
-                <PanelAlarmLogConfigSection
-                  formData={formData}
-                  setFormData={setFormData}
-                  handleChange={handleChange}
-                />
-              )}
-
-              {/* 8. Industrial Trend & Multi-Pen Graph */}
-              {isLineGraph && (
-                <PanelTrendSection
-                  formData={formData}
-                  setFormData={setFormData}
-                  appState={appState}
-                  dataSourceMode={dataSourceMode}
-                  handleChange={handleChange}
-                  onAddHistorianTag={onAddHistorianTag}
-                />
-              )}
-
-              {/* 9. Equipment Trip & Multi-Zone Alarms */}
-              <PanelAlarmsSection
-                formData={formData}
-                setFormData={setFormData}
-                appState={appState}
-                handleChange={handleChange}
-                handleLowThresholdChange={handleLowThresholdChange}
-                handleHighThresholdChange={handleHighThresholdChange}
-                setPickingColorFor={setPickingColorFor}
-                isGauge={isGauge}
-                isStaticOrDecorative={isStaticOrDecorative}
-                isLineGraph={isLineGraph}
-              />
-
-              {/* 10. Appearance, Layout & Publish Behavior */}
-              <PanelAppearanceSection
-                formData={formData}
-                setFormData={setFormData}
-                appState={appState}
-                handleChange={handleChange}
-                isActionable={isActionable}
-                isStaticText={isStaticText}
-                isImage={isImage}
-                isClock={isClock}
-                isPipe={isPipe}
-                isShape={isShape}
-                isScreenJump={isScreenJump}
-                isLED={isLED}
-                isSwitch={isSwitch}
-                dataSourceMode={dataSourceMode}
-              />
-            </>
+          {/* ── TAB 4: APPEARANCE ── */}
+          {effectiveTab === 'appearance' && (
+            <PanelAppearanceSection
+              formData={formData}
+              setFormData={setFormData}
+              appState={appState}
+              handleChange={handleChange}
+              isActionable={isActionable}
+              isStaticText={isStaticText}
+              isImage={isImage}
+              isClock={isClock}
+              isPipe={isPipe}
+              isShape={isShape}
+              isScreenJump={isScreenJump}
+              isLED={isLED}
+              isSwitch={isSwitch}
+              dataSourceMode={dataSourceMode}
+            />
           )}
         </div>
 

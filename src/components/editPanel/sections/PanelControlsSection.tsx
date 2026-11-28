@@ -28,12 +28,20 @@ export const PanelControlsSection: React.FC<PanelControlsSectionProps> = ({
         <div className="space-y-6 pt-2 border-t border-[#262626]">
           <div className="grid grid-cols-2 gap-4">
             <div className="relative border-b border-gray-700 py-2">
-              <label className="text-xs text-gray-400 absolute -top-2">Payload ON value</label>
-              <input name="payloadOn" value={formData.payloadOn ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" />
+              <label className="text-xs text-emerald-400 absolute -top-2">Payload ON value</label>
+              <input name="payloadOn" value={formData.payloadOn ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" placeholder="1" />
             </div>
             <div className="relative border-b border-gray-700 py-2">
-              <label className="text-xs text-gray-400 absolute -top-2">Payload OFF value</label>
-              <input name="payloadOff" value={formData.payloadOff ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" />
+              <label className="text-xs text-slate-400 absolute -top-2">Payload OFF value</label>
+              <input name="payloadOff" value={formData.payloadOff ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" placeholder="0" />
+            </div>
+            <div className="relative border-b border-gray-700 py-2">
+              <label className="text-xs text-emerald-400 absolute -top-2">State ON Text (optional)</label>
+              <input name="payloadOnText" value={formData.payloadOnText ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono text-xs" placeholder="RUNNING" />
+            </div>
+            <div className="relative border-b border-gray-700 py-2">
+              <label className="text-xs text-slate-400 absolute -top-2">State OFF Text (optional)</label>
+              <input name="payloadOffText" value={formData.payloadOffText ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono text-xs" placeholder="STOPPED" />
             </div>
           </div>
 
@@ -229,11 +237,19 @@ export const PanelControlsSection: React.FC<PanelControlsSectionProps> = ({
         <div className="grid grid-cols-2 gap-4 pt-2 border-t border-[#262626]">
           <div className="relative border-b border-gray-700 py-2">
             <label className="text-xs text-amber-500 absolute -top-2">Switch ON Payload</label>
-            <input name="payloadOn" value={formData.payloadOn ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" />
+            <input name="payloadOn" value={formData.payloadOn ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" placeholder="1" />
           </div>
           <div className="relative border-b border-gray-700 py-2">
             <label className="text-xs text-gray-400 absolute -top-2">Switch OFF Payload</label>
-            <input name="payloadOff" value={formData.payloadOff ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" />
+            <input name="payloadOff" value={formData.payloadOff ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono" placeholder="0" />
+          </div>
+          <div className="relative border-b border-gray-700 py-2">
+            <label className="text-xs text-emerald-400 absolute -top-2">Switch ON Label Text</label>
+            <input name="payloadOnText" value={formData.payloadOnText ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono text-xs" placeholder="ON" />
+          </div>
+          <div className="relative border-b border-gray-700 py-2">
+            <label className="text-xs text-slate-400 absolute -top-2">Switch OFF Label Text</label>
+            <input name="payloadOffText" value={formData.payloadOffText ?? ''} onChange={handleChange} className="w-full bg-transparent outline-none text-white py-2 font-mono text-xs" placeholder="OFF" />
           </div>
         </div>
       )}

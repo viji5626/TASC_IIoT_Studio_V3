@@ -38,6 +38,13 @@ export interface JevDecisionResponse {
   answers?: Record<string, string>;
   probabilities?: Record<string, Record<string, number>>;
   confidence?: Record<string, number>;
+  jevConfidence?: Record<string, number>;
+  entropyConfidence?: Record<string, number>;
+  predictionSets?: Record<string, string[]>;
+  routes?: Record<string, 'auto' | 'review'>;
+  routeReasons?: Record<string, string>;
+  overallRoute?: 'auto' | 'review';
+  temperatures?: Record<string, number>;
   backend?: string;
   error?: string;
 }
@@ -50,6 +57,13 @@ export interface JevRcaResult {
   subsystem_target: string;
   secondary_damage_risk: string;
   confidence?: number;
+  jevConfidence?: number;
+  entropyConfidence?: number;
+  overallRoute?: 'auto' | 'review';
+  routes?: Record<string, 'auto' | 'review'>;
+  routeReasons?: Record<string, string>;
+  predictionSets?: Record<string, string[]>;
+  allJevConfidences?: Record<string, number>;
   latencyMs?: number;
   backend?: string;
   probabilities?: Record<string, Record<string, number>>;
@@ -62,6 +76,13 @@ export interface JevTriageResult {
   immediate_action: string;
   operator_notification: string;
   confidence?: number;
+  jevConfidence?: number;
+  entropyConfidence?: number;
+  overallRoute?: 'auto' | 'review';
+  routes?: Record<string, 'auto' | 'review'>;
+  routeReasons?: Record<string, string>;
+  predictionSets?: Record<string, string[]>;
+  allJevConfidences?: Record<string, number>;
   latencyMs?: number;
   backend?: string;
   probabilities?: Record<string, Record<string, number>>;
@@ -363,7 +384,7 @@ class PythonBridgeClient {
     const start = performance.now();
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 25000);
+      const timeoutId = setTimeout(() => controller.abort(), 35000);
 
       const res = await fetch('/api/ai/jev/rca', {
         method: 'POST',
@@ -390,6 +411,13 @@ class PythonBridgeClient {
           subsystem_target: data.answers.subsystem_target || '',
           secondary_damage_risk: data.answers.secondary_damage_risk || '',
           confidence: data.confidence?.primary_root_cause,
+          jevConfidence: data.jevConfidence?.primary_root_cause,
+          entropyConfidence: data.entropyConfidence?.primary_root_cause,
+          overallRoute: data.overallRoute,
+          routes: data.routes,
+          routeReasons: data.routeReasons,
+          predictionSets: data.predictionSets,
+          allJevConfidences: data.jevConfidence,
           latencyMs: data.executionTimeMs ?? Math.round((performance.now() - start) * 10) / 10,
           backend: data.backend || 'unknown',
           probabilities: data.probabilities,
@@ -413,7 +441,7 @@ class PythonBridgeClient {
     const start = performance.now();
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 25000);
+      const timeoutId = setTimeout(() => controller.abort(), 35000);
 
       const res = await fetch('/api/ai/jev/triage', {
         method: 'POST',
@@ -438,6 +466,13 @@ class PythonBridgeClient {
           immediate_action: data.answers.immediate_action || '',
           operator_notification: data.answers.operator_notification || '',
           confidence: data.confidence?.severity,
+          jevConfidence: data.jevConfidence?.severity,
+          entropyConfidence: data.entropyConfidence?.severity,
+          overallRoute: data.overallRoute,
+          routes: data.routes,
+          routeReasons: data.routeReasons,
+          predictionSets: data.predictionSets,
+          allJevConfidences: data.jevConfidence,
           latencyMs: data.executionTimeMs ?? Math.round((performance.now() - start) * 10) / 10,
           backend: data.backend || 'unknown',
           probabilities: data.probabilities,
@@ -454,15 +489,35 @@ class PythonBridgeClient {
   /**
    * Run Jev Sensor Telemetry Diagnosis & Drift Detection.
    */
-  public async diagnoseSensor(telemetry: string): Promise<any | null> {
+  public async diagnoseSensor(
+    telemetry: string,
+    options: { provider?: string; server_url?: string; model_id?: string } = {}
+  ): Promise<JevDecisionResponse | null> {
+    const start = performance.now();
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 35000);
       const res = await fetch('/api/ai/jev/sensor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telemetry })
+        body: JSON.stringify({
+          telemetry,
+          provider: options.provider || 'auto',
+          server_url: options.server_url,
+          model_id: options.model_id || 'default'
+        }),
+        signal: controller.signal
       });
+      clearTimeout(timeoutId);
       if (!res.ok) return null;
-      return await res.json();
+      const data: JevDecisionResponse = await res.json();
+      if (data.status === 'SUCCESS' && data.answers) {
+        return {
+          ...data,
+          executionTimeMs: data.executionTimeMs ?? Math.round((performance.now() - start) * 10) / 10
+        };
+      }
+      return null;
     } catch {
       return null;
     }
@@ -471,15 +526,35 @@ class PythonBridgeClient {
   /**
    * Run Jev Energy Meter Rating & Hog Detection.
    */
-  public async rateEnergyMeters(telemetry: string): Promise<any | null> {
+  public async rateEnergyMeters(
+    telemetry: string,
+    options: { provider?: string; server_url?: string; model_id?: string } = {}
+  ): Promise<JevDecisionResponse | null> {
+    const start = performance.now();
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 35000);
       const res = await fetch('/api/ai/jev/energy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telemetry })
+        body: JSON.stringify({
+          telemetry,
+          provider: options.provider || 'auto',
+          server_url: options.server_url,
+          model_id: options.model_id || 'default'
+        }),
+        signal: controller.signal
       });
+      clearTimeout(timeoutId);
       if (!res.ok) return null;
-      return await res.json();
+      const data: JevDecisionResponse = await res.json();
+      if (data.status === 'SUCCESS' && data.answers) {
+        return {
+          ...data,
+          executionTimeMs: data.executionTimeMs ?? Math.round((performance.now() - start) * 10) / 10
+        };
+      }
+      return null;
     } catch {
       return null;
     }

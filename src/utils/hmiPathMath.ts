@@ -50,12 +50,16 @@ export const getPipeFilletPath = (pts: Array<Point2D>, cornerRadius: number = 16
     const dy2 = next.y - curr.y;
     const len2 = Math.hypot(dx2, dy2);
 
-    if (len1 < 0.5 || len2 < 0.5) {
+    if (len1 < 0.5 || len2 < 0.5 || cornerRadius <= 0) {
       d += ` L ${curr.x.toFixed(2)} ${curr.y.toFixed(2)}`;
       continue;
     }
 
     const r = Math.min(cornerRadius, len1 / 2.05, len2 / 2.05);
+    if (r < 0.01) {
+      d += ` L ${curr.x.toFixed(2)} ${curr.y.toFixed(2)}`;
+      continue;
+    }
 
     const startX = curr.x - (dx1 / len1) * r;
     const startY = curr.y - (dy1 / len1) * r;

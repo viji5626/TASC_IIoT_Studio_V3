@@ -105,6 +105,7 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
     const elapsed = Date.now() - new Date(diagnostic.timestamp).getTime();
     return Math.max(0, Math.ceil((90000 - elapsed) / 1000));
   });
+  const [feedbackConfirmed, setFeedbackConfirmed] = useState(false);
 
   useEffect(() => {
     if (secondsLeft <= 0 || diagnostic.interlockExecuted) return;
@@ -130,17 +131,57 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
     }
   };
 
+  const primaryFieldKey = diagnostic.diagnosticType === 'TRIAGE'
+    ? 'severity'
+    : diagnostic.diagnosticType === 'SENSOR'
+      ? 'signal_health'
+      : diagnostic.diagnosticType === 'ENERGY'
+        ? 'plant_consumption_profile'
+        : 'primary_root_cause';
+  const primaryConformalSet = diagnostic.predictionSets?.[primaryFieldKey] || [];
+  const primaryRouteReason = diagnostic.routeReasons?.[primaryFieldKey];
+
+  const handleConfirmFeedback = async () => {
+    if (feedbackConfirmed) return;
+    setFeedbackConfirmed(true);
+    try {
+      const distMap: Record<string, number> = {};
+      (diagnostic.probabilities || []).forEach(p => { distMap[p.name] = p.prob; });
+      const rawLabel = diagnostic.allAnswers?.[primaryFieldKey] || diagnostic.primaryResult.replace(/ /g, '_');
+      await fetch('/api/ai/jev/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model_name: (diagnostic.backend || '').split(':').pop() || 'default',
+          field_name: primaryFieldKey,
+          confirmed_label: rawLabel,
+          predicted_probs: distMap,
+          context_summary: `${diagnostic.targetAsset} | ${diagnostic.initiatingEvent} -> ${rawLabel}`,
+          asset_hint: diagnostic.targetAsset,
+        }),
+      });
+    } catch {
+      // ignore non-fatal feedback failures
+    }
+  };
+
   const isExpired = secondsLeft <= 0;
   const isExecuted = Boolean(diagnostic.interlockExecuted);
 
   return (
-    <div className="mt-2.5 p-3.5 bg-slate-950/90 border border-amber-500/30 rounded-xl flex flex-col gap-2.5 text-xs text-slate-100 shadow-xl max-w-full">
+    <div className="p-3.5 bg-slate-950/90 border border-amber-500/30 rounded-xl flex flex-col gap-2.5 text-xs text-slate-100 shadow-xl max-w-full">
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-slate-800/80 pb-2">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-800/80 pb-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Zap size={14} className="text-amber-400 shrink-0" />
           <span className="font-bold text-amber-400 uppercase tracking-wide">
-            {diagnostic.diagnosticType === 'TRIAGE' ? 'ISA-18.2 Alarm Triage' : 'Instant Root Cause Analysis (RCA)'}
+            {diagnostic.diagnosticType === 'TRIAGE'
+              ? 'ISA-18.2 Alarm Triage'
+              : diagnostic.diagnosticType === 'SENSOR'
+                ? 'Sensor Health & Drift Diagnosis'
+                : diagnostic.diagnosticType === 'ENERGY'
+                  ? 'Energy Meter Rating & Audit'
+                  : 'Instant Root Cause Analysis (RCA)'}
           </span>
           <span className="px-1.5 py-0.2 bg-slate-800 text-[10px] text-slate-300 rounded font-mono">
             {typeof diagnostic.latencyMs === 'number' ? `${diagnostic.latencyMs.toFixed(1)} ms` : 'latency n/a'}
@@ -149,41 +190,74 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
             via {diagnostic.backend || 'unknown backend'}
           </span>
         </div>
-        <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${getSeverityBadge(diagnostic.severity)}`}>
-          {diagnostic.severity}
-        </span>
+        <div className="flex items-center gap-1.5">
+          {diagnostic.overallRoute && (
+            <span
+              title={primaryRouteReason || 'Conformal routing decision'}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border uppercase ${
+                diagnostic.overallRoute === 'auto'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                  : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+              }`}
+            >
+              {diagnostic.overallRoute === 'auto' ? 'AUTO GATE' : 'REVIEW GATE'}
+            </span>
+          )}
+          <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${getSeverityBadge(diagnostic.severity)}`}>
+            {diagnostic.severity}
+          </span>
+        </div>
       </div>
 
-      {/* Metadata Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-        <div className="p-2 bg-slate-900/90 rounded border border-slate-800">
-          <span className="text-[10px] text-slate-400 uppercase font-mono block">Target Subsystem</span>
-          <strong className="text-sky-300 text-xs block font-mono mt-0.5 truncate">
+      {/* Metadata Grid — cap at 2 columns so narrow drawer chat bubbles never split words mid-character */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+        <div className="p-2 bg-slate-900/90 rounded border border-slate-800 min-w-0">
+          <span className="text-[10px] text-slate-400 uppercase font-mono block truncate">Target Subsystem</span>
+          <strong className="text-sky-300 text-xs block font-mono mt-0.5 truncate" title={diagnostic.targetAsset.replace(/_/g, ' ')}>
             {diagnostic.targetAsset.replace(/_/g, ' ')}
           </strong>
         </div>
 
-        <div className="p-2 bg-slate-900/90 rounded border border-slate-800">
-          <span className="text-[10px] text-slate-400 uppercase font-mono block">Initiating Event</span>
-          <strong className="text-slate-200 text-xs block font-mono mt-0.5 truncate">
+        <div className="p-2 bg-slate-900/90 rounded border border-slate-800 min-w-0">
+          <span className="text-[10px] text-slate-400 uppercase font-mono block truncate">Initiating Event</span>
+          <strong className="text-slate-200 text-xs block font-mono mt-0.5 truncate" title={diagnostic.initiatingEvent.replace(/_/g, ' ')}>
             {diagnostic.initiatingEvent.replace(/_/g, ' ')}
           </strong>
         </div>
 
-        <div className="p-2 bg-slate-900/90 rounded border border-slate-800">
-          <span className="text-[10px] text-slate-400 uppercase font-mono block">Primary Root Cause</span>
-          <strong className="text-white text-xs block font-bold tracking-tight mt-0.5 truncate">
+        <div className="p-2 bg-slate-900/90 rounded border border-slate-800 min-w-0">
+          <span className="text-[10px] text-slate-400 uppercase font-mono block truncate">Primary Root Cause</span>
+          <strong className="text-white text-xs block font-bold tracking-tight mt-0.5 truncate" title={diagnostic.primaryResult.replace(/_/g, ' ')}>
             {diagnostic.primaryResult.replace(/_/g, ' ')}
           </strong>
         </div>
 
-        <div className="p-2 bg-slate-900/90 rounded border border-slate-800">
-          <span className="text-[10px] text-slate-400 uppercase font-mono block">Calibrated Confidence</span>
-          <strong className="text-amber-400 text-xs block font-mono mt-0.5">
-            {typeof diagnostic.confidence === 'number' ? `${(diagnostic.confidence * 100).toFixed(1)}%` : 'Not calibrated'}
-          </strong>
+        <div className="p-2 bg-slate-900/90 rounded border border-slate-800 min-w-0">
+          <span className="text-[10px] text-slate-400 uppercase font-mono block truncate">Calibrated Confidence</span>
+          <div className="flex items-baseline gap-2 mt-0.5">
+            <strong className="text-amber-400 text-xs font-mono">
+              {typeof diagnostic.confidence === 'number' ? `${(diagnostic.confidence * 100).toFixed(1)}%` : 'Not calibrated'}
+            </strong>
+            {typeof diagnostic.jevConfidence === 'number' && (
+              <span className="text-[10px] text-sky-300 font-mono">
+                Jev {(diagnostic.jevConfidence * 100).toFixed(0)}%
+              </span>
+            )}
+          </div>
         </div>
       </div>
+
+      {/* Conformal 90% Prediction Set notice when multiple plausible causes remain */}
+      {primaryConformalSet.length > 1 && (
+        <div className="text-[10px] text-sky-200 bg-sky-950/35 border border-sky-500/30 rounded px-2.5 py-1.5 flex flex-wrap items-center gap-1.5">
+          <span className="font-mono uppercase text-sky-400 font-semibold shrink-0">90% Conformal Set:</span>
+          {primaryConformalSet.map((lbl) => (
+            <span key={lbl} className="px-1.5 py-0.5 rounded bg-slate-900/80 border border-sky-500/30 font-mono text-[10px]">
+              {lbl.replace(/_/g, ' ')}
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Collateral Risk */}
       {diagnostic.secondaryRisk && (
@@ -197,27 +271,84 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
       {diagnostic.probabilities && diagnostic.probabilities.length > 0 && (
         <div className="space-y-1 pt-1 border-t border-slate-800/60">
           <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono">
-            <span>Calibrated Logit Probability Distribution:</span>
-            <span>Single Forward Pass</span>
+            <span>Decision Probability Distribution (%):</span>
+            <span>{diagnostic.backend}</span>
           </div>
           <div className="space-y-1">
             {diagnostic.probabilities.map((item, idx) => (
               <div key={idx} className="flex items-center gap-2 text-[10px]">
-                <span className="w-36 sm:w-48 truncate text-slate-300 font-mono">{item.name.replace(/_/g, ' ')}</span>
-                <div className="flex-1 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <span className="w-28 sm:w-36 shrink-0 truncate text-slate-300 font-mono" title={item.name.replace(/_/g, ' ')}>{item.name.replace(/_/g, ' ')}</span>
+                <div className="flex-1 h-2 bg-slate-800 rounded-full overflow-hidden">
                   <div
                     className={`h-full rounded-full transition-all duration-300 ${
                       idx === 0 ? 'bg-gradient-to-r from-amber-500 to-orange-500' : 'bg-slate-600'
                     }`}
-                    style={{ width: `${Math.min(100, Math.max(5, item.prob * 100))}%` }}
+                    style={{ width: `${Math.min(100, Math.max(4, item.prob * 100))}%` }}
                   />
                 </div>
-                <span className="w-10 text-right font-mono text-slate-400">{(item.prob * 100).toFixed(1)}%</span>
+                <span className="w-12 text-right font-mono font-semibold text-slate-200">{(item.prob * 100).toFixed(1)}%</span>
               </div>
             ))}
           </div>
         </div>
       )}
+
+      {/* Multi-Field Decision Confidence Matrix (Bars + %) */}
+      {diagnostic.allFieldProbabilities && Object.keys(diagnostic.allFieldProbabilities).length > 1 && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1.5 border-t border-slate-800/60">
+          {Object.entries(diagnostic.allFieldProbabilities).map(([fieldKey, items]) => {
+            const top = items?.[0];
+            if (!top) return null;
+            const pct = Math.min(100, Math.max(0, top.prob * 100));
+            const fieldRoute = diagnostic.routes?.[fieldKey];
+            const jevPct = diagnostic.allJevConfidences?.[fieldKey];
+            return (
+              <div key={fieldKey} className="p-2 bg-slate-900/70 rounded border border-slate-800/80 flex flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="text-slate-400 uppercase font-mono truncate">{fieldKey.replace(/_/g, ' ')}</span>
+                  <div className="flex items-center gap-1 shrink-0 font-mono">
+                    {fieldRoute && (
+                      <span className={`px-1 rounded text-[9px] uppercase ${fieldRoute === 'auto' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}`}>
+                        {fieldRoute}
+                      </span>
+                    )}
+                    <span className="text-amber-300 font-bold" title={typeof jevPct === 'number' ? `Jev confidence ${(jevPct * 100).toFixed(1)}%` : undefined}>
+                      {pct.toFixed(1)}%
+                    </span>
+                  </div>
+                </div>
+                <div className="text-[11px] font-semibold text-slate-100 truncate">{top.name.replace(/_/g, ' ')}</div>
+                <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-sky-500 to-amber-400 rounded-full"
+                    style={{ width: `${Math.max(4, pct)}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Calibration Feedback Footer */}
+      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 pt-1 border-t border-slate-800/60">
+        <span className="truncate font-mono" title={primaryRouteReason || ''}>
+          {primaryRouteReason || 'Conformal uncertainty calibrated'}
+        </span>
+        <button
+          type="button"
+          onClick={handleConfirmFeedback}
+          disabled={feedbackConfirmed}
+          className={`px-2 py-0.5 rounded border font-mono shrink-0 transition-colors cursor-pointer ${
+            feedbackConfirmed
+              ? 'bg-emerald-950/60 text-emerald-300 border-emerald-500/40'
+              : 'bg-slate-900 hover:bg-slate-800 text-sky-300 border-slate-700'
+          }`}
+          title="Confirm this diagnostic to adapt decision temperature & plant precedent memory"
+        >
+          {feedbackConfirmed ? 'Calibrated ✓' : 'Verify & Calibrate'}
+        </button>
+      </div>
 
       {/* Action / Interlock Block */}
       {diagnostic.immediateAction && (
@@ -500,9 +631,15 @@ export const AiChatPanel: React.FC<Props> = ({
   };
 
   // Filter out system, internal tool execution, and empty-content intermediate tool-call messages
+  // Always keep JEV decision cards & asset disambiguation prompts even when textual prose is empty.
   const displayMessages = messages.filter(m =>
     (m.role === 'user' || m.role === 'assistant') &&
-    (Boolean(m.content && m.content.trim()) || Boolean(m.images && m.images.length > 0))
+    (
+      Boolean(m.content && m.content.trim()) ||
+      Boolean(m.images && m.images.length > 0) ||
+      Boolean(m.jevDiagnostic) ||
+      Boolean(m.candidateAssets && m.candidateAssets.length > 0)
+    )
   );
 
   return (
@@ -629,9 +766,11 @@ export const AiChatPanel: React.FC<Props> = ({
                   )}
 
                   {/* Render Message Content with Markdown Image Lightbox Support */}
-                  <div className="whitespace-pre-wrap">
-                    {renderMessageContent(msg.content, (url, alt) => setLightboxImage({ url, alt }))}
-                  </div>
+                  {msg.content && msg.content.trim().length > 0 && (
+                    <div className="whitespace-pre-wrap mb-2.5">
+                      {renderMessageContent(msg.content, (url, alt) => setLightboxImage({ url, alt }))}
+                    </div>
+                  )}
 
                   {/* In-Chat SCADA Diagnostic Card (RCA / Triage) */}
                   {msg.jevDiagnostic && (

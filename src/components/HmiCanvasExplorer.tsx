@@ -36,21 +36,54 @@ function getPanelIcon(panel: Panel): { icon: string; color: string } {
     case 'radial_gauge':
     case 'linear_gauge':
       return { icon: 'fa-gauge-high', color: 'text-emerald-400' };
+    case 'progress':
+      return { icon: 'fa-battery-half', color: 'text-sky-400' };
+    case 'led':
+      return { icon: 'fa-lightbulb', color: 'text-emerald-400' };
     case 'switch':
     case 'toggle':
-    case 'push_button':
       return { icon: 'fa-toggle-on', color: 'text-cyan-400' };
+    case 'button':
+    case 'push_button':
+      return { icon: 'fa-hand-pointer', color: 'text-amber-400' };
+    case 'slider':
+      return { icon: 'fa-sliders', color: 'text-sky-400' };
+    case 'line_graph':
     case 'linegraph':
     case 'trend':
     case 'historian':
       return { icon: 'fa-chart-line', color: 'text-purple-400' };
     case 'text':
+    case 'text_input':
+    case 'text_output':
+    case 'log':
     case 'numeric_label':
     case 'static_text':
       return { icon: 'fa-font', color: 'text-amber-300' };
+    case 'alarm_log':
     case 'alarm_banner':
     case 'alarm_table':
       return { icon: 'fa-bell', color: 'text-rose-400' };
+    case 'tasc_grid':
+      return { icon: 'fa-table-columns', color: 'text-sky-400' };
+    case 'canvas_3d':
+      return { icon: 'fa-cubes', color: 'text-indigo-400' };
+    case 'fleet_client_card':
+      return { icon: 'fa-industry', color: 'text-emerald-400' };
+    case 'clock':
+      return { icon: 'fa-clock', color: 'text-sky-300' };
+    case 'screen_jump':
+      return { icon: 'fa-rectangle-list', color: 'text-amber-400' };
+    case 'combo_box':
+    case 'radio_buttons':
+    case 'multi_state':
+      return { icon: 'fa-list-check', color: 'text-cyan-300' };
+    case 'node_status':
+      return { icon: 'fa-rss', color: 'text-blue-400' };
+    case 'color_picker':
+      return { icon: 'fa-palette', color: 'text-pink-400' };
+    case 'date_picker':
+      return { icon: 'fa-calendar-days', color: 'text-sky-400' };
     case 'pipe':
       return { icon: 'fa-grip-lines', color: 'text-blue-400' };
     default:
@@ -162,6 +195,8 @@ export const HmiCanvasExplorer: React.FC<HmiCanvasExplorerProps> = ({
 
   const handleDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
+    const related = e.relatedTarget as Node | null;
+    if (related && e.currentTarget.contains(related)) return;
     setDragOverTargetId(null);
     setDragOverPosition(null);
   };
@@ -172,7 +207,9 @@ export const HmiCanvasExplorer: React.FC<HmiCanvasExplorerProps> = ({
     const sourceId = draggingPanelId || e.dataTransfer.getData('text/plain');
     if (sourceId && targetPanelId && sourceId !== targetPanelId && dragOverPosition) {
       if (onMovePanelToIndex && (dragOverPosition === 'before' || dragOverPosition === 'after')) {
-        onMovePanelToIndex(sourceId, targetPanelId, dragOverPosition);
+        // Explorer displays topmost layers at the top (reversed z-order), so visual before <-> array after
+        const arrayPos = dragOverPosition === 'before' ? 'after' : 'before';
+        onMovePanelToIndex(sourceId, targetPanelId, arrayPos);
       }
     }
     setDraggingPanelId(null);
@@ -258,8 +295,11 @@ export const HmiCanvasExplorer: React.FC<HmiCanvasExplorerProps> = ({
           </div>
         ) : (
           <>
-            {/* 1. Group Containers */}
+            {/* 1. Group Containers (reversed layers inside) */}
             {(Object.entries(groupsMap) as [string, GroupItem][]).map(([groupId, group]) => {
+              const matchedGroupPanels = [...group.panels].reverse().filter(isPanelMatching);
+              if (searchFilter.trim() && matchedGroupPanels.length === 0) return null;
+
               const isCollapsed = !!collapsedGroups[groupId];
               const groupPanelIds = group.panels.map(p => p.panelId);
               const isGroupSelected = groupPanelIds.every(id => selectedPanelIds.includes(id)) && selectedPanelIds.length >= groupPanelIds.length;
@@ -405,10 +445,10 @@ export const HmiCanvasExplorer: React.FC<HmiCanvasExplorerProps> = ({
                     </div>
                   </div>
 
-                  {/* Child Items inside Group */}
+                  {/* Child Items inside Group (topmost layer first) */}
                   {!isCollapsed && (
                     <div className="pl-3 pr-1 py-1 space-y-1 border-t border-slate-800/40 bg-slate-950/40">
-                      {group.panels.filter(isPanelMatching).map(panel => (
+                      {matchedGroupPanels.map(panel => (
                         <SceneTreeItem
                           key={panel.panelId}
                           panel={panel}
@@ -437,8 +477,37 @@ export const HmiCanvasExplorer: React.FC<HmiCanvasExplorerProps> = ({
               );
             })}
 
-            {/* 2. Standalone Elements */}
-            {standalonePanels.filter(isPanelMatching).map(panel => (
+            {/* Drop zone to move grouped elements back to Standalone */}
+            {draggingPanelId && onNestPanelIntoGroup && panels.find(p => p.panelId === draggingPanelId)?.groupId && (
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragOverTargetId('standalone_drop');
+                }}
+                onDragLeave={handleDragLeave}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const sourceId = draggingPanelId || e.dataTransfer.getData('text/plain');
+                  if (sourceId) onNestPanelIntoGroup(sourceId, null);
+                  setDraggingPanelId(null);
+                  setDragOverTargetId(null);
+                  setDragOverPosition(null);
+                }}
+                className={`px-3 py-2 rounded-xl border-2 border-dashed text-center text-[10px] font-bold transition-all ${
+                  dragOverTargetId === 'standalone_drop'
+                    ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                    : 'border-slate-700 text-slate-400 bg-slate-900/50'
+                }`}
+              >
+                <i className="fas fa-arrow-up-from-bracket mr-1.5"></i>
+                Drop here to ungroup into Standalone Layers
+              </div>
+            )}
+
+            {/* 2. Standalone Elements (topmost layer first) */}
+            {[...standalonePanels].reverse().filter(isPanelMatching).map(panel => (
               <SceneTreeItem
                 key={panel.panelId}
                 panel={panel}

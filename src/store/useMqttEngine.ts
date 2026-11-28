@@ -40,10 +40,11 @@ export function useMqttEngine({
   const [mqttConnected, setMqttConnected] = useState(false);
   const [brokerStatusMap, setBrokerStatusMap] = useState<Record<string, 'connected' | 'connecting' | 'disconnected'>>({});
   const [isSimulated, setIsSimulated] = useState(false);
-  const [nowMs, setNowMs] = useState<number>(Date.now());
 
   const clientRef = useRef<MqttClient | null>(null);
   const fleetClientsRef = useRef<Map<string, MqttClient>>(new Map());
+  const latestValuesRef = useRef(latestValues);
+  latestValuesRef.current = latestValues;
 
   // Internal refs for closure safety in event listeners
   const appStateRef = useRef<AppState>(appState);
@@ -55,14 +56,6 @@ export function useMqttEngine({
   useEffect(() => {
     activeDashboardRef.current = activeDashboard;
   }, [activeDashboard]);
-
-  // 1-Second ticker for live element telemetry timeout & stale detection
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   // Helper for message payload parsing
   const processIncomingMessage = useCallback((topic: string, payloadStr: string) => {
@@ -460,13 +453,27 @@ export function useMqttEngine({
       topicsToSubscribe.add(p.endsWith('/') ? `${p}#` : `${p}/#`);
     }
 
+    const topicQosMap = new Map<string, 0 | 1 | 2>();
+    topicsToSubscribe.forEach(t => topicQosMap.set(t, 0));
+    appState.panels.forEach(p => {
+      const q = (p.qos === 1 || p.qos === 2 ? p.qos : 0) as 0 | 1 | 2;
+      if (p.topic && p.topic.trim()) {
+        const raw = p.topic.trim();
+        const full = p.disableDashboardPrefix || !activeDashboard?.prefixTopic?.trim()
+          ? raw
+          : `${activeDashboard.prefixTopic.trim()}${raw}`;
+        topicQosMap.set(full, Math.max(topicQosMap.get(full) ?? 0, q) as 0 | 1 | 2);
+      }
+    });
+
     topicsToSubscribe.forEach(topic => {
       try {
-        clientRef.current?.subscribe(topic, { qos: 0 }, (err) => {
+        const qos = topicQosMap.get(topic) ?? 0;
+        clientRef.current?.subscribe(topic, { qos }, (err) => {
           if (err) {
             console.warn(`Failed to subscribe to topic ${topic}:`, err);
           } else {
-            console.log(`Subscribed to topic: ${topic}`);
+            console.log(`Subscribed to topic: ${topic} (QoS ${qos})`);
           }
         });
       } catch (e) {
@@ -481,26 +488,31 @@ export function useMqttEngine({
 
     const interval = setInterval(() => {
       const timeStr = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const currentSnapshot = latestValuesRef.current;
+      const latestUpdates: Record<string, any> = {};
+      const historyUpdates: Array<{ panel: Panel; numVal: number }> = [];
 
       activePanels.forEach(panel => {
         if (panel.dataSourceMode === 'driver') return;
         let simVal: any;
+        const rawPrev = currentSnapshot[panel.panelId]?.val;
+        const parsedPrev = typeof rawPrev === 'number' ? rawPrev : parseFloat(String(rawPrev));
 
         switch (panel.type) {
           case PanelType.GAUGE: {
             const min = panel.payloadMin ?? 10;
             const max = panel.payloadMax ?? 50;
-            const prev = latestValues[panel.panelId]?.val ?? (min + (max - min) / 2);
+            const prev = Number.isFinite(parsedPrev) ? parsedPrev : (min + (max - min) / 2);
             simVal = Math.max(min, Math.min(max, prev + (Math.random() - 0.48) * 3));
             break;
           }
           case PanelType.LINE_GRAPH: {
-            const prev = latestValues[panel.panelId]?.val ?? 12.5;
+            const prev = Number.isFinite(parsedPrev) ? parsedPrev : 12.5;
             simVal = Math.max(0, prev + (Math.random() - 0.49) * 2.5);
             break;
           }
           case PanelType.PROGRESS: {
-            const prev = latestValues[panel.panelId]?.val ?? 80;
+            const prev = Number.isFinite(parsedPrev) ? parsedPrev : 80;
             simVal = Math.max(10, Math.min(100, prev + (Math.random() - 0.52) * 2));
             break;
           }
@@ -516,7 +528,7 @@ export function useMqttEngine({
             if (panel.symbolId || panel.symbolAnimType) {
               const min = panel.payloadMin ?? 0;
               const max = panel.payloadMax ?? 100;
-              const prev = latestValues[panel.panelId]?.val ?? (min + (max - min) * 0.85);
+              const prev = Number.isFinite(parsedPrev) ? parsedPrev : (min + (max - min) * 0.85);
               simVal = Math.max(min, Math.min(max, prev + (Math.random() - 0.48) * 3));
             } else {
               return;
@@ -527,33 +539,40 @@ export function useMqttEngine({
             return;
         }
 
-        setLatestValues(prev => {
-          const existing = prev[panel.panelId];
-          return {
-            ...prev,
-            [panel.panelId]: {
-              val: simVal,
-              time: timeStr,
-              sentTime: existing?.sentTime
-            }
-          };
-        });
+        const existing = currentSnapshot[panel.panelId];
+        latestUpdates[panel.panelId] = {
+          val: simVal,
+          time: timeStr,
+          timestampMs: Date.now(),
+          sentTime: existing?.sentTime
+        };
 
         const numVal = typeof simVal === 'number' ? simVal : parseFloat(simVal);
         if (!isNaN(numVal)) {
-          setHistoryValues(prev => {
+          historyUpdates.push({ panel, numVal });
+        }
+      });
+
+      if (Object.keys(latestUpdates).length > 0) {
+        setLatestValues(prev => ({ ...prev, ...latestUpdates }));
+      }
+
+      if (historyUpdates.length > 0) {
+        setHistoryValues(prev => {
+          const next = { ...prev };
+          historyUpdates.forEach(({ panel, numVal }) => {
             const pId = panel.panelId;
             const top = panel.topic;
-            const currentIdArr = prev[pId] || [];
-            const currentTopArr = top ? (prev[top] || []) : [];
-            const newPoint = { value: numVal, time: timeStr };
-            return {
-              ...prev,
-              [pId]: [...currentIdArr, newPoint].slice(-200),
-              ...(top ? { [top]: [...currentTopArr, newPoint].slice(-200) } : {})
-            };
+            const newPoint = { value: numVal, time: timeStr, timestampMs: Date.now() };
+            next[pId] = [...(next[pId] || []), newPoint].slice(-200);
+            if (top) {
+              next[top] = [...(next[top] || []), newPoint].slice(-200);
+            }
           });
+          return next;
+        });
 
+        historyUpdates.forEach(({ panel, numVal }) => {
           if (panel.type === PanelType.LINE_GRAPH && panel.enableHistorianLogging && panel.logIntervalSeconds) {
             routeTelemetryToHistorian({
               numVal,
@@ -565,12 +584,12 @@ export function useMqttEngine({
               loggingEnabled: true
             });
           }
-        }
-      });
+        });
+      }
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [isSimulated, activePanels, latestValues]);
+  }, [isSimulated, activePanels]);
 
   // Sync SQLite static tags into latestValues on mount and on update events
   useEffect(() => {
@@ -696,7 +715,13 @@ export function useMqttEngine({
     }
 
     if (clientRef.current && clientRef.current.connected) {
-      clientRef.current.publish(topic, payloadStr);
+      const targetPanelQos = (driverPanel?.qos === 1 || driverPanel?.qos === 2 ? driverPanel.qos : undefined);
+      const matchedPubPanel = appState.panels.find(p => {
+        const pubT = (p.publishTopic || p.topic || '').trim();
+        return pubT === topic || (activeDashboardRef.current?.prefixTopic && `${activeDashboardRef.current.prefixTopic.trim()}${pubT}` === topic);
+      });
+      const publishQos = (targetPanelQos ?? (matchedPubPanel?.qos === 1 || matchedPubPanel?.qos === 2 ? matchedPubPanel.qos : 0)) as 0 | 1 | 2;
+      clientRef.current.publish(topic, payloadStr, { qos: publishQos });
     }
 
     setMqttLogs(prev => [
@@ -778,7 +803,6 @@ export function useMqttEngine({
     brokerStatusMap,
     isSimulated,
     setIsSimulated,
-    nowMs,
     clientRef,
     executePublish,
     processIncomingMessage

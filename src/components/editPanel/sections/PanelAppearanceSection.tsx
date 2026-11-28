@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { AppState, PanelType } from '../../../types';
-import TagAutocompleteInput from '../../TagAutocompleteInput';
-import { SmartIcon, parseSpeedToSeconds } from '../../../utils/iconAnimator';
+import { DecimalScalingEditor } from './DecimalScalingEditor';
 
 interface PanelAppearanceSectionProps {
   formData: any;
@@ -23,7 +22,6 @@ interface PanelAppearanceSectionProps {
 export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
   formData,
   setFormData,
-  appState,
   handleChange,
   isActionable,
   isStaticText,
@@ -34,7 +32,6 @@ export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
   isScreenJump,
   isLED,
   isSwitch,
-  dataSourceMode
 }) => {
   const isActuallyLED = isLED ?? (formData.type === PanelType.LED);
   const isActuallySwitch = isSwitch ?? (formData.type === PanelType.SWITCH);
@@ -44,57 +41,64 @@ export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
   const [isTextInputSizeExpanded, setIsTextInputSizeExpanded] = useState<boolean>(true);
   const [isTypographyExpanded, setIsTypographyExpanded] = useState<boolean>(false);
   const [isDimensionsExpanded, setIsDimensionsExpanded] = useState<boolean>(false);
-  const [isJsonExpanded, setIsJsonExpanded] = useState<boolean>(false);
 
   return (
     <div className="space-y-3">
-      {/* ─── SENSOR / ELEMENT NAME ALIGNMENT ─── */}
-      <div className="bg-[#121824] p-3 rounded-xl border border-sky-500/30 flex items-center justify-between">
-        <span className="text-xs text-sky-400 font-bold uppercase tracking-wider flex items-center space-x-2">
-          <i className="fas fa-align-center text-sky-400"></i>
-          <span>Sensor Name Alignment</span>
-        </span>
-        <div className="flex items-center space-x-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
-          {(['left', 'center', 'right'] as const).map(align => (
-            <button
-              key={align}
-              type="button"
-              onClick={() => setFormData((prev: any) => ({ ...prev, textAlign: align }))}
-              className={`px-2.5 py-1 rounded text-xs font-bold uppercase flex items-center space-x-1.5 transition-all cursor-pointer ${
-                (formData.textAlign || 'left') === align
-                  ? 'bg-amber-500 text-black shadow-md'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <i className={`fas fa-align-${align} text-[10px]`}></i>
-              <span className="capitalize">{align}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* ─── WRAP PANEL NAME / TITLE ─── */}
-      <div className="bg-[#121824] p-3 rounded-xl border border-sky-500/30 flex items-center justify-between">
-        <div className="flex flex-col">
+      {/* ─── CONTAINER COLORS, BORDER & RADIUS (ALL WIDGETS EXCEPT SHAPE/PIPE) ─── */}
+      {!isShape && !isPipe && (
+        <div className="bg-[#111827] p-3.5 rounded-xl border border-slate-800 space-y-3">
           <span className="text-xs text-sky-400 font-bold uppercase tracking-wider flex items-center space-x-2">
-            <i className="fas fa-text-width text-sky-400"></i>
-            <span>Wrap Panel Name</span>
+            <i className="fas fa-palette text-sky-400"></i>
+            <span>Card Colors, Border &amp; Opacity</span>
           </span>
-          <span className="text-[10px] text-slate-400 mt-0.5">
-            Auto-wrap title into multiple lines when element width is narrow instead of truncating with ellipsis (...)
-          </span>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <label className="text-[10px] text-slate-400 font-bold block mb-1">Background Color</label>
+              <input
+                type="color"
+                name="bgColor"
+                value={formData.bgColor && formData.bgColor !== 'transparent' ? formData.bgColor : '#0f172a'}
+                onChange={handleChange}
+                className="w-full h-8 bg-transparent cursor-pointer rounded"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] text-slate-400 font-bold block mb-1">Border Color</label>
+              <input
+                type="color"
+                name="borderColor"
+                value={formData.borderColor || '#1e293b'}
+                onChange={handleChange}
+                className="w-full h-8 bg-transparent cursor-pointer rounded"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] text-slate-400 font-bold block mb-1">Text Color</label>
+              <input
+                type="color"
+                name="textColor"
+                value={formData.textColor || '#f8fafc'}
+                onChange={handleChange}
+                className="w-full h-8 bg-transparent cursor-pointer rounded"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] text-purple-400 font-bold block mb-1">
+                Opacity ({Math.round((formData.opacity ?? 1) * 100)}%)
+              </label>
+              <input
+                type="range"
+                min={0.05}
+                max={1}
+                step={0.05}
+                value={formData.opacity ?? 1}
+                onChange={(e) => setFormData((prev: any) => ({ ...prev, opacity: parseFloat(e.target.value) }))}
+                className="w-full accent-purple-500 cursor-pointer h-1.5 bg-slate-700 rounded-lg appearance-none mt-2"
+              />
+            </div>
+          </div>
         </div>
-        <label className="relative inline-flex items-center cursor-pointer">
-          <input
-            type="checkbox"
-            name="textWrap"
-            checked={!!formData.textWrap}
-            onChange={(e) => setFormData((prev: any) => ({ ...prev, textWrap: e.target.checked }))}
-            className="sr-only peer"
-          />
-          <div className="w-11 h-6 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-amber-500"></div>
-        </label>
-      </div>
+      )}
 
       {/* ─── LED INDICATOR: DEDICATED INDICATION ICON SIZE ─── */}
       {isActuallyLED && (
@@ -155,127 +159,6 @@ export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
                   {size}px
                 </button>
               ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ─── LED INDICATOR: DEDICATED INDICATION ICON ANIMATION & SPEED BAR ─── */}
-      {isActuallyLED && (
-        <div className="bg-[#0f172a] p-3.5 rounded-xl border border-sky-500/30 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-sky-400 font-bold uppercase tracking-wider flex items-center space-x-2">
-              <i className="fas fa-rotate text-sky-400"></i>
-              <span>Icon Animation & Rotation Speed</span>
-            </span>
-            <div className="flex items-center space-x-2">
-              <span className="text-xs font-mono font-bold text-sky-300 bg-sky-500/10 px-2 py-0.5 rounded border border-sky-500/30">
-                {parseSpeedToSeconds(formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5).toFixed(1)}s / cycle
-              </span>
-              <div 
-                className="w-7 h-7 rounded-lg bg-slate-900 border border-slate-700 flex items-center justify-center text-emerald-400 overflow-hidden shrink-0 shadow-inner"
-                title="Live Rotating Icon Preview"
-              >
-                <SmartIcon 
-                  icon={formData.iconOn || 'fa-fan'} 
-                  isAnimate={formData.rotateOn !== false} 
-                  speed={formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5} 
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Rotation Toggle Options */}
-          <div className="flex items-center space-x-4 pt-0.5 text-xs">
-            <label className="flex items-center space-x-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={formData.rotateOn !== false}
-                onChange={(e) => setFormData((prev: any) => ({ ...prev, rotateOn: e.target.checked }))}
-                className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-sky-500 accent-sky-500 cursor-pointer"
-              />
-              <span className="text-slate-200 font-medium">Rotate on RUN (ON)</span>
-            </label>
-
-            <label className="flex items-center space-x-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={!!formData.rotateOff}
-                onChange={(e) => setFormData((prev: any) => ({ ...prev, rotateOff: e.target.checked }))}
-                className="w-4 h-4 rounded border-slate-700 bg-slate-900 text-sky-500 accent-sky-500 cursor-pointer"
-              />
-              <span className="text-slate-400 font-medium">Rotate on STOP (OFF)</span>
-            </label>
-          </div>
-
-          {/* Interactive Speed Range Slider */}
-          <div className="space-y-1.5 pt-1">
-            <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span className="flex items-center space-x-1">
-                <i className="fas fa-gauge-high text-sky-400 text-[10px]"></i>
-                <span>Speed Duration Bar (Faster ← → Slower):</span>
-              </span>
-              <span className="font-mono text-xs text-sky-300 font-bold">
-                {parseSpeedToSeconds(formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5).toFixed(1)}s
-              </span>
-            </div>
-
-            <div className="flex items-center space-x-3">
-              <span className="text-[10px] font-mono text-slate-500 shrink-0">0.2s</span>
-              <input
-                type="range"
-                min="0.2"
-                max="6.0"
-                step="0.1"
-                value={parseSpeedToSeconds(formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5)}
-                onChange={(e) => {
-                  const val = parseFloat(e.target.value) || 1.5;
-                  setFormData((prev: any) => ({
-                    ...prev,
-                    animSpeedOn: val,
-                    iconAnimSpeed: val,
-                    ...(prev.rotateOff ? { animSpeedOff: val } : {})
-                  }));
-                }}
-                className="w-full accent-sky-400 hover:accent-sky-300 cursor-pointer h-2 bg-slate-800 rounded-lg appearance-none"
-              />
-              <span className="text-[10px] font-mono text-slate-500 shrink-0">6.0s</span>
-            </div>
-
-            {/* Quick Speed Preset Buttons */}
-            <div className="flex items-center space-x-1.5 flex-wrap gap-y-1 pt-1">
-              {[
-                { label: '0.4s Fast', sec: 0.4 },
-                { label: '0.8s Brisk', sec: 0.8 },
-                { label: '1.2s Normal', sec: 1.2 },
-                { label: '2.0s Moderate', sec: 2.0 },
-                { label: '3.5s Slow', sec: 3.5 },
-                { label: '5.0s Crawl', sec: 5.0 }
-              ].map(preset => {
-                const currentSec = parseSpeedToSeconds(formData.animSpeedOn ?? formData.iconAnimSpeed ?? 1.5);
-                const isActive = Math.abs(currentSec - preset.sec) < 0.05;
-                return (
-                  <button
-                    key={preset.sec}
-                    type="button"
-                    onClick={() => {
-                      setFormData((prev: any) => ({
-                        ...prev,
-                        animSpeedOn: preset.sec,
-                        iconAnimSpeed: preset.sec,
-                        ...(prev.rotateOff ? { animSpeedOff: preset.sec } : {})
-                      }));
-                    }}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono transition-all cursor-pointer ${
-                      isActive
-                        ? 'bg-sky-500/30 text-sky-200 border border-sky-400 font-bold shadow'
-                        : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-200 hover:border-slate-700'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
             </div>
           </div>
         </div>
@@ -560,177 +443,13 @@ export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
           </div>
 
           {isDecimalExpanded && (
-            <div className="p-4 pt-2 space-y-3 border-t border-sky-500/20">
-              {/* Decimal Scaling (PLC 16-bit Scaled Integer) Toggle in Appearance */}
-              <div className="p-3 rounded-xl bg-slate-950/90 border border-sky-500/30 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="flex items-center space-x-2 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      name="enableDecimalScaling"
-                      checked={!!formData.enableDecimalScaling}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        const frac = formData.scaleFractionDigits ?? 2;
-                        setFormData((prev: any) => ({
-                          ...prev,
-                          enableDecimalScaling: checked,
-                          scaleIntegerDigits: prev.scaleIntegerDigits ?? 2,
-                          scaleFractionDigits: frac,
-                          scaleDivisor: Math.pow(10, frac),
-                          decimalPrecision: frac
-                        }));
-                      }}
-                      className="w-4 h-4 accent-sky-500 rounded cursor-pointer"
-                    />
-                    <span className="text-xs font-bold text-sky-300 flex items-center space-x-1.5">
-                      <i className="fas fa-divide text-[10px] text-sky-400"></i>
-                      <span>Enable Decimal Scaling (PLC 16-bit Scaled Integer)</span>
-                    </span>
-                  </label>
-                  {formData.enableDecimalScaling && (
-                    <span className="text-[10px] text-emerald-400 bg-emerald-950/80 border border-emerald-500/30 px-2 py-0.5 rounded font-mono font-semibold">
-                      ÷ {formData.scaleDivisor || Math.pow(10, formData.scaleFractionDigits ?? 2) || 100} Scaling Active
-                    </span>
-                  )}
-                </div>
-
-                {formData.enableDecimalScaling && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-800">
-                    <div>
-                      <label className="text-[10px] text-sky-400 font-semibold block mb-1">
-                        Digit Integer (Before Decimal):
-                      </label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="8"
-                        value={formData.scaleIntegerDigits ?? 2}
-                        onChange={(e) => {
-                          const val = Math.max(1, Math.min(8, parseInt(e.target.value) || 2));
-                          setFormData((prev: any) => ({ ...prev, scaleIntegerDigits: val }));
-                        }}
-                        className="w-full bg-[#1e1e1e] border border-slate-700 rounded px-2 py-1.5 text-white font-mono text-xs outline-none"
-                      />
-                      <span className="text-[9px] text-slate-500">e.g. 2 digits = 0..99</span>
-                    </div>
-
-                    <div>
-                      <label className="text-[10px] text-sky-400 font-semibold block mb-1">
-                        Digit Fraction (Decimals / Scale):
-                      </label>
-                      <select
-                        value={formData.scaleFractionDigits ?? 2}
-                        onChange={(e) => {
-                          const frac = parseInt(e.target.value) || 0;
-                          const divisorVal = Math.pow(10, frac);
-                          setFormData((prev: any) => ({
-                            ...prev,
-                            scaleFractionDigits: frac,
-                            scaleDivisor: divisorVal,
-                            decimalPrecision: frac
-                          }));
-                        }}
-                        className="w-full bg-[#1e1e1e] border border-slate-700 rounded px-2 py-1.5 text-white font-mono text-xs outline-none cursor-pointer"
-                      >
-                        <option value="1">1 Decimal (÷ 10, e.g. 55.7)</option>
-                        <option value="2">2 Decimals (÷ 100, e.g. 55.73)</option>
-                        <option value="3">3 Decimals (÷ 1000, e.g. 55.730)</option>
-                        <option value="4">4 Decimals (÷ 10000, e.g. 55.7300)</option>
-                      </select>
-                      <span className="text-[9px] text-slate-500">Scale factor divisor</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                Configure how many decimal places to display for process values (range: <strong className="text-sky-300">None</strong> to <strong className="text-sky-300">12</strong>, default <strong className="text-amber-400">2</strong>). Select <strong className="text-sky-300">None</strong> to show full raw floats.
-              </p>
-
-              <div className="flex items-center space-x-3 pt-1">
-                <div className="flex items-center space-x-1 bg-slate-950 p-1 rounded-lg border border-slate-800 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cur = formData.decimalPrecision === 'none' || formData.decimalPrecision === 'None' ? 2 : (Number(formData.decimalPrecision ?? 2) || 0);
-                      const next = Math.max(0, cur - 1);
-                      setFormData((prev: any) => ({ ...prev, decimalPrecision: next, decimals: next }));
-                    }}
-                    className="w-8 h-8 rounded bg-slate-800 hover:bg-slate-700 text-sky-400 font-black text-base flex items-center justify-center transition-colors cursor-pointer"
-                    title="Decrease Decimal Digits (-1)"
-                  >
-                    <i className="fas fa-minus text-xs"></i>
-                  </button>
-
-                  <input
-                    type="text"
-                    name="decimalPrecision"
-                    value={formData.decimalPrecision !== undefined ? formData.decimalPrecision : 2}
-                    onChange={(e) => {
-                      const v = e.target.value.trim().toLowerCase();
-                      if (v === 'none' || v === '') {
-                        setFormData((prev: any) => ({ ...prev, decimalPrecision: 'none', decimals: 0 }));
-                      } else {
-                        const parsed = parseInt(v);
-                        if (!isNaN(parsed)) {
-                          const clamped = Math.max(0, Math.min(12, parsed));
-                          setFormData((prev: any) => ({ ...prev, decimalPrecision: clamped, decimals: clamped }));
-                        }
-                      }
-                    }}
-                    className="w-16 bg-transparent text-center text-white font-mono font-bold text-xs outline-none"
-                    title="Enter digits 0-12 or 'none'"
-                  />
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const cur = formData.decimalPrecision === 'none' || formData.decimalPrecision === 'None' ? 2 : (Number(formData.decimalPrecision ?? 2) || 0);
-                      const next = Math.min(12, cur + 1);
-                      setFormData((prev: any) => ({ ...prev, decimalPrecision: next, decimals: next }));
-                    }}
-                    className="w-8 h-8 rounded bg-slate-800 hover:bg-slate-700 text-sky-400 font-black text-base flex items-center justify-center transition-colors cursor-pointer"
-                    title="Increase Decimal Digits (+1)"
-                  >
-                    <i className="fas fa-plus text-xs"></i>
-                  </button>
-                </div>
-
-                <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
-                  {[
-                    { label: 'None', val: 'none' },
-                    { label: '0', val: 0 },
-                    { label: '1', val: 1 },
-                    { label: '2 (Def)', val: 2 },
-                    { label: '3', val: 3 },
-                    { label: '4', val: 4 },
-                    { label: '6', val: 6 },
-                    { label: '8', val: 8 },
-                    { label: '12', val: 12 },
-                  ].map(preset => {
-                    const isSelected = String(formData.decimalPrecision !== undefined ? formData.decimalPrecision : 2).toLowerCase() === String(preset.val).toLowerCase();
-                    return (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => setFormData((prev: any) => ({
-                          ...prev,
-                          decimalPrecision: preset.val,
-                          decimals: preset.val === 'none' ? 0 : preset.val
-                        }))}
-                        className={`px-2 py-1 rounded text-xs font-mono transition-all cursor-pointer ${
-                          isSelected
-                            ? 'bg-sky-500/30 text-sky-200 border border-sky-500/80 font-bold shadow'
-                            : 'bg-slate-950 text-slate-400 border border-slate-800 hover:text-slate-200 hover:border-slate-700'
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+            <div className="p-4 pt-2 border-t border-sky-500/20">
+              <DecimalScalingEditor
+                formData={formData}
+                setFormData={setFormData}
+                accentColor="sky"
+                showPrecisionControls={true}
+              />
             </div>
           )}
         </div>
@@ -1045,161 +764,71 @@ export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
         </div>
       )}
 
-      {/* ─── CARD SIZE / LAYOUT DIMENSIONS (RETRACTABLE, HIDDEN FOR LED, SWITCH & SCREEN JUMP) ─── */}
-      {!isActuallyLED && !isActuallySwitch && !isScreenJump && (
-        <div className="bg-[#141414] rounded-xl border border-gray-800 overflow-hidden transition-all">
-          <div
-            onClick={() => setIsDimensionsExpanded(!isDimensionsExpanded)}
-            className="p-3.5 flex items-center justify-between cursor-pointer select-none hover:bg-white/5 transition-colors"
-          >
-            <div className="flex items-center space-x-2">
-              <i className={`fas fa-chevron-${isDimensionsExpanded ? 'down' : 'right'} text-amber-400 text-xs transition-transform duration-200`}></i>
-              <i className="fas fa-expand text-xs text-amber-500"></i>
-              <span className="text-xs text-amber-500 font-semibold">Element Dimensions & Size</span>
-            </div>
-            <span className="text-[10px] text-gray-400 font-mono">
-              {formData.colSpan ?? 1} Col × {formData.rowSpan ?? 1} Row
-            </span>
+      {/* ─── ELEMENT CANVAS PIXEL DIMENSIONS (RETRACTABLE) ─── */}
+      <div className="bg-[#141414] rounded-xl border border-gray-800 overflow-hidden transition-all">
+        <div
+          onClick={() => setIsDimensionsExpanded(!isDimensionsExpanded)}
+          className="p-3.5 flex items-center justify-between cursor-pointer select-none hover:bg-white/5 transition-colors"
+        >
+          <div className="flex items-center space-x-2">
+            <i className={`fas fa-chevron-${isDimensionsExpanded ? 'down' : 'right'} text-amber-400 text-xs transition-transform duration-200`}></i>
+            <i className="fas fa-expand text-xs text-amber-500"></i>
+            <span className="text-xs text-amber-500 font-semibold">Canvas Dimensions &amp; Coordinates</span>
           </div>
-
-          {isDimensionsExpanded && (
-            <div className="p-4 pt-2 space-y-3 border-t border-gray-800/80">
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <span className="text-[11px] text-gray-400 block mb-1">Width Span</span>
-                  <select 
-                    name="colSpan" 
-                    value={formData.colSpan ?? 1} 
-                    onChange={(e) => setFormData((prev: any) => ({ ...prev, colSpan: Number(e.target.value) }))}
-                    className="w-full bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded-lg p-2 text-xs"
-                  >
-                    <option value="1">1 Column (Standard)</option>
-                    <option value="2">2 Columns (Wide)</option>
-                    <option value="3">3 Columns (Extra Wide)</option>
-                    <option value="4">4 Columns (Full Row)</option>
-                  </select>
-                </div>
-                <div>
-                  <span className="text-[11px] text-gray-400 block mb-1">Height Span</span>
-                  <select 
-                    name="rowSpan" 
-                    value={formData.rowSpan ?? 1} 
-                    onChange={(e) => setFormData((prev: any) => ({ ...prev, rowSpan: Number(e.target.value) }))}
-                    className="w-full bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded-lg p-2 text-xs"
-                  >
-                    <option value="0">Slim / Sleek (Height 112px)</option>
-                    <option value="1">Standard (Height 176px)</option>
-                    <option value="2">Tall (Height 288px)</option>
-                    <option value="3">Large (Height 384px)</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-          )}
+          <span className="text-[10px] text-gray-400 font-mono">
+            {formData.w ?? 200} × {formData.h ?? 140} px
+          </span>
         </div>
-      )}
 
-      {/* ─── JSONPATH PAYLOAD PARSER & PUBLISH (RETRACTABLE) ─── */}
-      {!isStaticText && !isImage && !isClock && !isPipe && !isShape && !isScreenJump && formData.type !== PanelType.LINE_GRAPH && dataSourceMode !== 'driver' && (
-        <div className="bg-[#141414] rounded-xl border border-gray-800 overflow-hidden transition-all">
-          <div
-            onClick={() => setIsJsonExpanded(!isJsonExpanded)}
-            className="p-3.5 flex items-center justify-between cursor-pointer select-none hover:bg-white/5 transition-colors"
-          >
-            <div className="flex items-center space-x-2">
-              <i className={`fas fa-chevron-${isJsonExpanded ? 'down' : 'right'} text-amber-400 text-xs transition-transform duration-200`}></i>
-              <i className="fas fa-code text-xs text-amber-500"></i>
-              <span className="text-xs text-gray-300 font-medium">JSONPath Payload Extraction & Pattern</span>
+        {isDimensionsExpanded && (
+          <div className="p-4 pt-2 border-t border-gray-800/80 grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div>
+              <span className="text-[10px] text-gray-400 block mb-1 font-mono">X (px)</span>
+              <input
+                type="number"
+                name="x"
+                value={formData.x ?? 20}
+                onChange={handleChange}
+                className="w-full bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded-lg p-2 text-xs font-mono"
+              />
             </div>
-            {formData.isJSONPayload && (
-              <span className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                JSON Active
-              </span>
-            )}
+            <div>
+              <span className="text-[10px] text-gray-400 block mb-1 font-mono">Y (px)</span>
+              <input
+                type="number"
+                name="y"
+                value={formData.y ?? 20}
+                onChange={handleChange}
+                className="w-full bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded-lg p-2 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <span className="text-[10px] text-gray-400 block mb-1 font-mono">Width (px)</span>
+              <input
+                type="number"
+                min={20}
+                name="w"
+                value={formData.w ?? 200}
+                onChange={handleChange}
+                className="w-full bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded-lg p-2 text-xs font-mono"
+              />
+            </div>
+            <div>
+              <span className="text-[10px] text-gray-400 block mb-1 font-mono">Height (px)</span>
+              <input
+                type="number"
+                min={20}
+                name="h"
+                value={formData.h ?? 140}
+                onChange={handleChange}
+                className="w-full bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded-lg p-2 text-xs font-mono"
+              />
+            </div>
           </div>
+        )}
+      </div>
 
-          {isJsonExpanded && (
-            <div className="p-4 pt-2 space-y-3 border-t border-gray-800/80">
-              <div className="flex items-center space-x-3">
-                <input 
-                  type="checkbox" 
-                  id="isJSONPayload"
-                  name="isJSONPayload" 
-                  checked={formData.isJSONPayload || false} 
-                  onChange={handleChange} 
-                  className="w-4 h-4 accent-amber-500 rounded cursor-pointer" 
-                />
-                <label htmlFor="isJSONPayload" className="text-sm text-gray-300 font-medium cursor-pointer">
-                  Payload is JSON Data / Extract using JSONPath
-                </label>
-              </div>
-
-              {formData.isJSONPayload && (
-                <div className="space-y-2">
-                  <TagAutocompleteInput
-                    name="jsonPath"
-                    label="JSONPath Query (Read Tag for Incoming Subscriptions)"
-                    tagType="read"
-                    value={formData.jsonPath || ''}
-                    onChange={(val) => setFormData((prev: any) => ({ ...prev, jsonPath: val, isJSONPayload: true }))}
-                    appState={appState}
-                    placeholder="e.g. $.d.sensor_val[0] or $.temperature"
-                  />
-                  <div className="text-[11px] text-gray-400 bg-gray-900/90 p-3 rounded-lg border border-gray-800/80 space-y-1">
-                    <p className="font-semibold text-amber-400 flex items-center space-x-1">
-                      <i className="fas fa-circle-info text-[10px]"></i>
-                      <span>JSONPath Guidance for incoming JSON:</span>
-                    </p>
-                    <p className="text-gray-300 font-mono text-[10px] bg-black/40 px-2 py-1 rounded">
-                      {`{"ID":"...", "d":{"sensor_val":[65]}}`}
-                    </p>
-                    <ul className="list-disc list-inside space-y-0.5 text-gray-300 text-[11px]">
-                      <li>Array value: <code className="text-amber-300 font-mono">$.d.sensor_val[0]</code> → extracts <code className="text-emerald-400 font-bold">65</code></li>
-                      <li>Nested property: <code className="text-amber-300 font-mono">$.d.sensor_val</code> → auto-unpacks <code className="text-emerald-400 font-bold">65</code></li>
-                    </ul>
-                  </div>
-                </div>
-              )}
-
-              {/* JSON Pattern for Publish (Outbound) - Only for Actionable Widgets */}
-              {isActionable && (
-                <div className="space-y-2 pt-2 border-t border-gray-800/60">
-                  <TagAutocompleteInput
-                    name="publishPattern"
-                    label="JSON Pattern for Publish (Write Tag for Outbound Payloads)"
-                    tagType="write"
-                    value={formData.publishPattern || ''}
-                    onChange={(val) => setFormData((prev: any) => ({ ...prev, publishPattern: val }))}
-                    appState={appState}
-                    placeholder='e.g. { "d": { "sensor_val": [<payload>] } }'
-                  />
-
-                  {/* Quick Template Preset Buttons */}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    <span className="text-[10px] text-gray-400 font-medium mr-1">Quick Presets:</span>
-                    <button
-                      type="button"
-                      onClick={() => setFormData((prev: any) => ({ ...prev, publishPattern: '{ "d": { "sensor_val": [<payload>] } }' }))}
-                      className="px-2 py-0.5 bg-sky-500/10 border border-sky-500/30 text-sky-300 rounded text-[10px] font-mono hover:bg-sky-500/20 cursor-pointer"
-                    >
-                      {`{ "d": { "sensor_val": [<payload>] } }`}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFormData((prev: any) => ({ ...prev, publishPattern: '{ "value": <payload> }' }))}
-                      className="px-2 py-0.5 bg-slate-800 border border-slate-700 text-slate-300 rounded text-[10px] font-mono hover:bg-slate-700 cursor-pointer"
-                    >
-                      {`{ "value": <payload> }`}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ─── TIMESTAMP DISPLAY & QOS FLAGS ─── */}
+      {/* ─── TIMESTAMP DISPLAY & PUBLISH CONFIRMATION ─── */}
       {!isStaticText && !isImage && !isClock && !isPipe && !isShape && !isScreenJump && (
         <div className={`grid grid-cols-1 ${isActionable ? 'sm:grid-cols-2' : ''} gap-3 pt-2`}>
           <div className="flex items-center space-x-3 bg-[#171717] p-2.5 rounded-lg border border-gray-800">
@@ -1222,31 +851,10 @@ export const PanelAppearanceSection: React.FC<PanelAppearanceSectionProps> = ({
       )}
 
       {isActionable && (
-        <>
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            <div className="flex items-center space-x-3 bg-[#171717] p-2.5 rounded-lg border border-gray-800">
-              <input type="checkbox" id="confirmPublish" name="confirmPublish" checked={formData.confirmPublish || false} onChange={handleChange} className="w-4 h-4 accent-amber-500 rounded cursor-pointer" />
-              <label htmlFor="confirmPublish" className="text-gray-300 text-xs font-semibold cursor-pointer">Confirm Before Publish</label>
-            </div>
-            {formData.type === PanelType.TEXT_INPUT && (
-              <div className="flex items-center space-x-3 bg-[#171717] p-2.5 rounded-lg border border-gray-800">
-                <input type="checkbox" id="clearOnPublish" name="clearOnPublish" checked={formData.clearOnPublish || false} onChange={handleChange} className="w-4 h-4 accent-amber-500 rounded cursor-pointer" />
-                <label htmlFor="clearOnPublish" className="text-gray-300 text-xs font-semibold cursor-pointer">Clear Text on Publish</label>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            <div className="flex items-center space-x-3 bg-[#171717] p-2.5 rounded-lg border border-gray-800">
-              <span className="text-gray-300 text-xs font-semibold">QoS Level</span>
-              <select name="qos" value={formData.qos ?? 0} onChange={handleChange} className="bg-[#1a1a1a] text-white border border-gray-700 outline-none rounded p-1 text-xs">
-                <option value="0">QoS 0 (At most once)</option>
-                <option value="1">QoS 1 (At least once)</option>
-                <option value="2">QoS 2 (Exactly once)</option>
-              </select>
-            </div>
-          </div>
-        </>
+        <div className="flex items-center space-x-3 bg-[#171717] p-2.5 rounded-lg border border-gray-800">
+          <input type="checkbox" id="confirmPublish" name="confirmPublish" checked={formData.confirmPublish || false} onChange={handleChange} className="w-4 h-4 accent-amber-500 rounded cursor-pointer" />
+          <label htmlFor="confirmPublish" className="text-gray-300 text-xs font-semibold cursor-pointer">Confirm Before Publish (Operator Confirmation Dialog)</label>
+        </div>
       )}
     </div>
   );

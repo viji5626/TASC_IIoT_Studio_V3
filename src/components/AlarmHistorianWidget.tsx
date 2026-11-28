@@ -6,11 +6,13 @@ interface AlarmHistorianWidgetProps {
   panel: Panel;
   className?: string;
   isCompact?: boolean;
+  onAckAlarm?: (alarmKey: string) => void;
 }
 
-export const AlarmHistorianWidget: React.FC<AlarmHistorianWidgetProps> = ({
+const AlarmHistorianWidgetComponent: React.FC<AlarmHistorianWidgetProps> = ({
   panel,
-  className = ''
+  className = '',
+  onAckAlarm
 }) => {
   const [viewMode, setViewMode] = useState<'live' | 'historian'>(panel.alarmViewMode || 'live');
   const [entries, setEntries] = useState<HistorianAlarmEntry[]>([]);
@@ -52,15 +54,26 @@ export const AlarmHistorianWidget: React.FC<AlarmHistorianWidgetProps> = ({
   const pageSize = Math.max(1, panel.pageSize || 5);
   const totalPages = Math.ceil(filteredEntries.length / pageSize) || 1;
   const validCurrentPage = Math.min(currentPage, totalPages);
-  
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
   const startIndex = (validCurrentPage - 1) * pageSize;
   const paginatedEntries = filteredEntries.slice(startIndex, startIndex + pageSize);
 
   const handleAck = (e: React.MouseEvent, alarmKey: string) => {
     e.stopPropagation();
-    recordAlarmAckEvent(alarmKey);
+    if (onAckAlarm) {
+      onAckAlarm(alarmKey);
+    } else {
+      recordAlarmAckEvent(alarmKey);
+    }
+    const maxRows = panel.maxDisplayRows || 100;
     const updated = getAlarmHistory(panel.dashboardId, 'ALL');
-    setEntries(updated);
+    setEntries(updated.slice(0, maxRows));
   };
 
   return (
@@ -77,7 +90,7 @@ export const AlarmHistorianWidget: React.FC<AlarmHistorianWidgetProps> = ({
         <div className="flex items-center space-x-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-[9px] font-bold">
           <button
             type="button"
-            onClick={() => { setViewMode('live'); setCurrentPage(1); }}
+            onClick={(e) => { e.stopPropagation(); setViewMode('live'); setCurrentPage(1); }}
             className={`px-2 py-0.5 rounded transition-all cursor-pointer ${
               viewMode === 'live'
                 ? 'bg-rose-500 text-slate-950 font-black shadow-sm'
@@ -90,7 +103,7 @@ export const AlarmHistorianWidget: React.FC<AlarmHistorianWidgetProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => { setViewMode('historian'); setCurrentPage(1); }}
+            onClick={(e) => { e.stopPropagation(); setViewMode('historian'); setCurrentPage(1); }}
             className={`px-2 py-0.5 rounded transition-all cursor-pointer ${
               viewMode === 'historian'
                 ? 'bg-indigo-500 text-white font-black shadow-sm'
@@ -279,3 +292,5 @@ export const AlarmHistorianWidget: React.FC<AlarmHistorianWidgetProps> = ({
     </div>
   );
 };
+
+export const AlarmHistorianWidget = React.memo(AlarmHistorianWidgetComponent);

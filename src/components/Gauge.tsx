@@ -38,16 +38,26 @@ const Gauge: React.FC<GaugeProps> = ({
 }) => {
   const radius = 38;
   const strokeWidth = 7;
-  const targetNumValue = isNaN(value) ? min : value;
+  const parsedMin = typeof min === 'number' ? min : parseFloat(String(min));
+  const safeMin = Number.isFinite(parsedMin) ? parsedMin : 0;
+  const parsedMax = typeof max === 'number' ? max : parseFloat(String(max));
+  const resolvedMaxCandidate = Number.isFinite(parsedMax) ? parsedMax : safeMin + 100;
+  const safeMax = resolvedMaxCandidate > safeMin ? resolvedMaxCandidate : safeMin + 1;
+
+  const isBlankVal = value === null || value === undefined || (typeof value === 'string' && value.trim() === '');
+  const parsedValue = isBlankVal ? NaN : Number(value);
+  const targetNumValue = Number.isFinite(parsedValue) ? parsedValue : safeMin;
 
   const [displayValue, setDisplayValue] = useState<number>(targetNumValue);
+  const displayValueRef = useRef<number>(targetNumValue);
   const requestRef = useRef<number>();
 
   useEffect(() => {
-    const startValue = displayValue;
+    const startValue = Number.isFinite(displayValueRef.current) ? displayValueRef.current : safeMin;
     const targetValue = targetNumValue;
     
     if (Math.abs(startValue - targetValue) < 0.001) {
+      displayValueRef.current = targetValue;
       setDisplayValue(targetValue);
       return;
     }
@@ -62,11 +72,13 @@ const Gauge: React.FC<GaugeProps> = ({
       const easeProgress = 1 - Math.pow(1 - progress, 3);
       const currentValue = startValue + (targetValue - startValue) * easeProgress;
 
+      displayValueRef.current = currentValue;
       setDisplayValue(currentValue);
 
       if (progress < 1) {
         requestRef.current = requestAnimationFrame(animate);
       } else {
+        displayValueRef.current = targetValue;
         setDisplayValue(targetValue);
       }
     };
@@ -78,14 +90,15 @@ const Gauge: React.FC<GaugeProps> = ({
         cancelAnimationFrame(requestRef.current);
       }
     };
-  }, [targetNumValue, min]);
+  }, [targetNumValue, safeMin]);
 
-  const normalizedValue = Math.min(Math.max(displayValue, min), max);
-  const range = max - min || 1;
+  const safeDisplayVal = Number.isFinite(displayValue) ? displayValue : safeMin;
+  const normalizedValue = Math.min(Math.max(safeDisplayVal, safeMin), safeMax);
+  const range = safeMax - safeMin || 1;
   
   const resolved = getResolvedZones({
-    payloadMin: min,
-    payloadMax: max,
+    payloadMin: safeMin,
+    payloadMax: safeMax,
     lowThreshold,
     highThreshold,
     firstColor: color1,
@@ -98,7 +111,7 @@ const Gauge: React.FC<GaugeProps> = ({
   const matched = getZoneForValue(normalizedValue, resolved);
   const currentColor = matched.zone.color;
 
-  const percentage = Math.max(0, Math.min(100, ((normalizedValue - min) / range) * 100));
+  const percentage = Math.max(0, Math.min(100, ((normalizedValue - safeMin) / range) * 100));
   
   // Angle bounds from -180 deg to 0 deg
   const startAngle = -180;
@@ -106,7 +119,7 @@ const Gauge: React.FC<GaugeProps> = ({
   const angle = startAngle + (percentage / 100) * (endAngle - startAngle);
 
   const angleFromVal = (val: number) => {
-    const pct = Math.max(0, Math.min(100, ((val - min) / range) * 100));
+    const pct = Math.max(0, Math.min(100, ((val - safeMin) / range) * 100));
     return startAngle + (pct / 100) * (endAngle - startAngle);
   };
 
@@ -130,8 +143,8 @@ const Gauge: React.FC<GaugeProps> = ({
 
   // Generate segment paths for all resolved zones
   const zoneSegmentPaths = resolved.zones.map((zone, idx) => {
-    const startVal = idx === 0 ? min : resolved.thresholds[idx - 1];
-    const endVal = idx === resolved.zones.length - 1 ? max : resolved.thresholds[idx];
+    const startVal = idx === 0 ? safeMin : resolved.thresholds[idx - 1];
+    const endVal = idx === resolved.zones.length - 1 ? safeMax : resolved.thresholds[idx];
     const startAng = angleFromVal(startVal);
     const endAng = angleFromVal(endVal);
     const path = describeArc(50, 48, radius, startAng, endAng);
@@ -146,12 +159,6 @@ const Gauge: React.FC<GaugeProps> = ({
   return (
     <div className="relative w-full h-full flex flex-col items-center justify-center p-0.5 overflow-hidden">
       <svg viewBox="0 0 100 58" className="w-full h-auto max-h-[80%] max-w-full drop-shadow-md overflow-visible">
-        <defs>
-          <filter id={`glow-${currentColor.replace('#', '')}`} x="-20%" y="-20%" width="140%" height="140%">
-            <feGaussianBlur stdDeviation="2" result="blur" />
-            <feComposite in="SourceGraphic" in2="blur" operator="over" />
-          </filter>
-        </defs>
 
         {/* Outer Background Track */}
         <path d={trackPath} fill="none" stroke="#1e293b" strokeWidth={strokeWidth} strokeLinecap="round" />
@@ -196,19 +203,19 @@ const Gauge: React.FC<GaugeProps> = ({
         <circle cx="50" cy="48" r="2" fill={currentColor} />
 
         {/* Min / Max Labels */}
-        <text x="10" y="56" fill="#64748b" fontSize="6" fontWeight="bold" textAnchor="middle">{min}</text>
-        <text x="90" y="56" fill="#64748b" fontSize="6" fontWeight="bold" textAnchor="middle">{max}</text>
+        <text x="10" y="56" fill="#64748b" fontSize="6" fontWeight="bold" textAnchor="middle">{safeMin}</text>
+        <text x="90" y="56" fill="#64748b" fontSize="6" fontWeight="bold" textAnchor="middle">{safeMax}</text>
       </svg>
 
       {!hideText && (
         <div className="mt-[-4px] text-center flex items-baseline justify-center space-x-1 shrink-0">
           {(() => {
-            let formattedStr = String(displayValue);
+            let formattedStr = String(safeDisplayVal);
             if (String(precision).toLowerCase() !== 'none') {
               const p = typeof precision === 'number' ? precision : parseInt(String(precision));
               if (!isNaN(p)) {
                 const clamped = Math.max(0, Math.min(12, p));
-                formattedStr = displayValue.toFixed(clamped);
+                formattedStr = safeDisplayVal.toFixed(clamped);
               }
             }
             return (

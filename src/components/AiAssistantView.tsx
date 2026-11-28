@@ -150,23 +150,26 @@ function classifyUserIntent(prompt: string): {
   isRca: boolean;
   isTriage: boolean;
   isSensor: boolean;
+  isEnergy: boolean;
 } {
   const lower = prompt.toLowerCase();
 
   // Purely conceptual or instructional questions must NOT trigger operational trip diagnostics or fake interlocks
   const isEducational = /(what is|what are|explain|describe|define|how does .* work|how to configure|standard for|meaning of|tell me about|difference between)/i.test(lower) &&
-    !/(my|this|current|active|our|why did .* (trip|fail)|why is .* (tripped|failing))/i.test(lower);
+    !/(my|this|current|active|our|why did .* (trip|fail)|why is .* (tripped|failing)|\d+\s*(?:a|v|kw|kwh|bar|psi|hz|°c|deg|mm\/s|rpm))/i.test(lower);
 
   const isRca = /(root\s*cause|rca|why did .* trip|why.*fail|why.*trip|trip|tripped|failure|fault|cavitation|breakdown|bearing.*temp|motor.*overload|interlock|vibration|stator|pump failure|emergency stop|isolate pump)/i.test(lower);
   const isTriage = /(triage|alarm priority|prioritize.*alarm|alarm flood|alarm avalanche|active alarm|nuisance alarm|alarm setting|isa[- ]?18\.2)/i.test(lower);
-  const isSensor = /(sensor drift|sensor fault|calibrate sensor|sensor health|transmitter error|drift detection|sensor.*broken)/i.test(lower);
+  const isSensor = /(sensor drift|sensor fault|calibrate sensor|sensor health|transmitter error|drift detection|sensor.*broken|stuck value|open circuit)/i.test(lower);
+  const isEnergy = /(energy|kwh|power factor|meter|hog|utility|solar|dg\b|compressed air|consumption|tariff)/i.test(lower);
 
   return {
     isEducational,
-    isDiagnostic: isRca || isTriage || isSensor,
+    isDiagnostic: isRca || isTriage || isSensor || isEnergy,
     isRca,
     isTriage,
-    isSensor
+    isSensor,
+    isEnergy
   };
 }
 
@@ -1153,14 +1156,14 @@ export const AiAssistantView: React.FC<Props> = ({
       const intent = classifyUserIntent(text);
       const liveAlarms = (typeof window !== 'undefined' && (window as any).__TASC_ACTIVE_ALARMS__) || activeAlarms;
       const hasAlarms = (liveAlarms?.length ?? 0) > 0;
-      const routeToJev = !intent.isEducational && intent.isDiagnostic &&
-        (aiMode === 'JEV_DECISION' || hasAlarms);
+      const routeToJev = aiMode === 'JEV_DECISION'
+        ? !intent.isEducational
+        : (!intent.isEducational && intent.isDiagnostic && hasAlarms);
 
-      // Only route to Jev when there is an actual operational diagnostic intent
       if (routeToJev) {
         setIsLoading(true);
         setErrorMessage(null);
-        setStreamingText('[JEV] SCADA diagnostic requested. Resolving topology and evaluating telemetry (<30ms)...');
+        setStreamingText('[JEV] Evaluating discrete decision schema (bars & % distribution)...');
 
         chatSession.push({
           role: 'user',
@@ -1171,8 +1174,8 @@ export const AiAssistantView: React.FC<Props> = ({
         try {
           const resolution = resolveTargetAsset(text, appState, liveAlarms);
 
-          // 1. Ambiguous match: multiple assets found for query
-          if (resolution.status === 'AMBIGUOUS' && resolution.candidates && resolution.candidates.length > 1) {
+          // 1. Ambiguous match in AUTO mode: prompt operator to disambiguate asset
+          if (aiMode === 'AUTO' && resolution.status === 'AMBIGUOUS' && resolution.candidates && resolution.candidates.length > 1) {
             chatSession.push({
               role: 'assistant',
               content: `Multiple matching industrial assets found for "${text}". Please select which asset to evaluate:`,
@@ -1183,99 +1186,223 @@ export const AiAssistantView: React.FC<Props> = ({
             return;
           }
 
-          // 2/3. Nothing for Jev to evaluate (no bound asset, or no active alarms):
-          // do NOT answer with canned text — let the LLM answer from the project context instead.
           const targetAlarms = resolution.assetName
             ? (liveAlarms || []).filter(a => (a.panelName || a.panelId || '').toLowerCase().includes((resolution.assetName || '').toLowerCase()))
             : (liveAlarms || []);
-          const nothingToEvaluate =
-            (resolution.status === 'UNBOUND' && (!liveAlarms || liveAlarms.length === 0)) ||
-            (targetAlarms.length === 0 && (!liveAlarms || liveAlarms.length === 0));
+          const nothingToEvaluate = aiMode === 'AUTO' &&
+            ((resolution.status === 'UNBOUND' && (!liveAlarms || liveAlarms.length === 0)) ||
+             (targetAlarms.length === 0 && (!liveAlarms || liveAlarms.length === 0)));
 
-          // A Jev result counts only if a real decision backend produced it (not the offline fallback)
           const isRealJevBackend = (b?: string) => Boolean(b) && !/fallback|unknown|none/i.test(String(b));
-          // Resolve the PLC/MQTT tag bound to the alarmed panel; never invent a placeholder tag
           const resolveBoundTag = (): string | undefined =>
             appState?.panels?.find(p => p.panelId === targetAlarms[0]?.panelId)?.topic || undefined;
 
-          // 4. Fault / Active Alarm Detected -> Run Jev Deterministic Inference!
+          // Route JEV through user's Ollama / LM Studio provider if active, preferring the closest JEV/Laya decision model
+          const isExplicitJevModel = /jev|laya|decision|rlcd/i.test(model || '');
+          const jevOptions = (provider === 'ollama' || provider === 'lmstudio')
+            ? { provider, server_url: baseUrl || undefined, model_id: isExplicitJevModel ? model : 'auto' }
+            : { provider: 'auto', model_id: 'auto' };
+
+          const mapFieldProbs = (rawProbs?: Record<string, Record<string, number>>): Record<string, JevProbItem[]> | undefined => {
+            if (!rawProbs) return undefined;
+            const out: Record<string, JevProbItem[]> = {};
+            for (const [field, dist] of Object.entries(rawProbs)) {
+              out[field] = Object.entries(dist)
+                .map(([name, prob]) => ({ name, prob: Number(prob) }))
+                .sort((a, b) => b.prob - a.prob)
+                .slice(0, 5);
+            }
+            return out;
+          };
+
           if (!nothingToEvaluate) {
-          setIsJevEvaluating(true);
-          const telemetry = buildDynamicTelemetryContext(resolution.assetName);
+            setIsJevEvaluating(true);
+            const telemetry = `OPERATOR QUERY: ${text}\n${buildDynamicTelemetryContext(resolution.assetName)}`;
+            const resolvedTag = resolveBoundTag();
 
-          if (intent.isTriage && !intent.isRca) {
-            const triage = await pythonBridge.runAlarmTriage(telemetry);
-            if (triage && isRealJevBackend(triage.backend)) {
-              const probItems: JevProbItem[] = triage.probabilities?.severity
-                ? Object.entries(triage.probabilities.severity).map(([k, v]) => ({ name: k, prob: Number(v) }))
-                : [];
+            if (intent.isSensor && !intent.isRca) {
+              const sensorRes = await pythonBridge.diagnoseSensor(telemetry, jevOptions);
+              if (sensorRes && isRealJevBackend(sensorRes.backend) && sensorRes.answers) {
+                const allFieldProbs = mapFieldProbs(sensorRes.probabilities);
+                const sigHealth = sensorRes.answers.signal_health || 'VALID';
+                const physState = sensorRes.answers.physical_state || 'STABLE_OPERATION';
+                const sev: JevDiagnosticPayload['severity'] =
+                  sigHealth === 'OPEN_CIRCUIT' || physState === 'THERMAL_RUNAWAY' || physState === 'OVER_PRESSURE'
+                    ? 'CRITICAL'
+                    : sigHealth !== 'VALID' || physState !== 'STABLE_OPERATION'
+                      ? 'HIGH'
+                      : 'NORMAL';
 
-              const resolvedTag = resolveBoundTag();
+                const diagnosticPayload: JevDiagnosticPayload = {
+                  diagnosticType: 'SENSOR',
+                  targetAsset: resolution.assetName || 'FIELD_TRANSMITTER',
+                  initiatingEvent: physState.replace(/_/g, ' '),
+                  primaryResult: sigHealth.replace(/_/g, ' '),
+                  severity: sev,
+                  confidence: sensorRes.confidence?.signal_health,
+                  jevConfidence: sensorRes.jevConfidence?.signal_health,
+                  entropyConfidence: sensorRes.entropyConfidence?.signal_health,
+                  overallRoute: sensorRes.overallRoute,
+                  routes: sensorRes.routes,
+                  routeReasons: sensorRes.routeReasons,
+                  predictionSets: sensorRes.predictionSets,
+                  allJevConfidences: sensorRes.jevConfidence,
+                  latencyMs: sensorRes.executionTimeMs,
+                  backend: sensorRes.backend || 'unknown',
+                  immediateAction: sensorRes.answers.calibration_needed === 'true' ? 'RECALIBRATE TRANSMITTER ZERO SPAN' : 'SIGNAL VERIFIED',
+                  targetTag: resolvedTag,
+                  actionCommand: resolvedTag ? 1 : undefined,
+                  probabilities: allFieldProbs?.signal_health || [],
+                  allFieldProbabilities: allFieldProbs,
+                  allAnswers: sensorRes.answers,
+                  allConfidences: sensorRes.confidence,
+                  timestamp: new Date().toISOString()
+                };
 
-              const diagnosticPayload: JevDiagnosticPayload = {
-                diagnosticType: 'TRIAGE',
-                targetAsset: resolution.assetName || triage.target_subsystem || 'PROCESS_EQUIPMENT',
-                initiatingEvent: triage.operator_notification || 'Alarm Cascade Evaluation',
-                primaryResult: triage.severity || 'ALARM PRIORITY ASSIGNED',
-                severity: (triage.severity === 'CRITICAL' ? 'CRITICAL' : triage.severity === 'HIGH' ? 'HIGH' : triage.severity === 'MEDIUM' ? 'MEDIUM' : 'NORMAL'),
-                confidence: triage.confidence,
-                latencyMs: triage.latencyMs,
-                backend: triage.backend || 'unknown',
-                immediateAction: triage.immediate_action ? triage.immediate_action.replace(/_/g, ' ') : undefined,
-                targetTag: resolvedTag,
-                actionCommand: resolvedTag ? 1 : undefined,
-                probabilities: probItems,
-                timestamp: new Date().toISOString()
-              };
+                chatSession.push({
+                  role: 'assistant',
+                  content: '',
+                  jevDiagnostic: diagnosticPayload,
+                  statusType: sev === 'NORMAL' ? 'NOMINAL' : 'FAULT_DETECTED'
+                });
+                setSessionRevision(r => r + 1);
+                return;
+              }
+            } else if (intent.isEnergy && !intent.isRca) {
+              const energyRes = await pythonBridge.rateEnergyMeters(telemetry, jevOptions);
+              if (energyRes && isRealJevBackend(energyRes.backend) && energyRes.answers) {
+                const allFieldProbs = mapFieldProbs(energyRes.probabilities);
+                const profile = energyRes.answers.plant_consumption_profile || 'NORMAL_PRODUCTION_BASELOAD';
+                const sev: JevDiagnosticPayload['severity'] =
+                  profile.includes('SURGE') || profile.includes('EXCURSION') ? 'HIGH' : 'NORMAL';
 
-              chatSession.push({
-                role: 'assistant',
-                content: `### [Jev ISA-18.2 Alarm Triage: ${triage.severity}]\nEvaluated alarm cascade${typeof triage.latencyMs === 'number' ? ` in **${triage.latencyMs.toFixed(1)}ms**` : ''} via \`${triage.backend}\`. Deterministic action recommended in the diagnostic card below.`,
-                jevDiagnostic: diagnosticPayload,
-                statusType: 'FAULT_DETECTED'
-              });
-              setSessionRevision(r => r + 1);
-              return;
+                const diagnosticPayload: JevDiagnosticPayload = {
+                  diagnosticType: 'ENERGY',
+                  targetAsset: energyRes.answers.primary_energy_hog || resolution.assetName || 'PLANT_ENERGY_METERS',
+                  initiatingEvent: (energyRes.answers.high_consumer_status || '').replace(/_/g, ' '),
+                  primaryResult: profile.replace(/_/g, ' '),
+                  severity: sev,
+                  confidence: energyRes.confidence?.plant_consumption_profile,
+                  jevConfidence: energyRes.jevConfidence?.plant_consumption_profile,
+                  entropyConfidence: energyRes.entropyConfidence?.plant_consumption_profile,
+                  overallRoute: energyRes.overallRoute,
+                  routes: energyRes.routes,
+                  routeReasons: energyRes.routeReasons,
+                  predictionSets: energyRes.predictionSets,
+                  allJevConfidences: energyRes.jevConfidence,
+                  latencyMs: energyRes.executionTimeMs,
+                  backend: energyRes.backend || 'unknown',
+                  secondaryRisk: (energyRes.answers.low_consumer_status || '').replace(/_/g, ' '),
+                  immediateAction: (energyRes.answers.recommended_energy_action || '').replace(/_/g, ' '),
+                  targetTag: resolvedTag,
+                  actionCommand: resolvedTag ? 1 : undefined,
+                  probabilities: allFieldProbs?.plant_consumption_profile || [],
+                  allFieldProbabilities: allFieldProbs,
+                  allAnswers: energyRes.answers,
+                  allConfidences: energyRes.confidence,
+                  timestamp: new Date().toISOString()
+                };
+
+                chatSession.push({
+                  role: 'assistant',
+                  content: '',
+                  jevDiagnostic: diagnosticPayload,
+                  statusType: sev === 'NORMAL' ? 'NOMINAL' : 'FAULT_DETECTED'
+                });
+                setSessionRevision(r => r + 1);
+                return;
+              }
+            } else if (intent.isTriage && !intent.isRca) {
+              const triage = await pythonBridge.runAlarmTriage(telemetry, jevOptions);
+              if (triage && isRealJevBackend(triage.backend)) {
+                const allFieldProbs = mapFieldProbs(triage.probabilities);
+                const probItems: JevProbItem[] = allFieldProbs?.severity || [];
+
+                const diagnosticPayload: JevDiagnosticPayload = {
+                  diagnosticType: 'TRIAGE',
+                  targetAsset: resolution.assetName || triage.target_subsystem || 'PROCESS_EQUIPMENT',
+                  initiatingEvent: triage.operator_notification || 'Alarm Cascade Evaluation',
+                  primaryResult: triage.severity || 'ALARM PRIORITY ASSIGNED',
+                  severity: (triage.severity === 'CRITICAL' ? 'CRITICAL' : triage.severity === 'HIGH' ? 'HIGH' : triage.severity === 'MEDIUM' ? 'MEDIUM' : 'NORMAL'),
+                  confidence: triage.confidence,
+                  jevConfidence: triage.jevConfidence,
+                  entropyConfidence: triage.entropyConfidence,
+                  overallRoute: triage.overallRoute,
+                  routes: triage.routes,
+                  routeReasons: triage.routeReasons,
+                  predictionSets: triage.predictionSets,
+                  allJevConfidences: triage.allJevConfidences,
+                  latencyMs: triage.latencyMs,
+                  backend: triage.backend || 'unknown',
+                  immediateAction: triage.immediate_action ? triage.immediate_action.replace(/_/g, ' ') : undefined,
+                  targetTag: resolvedTag,
+                  actionCommand: resolvedTag ? 1 : undefined,
+                  probabilities: probItems,
+                  allFieldProbabilities: allFieldProbs,
+                  allAnswers: triage.answers,
+                  timestamp: new Date().toISOString()
+                };
+
+                chatSession.push({
+                  role: 'assistant',
+                  content: '',
+                  jevDiagnostic: diagnosticPayload,
+                  statusType: 'FAULT_DETECTED'
+                });
+                setSessionRevision(r => r + 1);
+                return;
+              }
+            } else {
+              // Default to Root Cause Analysis (RCA)
+              const rca = await pythonBridge.runRootCauseAnalysis(telemetry, jevOptions);
+              if (rca && isRealJevBackend(rca.backend)) {
+                const allFieldProbs = mapFieldProbs(rca.probabilities);
+                const probItems: JevProbItem[] = allFieldProbs?.primary_root_cause || [];
+
+                const diagnosticPayload: JevDiagnosticPayload = {
+                  diagnosticType: 'RCA',
+                  targetAsset: resolution.assetName || rca.subsystem_target || 'PROCESS_EQUIPMENT',
+                  initiatingEvent: rca.initiating_event.replace(/_/g, ' '),
+                  primaryResult: rca.primary_root_cause.replace(/_/g, ' '),
+                  severity: (rca.severity_badge === 'CRITICAL' ? 'CRITICAL' : rca.severity_badge === 'HIGH' ? 'HIGH' : rca.severity_badge === 'MEDIUM' ? 'MEDIUM' : 'NORMAL'),
+                  confidence: rca.confidence,
+                  jevConfidence: rca.jevConfidence,
+                  entropyConfidence: rca.entropyConfidence,
+                  overallRoute: rca.overallRoute,
+                  routes: rca.routes,
+                  routeReasons: rca.routeReasons,
+                  predictionSets: rca.predictionSets,
+                  allJevConfidences: rca.allJevConfidences,
+                  latencyMs: rca.latencyMs,
+                  backend: rca.backend || 'unknown',
+                  secondaryRisk: rca.secondary_damage_risk?.replace(/_/g, ' '),
+                  immediateAction: rca.immediate_rec_safety_action.replace(/_/g, ' '),
+                  targetTag: resolvedTag,
+                  actionCommand: resolvedTag ? 1 : undefined,
+                  probabilities: probItems,
+                  allFieldProbabilities: allFieldProbs,
+                  allAnswers: rca.answers,
+                  timestamp: new Date().toISOString()
+                };
+
+                chatSession.push({
+                  role: 'assistant',
+                  content: '',
+                  jevDiagnostic: diagnosticPayload,
+                  statusType: 'FAULT_DETECTED'
+                });
+                setSessionRevision(r => r + 1);
+                return;
+              }
             }
-          } else {
-            // Default to Root Cause Analysis (RCA)
-            const rca = await pythonBridge.runRootCauseAnalysis(telemetry);
-            if (rca && isRealJevBackend(rca.backend)) {
-              const probItems: JevProbItem[] = rca.probabilities?.primary_root_cause
-                ? Object.entries(rca.probabilities.primary_root_cause)
-                    .map(([k, v]) => ({ name: k, prob: Number(v) }))
-                    .sort((a, b) => b.prob - a.prob)
-                    .slice(0, 5)
-                : [];
-
-              const resolvedTag = resolveBoundTag();
-
-              const diagnosticPayload: JevDiagnosticPayload = {
-                diagnosticType: 'RCA',
-                targetAsset: resolution.assetName || rca.subsystem_target || 'PROCESS_EQUIPMENT',
-                initiatingEvent: rca.initiating_event.replace(/_/g, ' '),
-                primaryResult: rca.primary_root_cause.replace(/_/g, ' '),
-                severity: (rca.severity_badge === 'CRITICAL' ? 'CRITICAL' : rca.severity_badge === 'HIGH' ? 'HIGH' : rca.severity_badge === 'MEDIUM' ? 'MEDIUM' : 'NORMAL'),
-                confidence: rca.confidence,
-                latencyMs: rca.latencyMs,
-                backend: rca.backend || 'unknown',
-                secondaryRisk: rca.secondary_damage_risk?.replace(/_/g, ' '),
-                immediateAction: rca.immediate_rec_safety_action.replace(/_/g, ' '),
-                targetTag: resolvedTag,
-                actionCommand: resolvedTag ? 1 : undefined,
-                probabilities: probItems,
-                timestamp: new Date().toISOString()
-              };
-
-              chatSession.push({
-                role: 'assistant',
-                content: `### [Jev Root Cause Analysis: ${diagnosticPayload.primaryResult}]\nEvaluated discrete hypothesis space${typeof rca.latencyMs === 'number' ? ` in **${rca.latencyMs.toFixed(1)}ms**` : ''} via \`${rca.backend}\`. ${resolvedTag ? 'Recommended safety interlock action available below.' : 'No PLC tag is bound to this asset, so no interlock action is offered.'}`,
-                jevDiagnostic: diagnosticPayload,
-                statusType: 'FAULT_DETECTED'
-              });
-              setSessionRevision(r => r + 1);
-              return;
-            }
+          // Jev did not answer (offline or unreachable backend):
+          // If the user explicitly selected Jev Mode, surface a clear Jev setup notice in the chat thread instead of failing over to conversational LLM chat.
+          if (aiMode === 'JEV_DECISION') {
+            const msgText = `Jev Decision Engine could not reach an active local provider (${provider === 'ollama' || provider === 'lmstudio' ? provider : 'Ollama :11434 / LM Studio :1234'}). Start Ollama or LM Studio with a JEV/Qwen decision model (e.g. Jev-Style-Qwen3.5-2B-Decision) or install Laya weights.`;
+            setErrorMessage(msgText);
+            chatSession.push({ role: 'assistant', content: msgText });
+            setSessionRevision(r => r + 1);
+            return;
           }
           } // end if (!nothingToEvaluate)
         } catch (err) {

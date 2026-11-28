@@ -769,7 +769,7 @@ async function startServer() {
   // Scenario 1: Root Cause Analysis (RCA) on Equipment Trip Avalanche
   app.post('/api/ai/jev/rca', async (req, res) => {
     try {
-      const data = await sendJevCommand('JEV_ROOT_CAUSE_ANALYSIS', req.body, 20000);
+      const data = await sendJevCommand('JEV_ROOT_CAUSE_ANALYSIS', req.body, 35000);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ status: 'ERROR', message: err.message });
@@ -779,7 +779,7 @@ async function startServer() {
   // Scenario 2: ISA-18.2 Dynamic Alarm Rationalization & Priority Triage
   app.post('/api/ai/jev/triage', async (req, res) => {
     try {
-      const data = await sendJevCommand('JEV_ALARM_TRIAGE', req.body, 20000);
+      const data = await sendJevCommand('JEV_ALARM_TRIAGE', req.body, 35000);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ status: 'ERROR', message: err.message });
@@ -789,7 +789,7 @@ async function startServer() {
   // Scenario 3: Sensor Health & Telemetry Diagnosis
   app.post('/api/ai/jev/sensor', async (req, res) => {
     try {
-      const data = await sendJevCommand('JEV_SENSOR_DIAGNOSIS', req.body, 20000);
+      const data = await sendJevCommand('JEV_SENSOR_DIAGNOSIS', req.body, 35000);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ status: 'ERROR', message: err.message });
@@ -799,7 +799,7 @@ async function startServer() {
   // Scenario 5: Daily Energy Meter Ranking (Top & Bottom)
   app.post('/api/ai/jev/energy', async (req, res) => {
     try {
-      const data = await sendJevCommand('JEV_ENERGY_METER_RATING', req.body, 20000);
+      const data = await sendJevCommand('JEV_ENERGY_METER_RATING', req.body, 35000);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ status: 'ERROR', message: err.message });
@@ -820,6 +820,16 @@ async function startServer() {
   app.post('/api/ai/jev/batch-meters', async (req, res) => {
     try {
       const data = await sendJevCommand('JEV_RANK_METERS_BATCH', req.body, 20000);
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ status: 'ERROR', message: err.message });
+    }
+  });
+
+  // Operator Calibration Feedback (adaptive temperature & plant precedent memory)
+  app.post('/api/ai/jev/feedback', async (req, res) => {
+    try {
+      const data = await sendJevCommand('JEV_CALIBRATION_FEEDBACK', req.body, 10000);
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ status: 'ERROR', message: err.message });

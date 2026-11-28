@@ -656,6 +656,43 @@ export const PanelTASCGridConfigSection: React.FC<PanelTASCGridConfigSectionProp
           </div>
         )}
       </div>
+
+      {/* Linked SQL Data Manipulators */}
+      {dataManipulators && dataManipulators.length > 0 && (
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
+              <i className="fas fa-bolt text-[10px]"></i>
+              <span>Linked Data Manipulators (Stored Procedures / Updates)</span>
+            </span>
+            <span className="text-[10px] font-mono text-slate-400">
+              {(currentTab.manipulatorIds || []).length} Selected
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            {dataManipulators.map((m: any) => {
+              const selectedIds = currentTab.manipulatorIds || [];
+              const checked = selectedIds.includes(m.id);
+              return (
+                <label key={m.id} className="flex items-center space-x-2 p-2 rounded-lg bg-slate-950/70 border border-slate-800 cursor-pointer hover:border-emerald-500/40 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => {
+                      const nextIds = e.target.checked
+                        ? [...selectedIds, m.id]
+                        : selectedIds.filter((id: string) => id !== m.id);
+                      updateCurrentTab({ manipulatorIds: nextIds });
+                    }}
+                    className="w-3.5 h-3.5 accent-emerald-500 rounded cursor-pointer"
+                  />
+                  <span className="text-slate-200 font-medium truncate">{m.name || m.id}</span>
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,4 +1,5 @@
 import { SvgSubPartConfig } from '../types';
+import { symbolRegistry } from '../services/symbolRegistryService';
 
 export interface SvgPartDefinition {
   partId: string;
@@ -115,6 +116,39 @@ export const SYMBOL_PARTS_SCHEMA: Record<string, SymbolAnatomy> = {
       { partId: 'base_feet', name: 'Motor Mounting Feet', icon: 'fa-cube', category: 'structural', defaultFill: '#334155' }
     ]
   },
+  motor_induction: {
+    symbolId: 'motor_induction',
+    displayName: '3-Phase AC Electric Motor',
+    category: 'Motors & Drives',
+    parts: [
+      { partId: 'stator_housing', name: 'Stator Casing & Fins', icon: 'fa-cubes-stacked', category: 'structural', defaultFill: '#1e293b', defaultStroke: '#0f172a', supportedAnimations: ['color_shift'] },
+      { partId: 'terminal_box', name: 'Terminal Junction Box', icon: 'fa-plug', category: 'electrical', defaultFill: '#475569' },
+      { partId: 'cooling_fan', name: 'Rear Cooling Fan Impeller', icon: 'fa-fan', category: 'mechanical', defaultFill: '#0284c7', supportedAnimations: ['spin', 'pulse'] },
+      { partId: 'base_feet', name: 'Motor Mounting Feet', icon: 'fa-cube', category: 'structural', defaultFill: '#334155' }
+    ]
+  },
+  tank_horizontal: {
+    symbolId: 'tank_horizontal',
+    displayName: 'Horizontal Storage Vessel',
+    category: 'Tanks & Vessels',
+    parts: [
+      { partId: 'body', name: 'Horizontal Tank Shell', icon: 'fa-layer-group', category: 'structural', defaultFill: '#1e293b', defaultStroke: '#0f172a', supportedAnimations: ['color_shift'] },
+      { partId: 'legs', name: 'Saddle Support Legs', icon: 'fa-shoe-prints', category: 'structural', defaultFill: '#334155' },
+      { partId: 'liquid_level', name: 'Horizontal Liquid Fill', icon: 'fa-water', category: 'fluid', defaultFill: '#0284c7', supportedAnimations: ['level_fill', 'pulse', 'color_shift'] },
+      { partId: 'sight_glass', name: 'Level Gauge Strip', icon: 'fa-ruler-horizontal', category: 'indicator', defaultFill: '#0ea5e9' }
+    ]
+  },
+  agitator_top_entry: {
+    symbolId: 'agitator_top_entry',
+    displayName: 'Top-Entry Tank Agitator',
+    category: 'Motors & Drives',
+    parts: [
+      { partId: 'drive_motor', name: 'Drive Gearmotor Head', icon: 'fa-gears', category: 'mechanical', defaultFill: '#0284c7', defaultStroke: '#0f172a', supportedAnimations: ['color_shift'] },
+      { partId: 'flange_mount', name: 'Tank Mounting Flange', icon: 'fa-circle-notch', category: 'structural', defaultFill: '#cbd5e1' },
+      { partId: 'mixer_shaft', name: 'Agitator Drive Shaft', icon: 'fa-grip-lines-vertical', category: 'mechanical', defaultFill: '#e2e8f0', supportedAnimations: ['spin'] },
+      { partId: 'impeller_blades', name: 'Mixing Hydrofoil Blades', icon: 'fa-clover', category: 'mechanical', defaultFill: '#0ea5e9', supportedAnimations: ['spin', 'pulse', 'color_shift'] }
+    ]
+  },
   agitator_mixer: {
     symbolId: 'agitator_mixer',
     displayName: 'Top-Entry Tank Agitator',
@@ -150,12 +184,66 @@ export const SYMBOL_PARTS_SCHEMA: Record<string, SymbolAnatomy> = {
 };
 
 /**
+ * Formats a snake_case `data-part-id` token into a readable sub-part label.
+ */
+function formatPartLabel(partId: string): string {
+  return partId
+    .split(/[_.-]+/)
+    .filter(Boolean)
+    .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function inferPartMeta(partId: string): Pick<SvgPartDefinition, 'icon' | 'category' | 'supportedAnimations'> {
+  const lower = partId.toLowerCase();
+  if (/(impeller|rotor|fan|blades|wheel|gear|screw|flywheel|cone|pulley|lever|handwheel|actuator|stem|gate|disc)/.test(lower)) {
+    return { icon: 'fa-fan', category: 'mechanical', supportedAnimations: ['spin', 'pulse', 'color_shift'] };
+  }
+  if (/(liquid|fluid|level|flow|arrow|slurry|grain|material)/.test(lower)) {
+    return { icon: 'fa-water', category: 'fluid', supportedAnimations: ['level_fill', 'flow', 'pulse', 'color_shift'] };
+  }
+  if (/(led|status|indicator|dial|sight|alarm|sensor)/.test(lower)) {
+    return { icon: 'fa-lightbulb', category: 'indicator', supportedAnimations: ['pulse', 'color_shift'] };
+  }
+  if (/(coil|solenoid|terminal|motor|heater)/.test(lower)) {
+    return { icon: 'fa-bolt', category: 'electrical', supportedAnimations: ['pulse', 'color_shift'] };
+  }
+  return { icon: 'fa-layer-group', category: 'structural', supportedAnimations: ['color_shift', 'pulse'] };
+}
+
+/**
  * Get list of anatomical sub-parts for any symbol
  */
 export function getSymbolParts(symbolId?: string): SvgPartDefinition[] {
   if (!symbolId) return [];
   const normalizedId = symbolId.toLowerCase();
-  
+
+  // Extract explicit data-part-id attributes from modern/custom pack SVGs first
+  const svgMarkup = symbolRegistry.getSymbol(symbolId)?.svgContent;
+  if (svgMarkup) {
+    const discoveredIds = new Set<string>();
+    const partRegex = /\bdata-part-id\s*=\s*['"]([^'"]+)['"]/gi;
+    let m: RegExpExecArray | null;
+    while ((m = partRegex.exec(svgMarkup)) !== null) {
+      if (m[1]) discoveredIds.add(m[1].trim());
+    }
+    if (discoveredIds.size > 0) {
+      const schemaParts = SYMBOL_PARTS_SCHEMA[normalizedId]?.parts || [];
+      const schemaMap = new Map(schemaParts.map(p => [p.partId, p]));
+      const parts: SvgPartDefinition[] = Array.from(discoveredIds).map(partId => {
+        const existing = schemaMap.get(partId);
+        if (existing) return existing;
+        const meta = inferPartMeta(partId);
+        return {
+          partId,
+          name: formatPartLabel(partId),
+          ...meta
+        };
+      });
+      return parts;
+    }
+  }
+
   if (SYMBOL_PARTS_SCHEMA[normalizedId]) {
     return SYMBOL_PARTS_SCHEMA[normalizedId].parts;
   }
@@ -167,7 +255,7 @@ export function getSymbolParts(symbolId?: string): SvgPartDefinition[] {
     }
   }
 
-  // Generic parts fallback for unknown custom symbols
+  // Generic parts fallback for unknown custom symbols without data-part-id
   return [
     { partId: 'body', name: 'Main Body Shell', icon: 'fa-layer-group', category: 'structural' },
     { partId: 'indicator', name: 'Status Indicator / LED', icon: 'fa-lightbulb', category: 'indicator', supportedAnimations: ['pulse', 'color_shift'] },
