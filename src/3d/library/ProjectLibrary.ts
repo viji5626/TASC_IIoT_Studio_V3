@@ -390,36 +390,47 @@ export const DEFAULT_ASSEMBLIES: Scada3dAssembly[] = [
 
 export class ProjectLibrary {
   static getAll(): Scada3dAssembly[] {
+    let parsed: Scada3dAssembly[] = [];
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) {
-        // Initialize with default assemblies if empty
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_ASSEMBLIES));
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_ASSEMBLIES));
+        } catch {
+          // ignore storage quota errors on seed
+        }
         return DEFAULT_ASSEMBLIES;
       }
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        // Merge any missing default presets
-        let modified = false;
-        const merged = [...parsed];
-        for (const def of DEFAULT_ASSEMBLIES) {
-          if (!merged.some(a => a.assemblyId === def.assemblyId)) {
-            merged.push(def);
-            modified = true;
-          }
-        }
-        if (modified) {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-        }
-        return merged;
+      const p = JSON.parse(raw);
+      if (Array.isArray(p) && p.length > 0) {
+        parsed = p;
+      } else {
+        return DEFAULT_ASSEMBLIES;
       }
-      return DEFAULT_ASSEMBLIES;
     } catch {
       return DEFAULT_ASSEMBLIES;
     }
+
+    // Merge any missing default presets in memory even if write fails
+    let modified = false;
+    const merged = [...parsed];
+    for (const def of DEFAULT_ASSEMBLIES) {
+      if (!merged.some(a => a.assemblyId === def.assemblyId)) {
+        merged.push(def);
+        modified = true;
+      }
+    }
+    if (modified) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      } catch {
+        // Return merged without dropping custom items
+      }
+    }
+    return merged;
   }
 
-  static save(assembly: Scada3dAssembly): void {
+  static save(assembly: Scada3dAssembly): boolean {
     const all = ProjectLibrary.getAll();
     const idx = all.findIndex(a => a.assemblyId === assembly.assemblyId);
     if (idx >= 0) {
@@ -429,15 +440,35 @@ export class ProjectLibrary {
     }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+      return true;
     } catch {
-      const stripped = all.map(a => ({ ...a, thumbnail: undefined }));
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(stripped));
+      try {
+        const stripped = all.map(a => ({ ...a, thumbnail: undefined }));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stripped));
+        return true;
+      } catch (err2) {
+        console.error('[ProjectLibrary] Failed to persist assembly:', err2);
+        return false;
+      }
     }
   }
 
   static delete(assemblyId: string): void {
-    const all = ProjectLibrary.getAll().filter(a => a.assemblyId !== assemblyId);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    try {
+      const all = ProjectLibrary.getAll().filter(a => a.assemblyId !== assemblyId);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    } catch (err) {
+      console.error('[ProjectLibrary] Failed to delete assembly:', err);
+    }
+  }
+
+  static replaceAll(assemblies: Scada3dAssembly[]): void {
+    if (!Array.isArray(assemblies)) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(assemblies));
+    } catch (err) {
+      console.error('[ProjectLibrary] Failed to restore assemblies:', err);
+    }
   }
 
   static getById(assemblyId: string): Scada3dAssembly | null {

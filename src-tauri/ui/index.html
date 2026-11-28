@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TASC IIoT Studio — Starting SCADA Core</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #060a12;
+      color: #e2e8f0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    .card {
+      width: 440px;
+      padding: 28px 30px;
+      border-radius: 16px;
+      background: #0f172a;
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      text-align: center;
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 700;
+      margin: 0 0 6px;
+      color: #f8fafc;
+    }
+    .subtitle {
+      font-size: 13px;
+      color: #94a3b8;
+      margin: 0 0 22px;
+    }
+    .spinner {
+      width: 34px;
+      height: 34px;
+      margin: 0 auto 16px;
+      border: 3px solid rgba(14, 165, 233, 0.2);
+      border-top-color: #0ea5e9;
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .status {
+      font-size: 13px;
+      color: #38bdf8;
+      min-height: 20px;
+      margin-bottom: 12px;
+    }
+    .meta {
+      font-size: 11px;
+      color: #64748b;
+      word-break: break-word;
+    }
+    button {
+      margin-top: 16px;
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid #0284c7;
+      background: #0369a1;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="spinner" id="spinner"></div>
+    <h1 class="title">TASC IIoT Studio</h1>
+    <p class="subtitle">Native WebView2 Host &amp; Windows SCADA Service</p>
+    <div class="status" id="status">Checking SCADA Core Service (port 3000)...</div>
+    <div class="meta" id="meta"></div>
+    <button id="retryBtn" onclick="boot()">Retry Connection</button>
+  </div>
+  <script>
+    const statusEl = document.getElementById('status');
+    const metaEl = document.getElementById('meta');
+    const retryBtn = document.getElementById('retryBtn');
+    const spinner = document.getElementById('spinner');
+
+    async function invokeCmd(name) {
+      if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+        return await window.__TAURI__.core.invoke(name);
+      }
+      return null;
+    }
+
+    async function boot() {
+      retryBtn.style.display = 'none';
+      spinner.style.display = 'block';
+      statusEl.textContent = 'Connecting to TASC SCADA Core Service...';
+
+      try {
+        const res = await invokeCmd('ensure_core_started');
+        if (res) {
+          metaEl.textContent = `Service: ${res.service_state} | Data: ${res.data_dir}`;
+        }
+      } catch (err) {
+        statusEl.textContent = 'Startup notice: ' + err;
+      }
+
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline) {
+        try {
+          const st = await invokeCmd('get_runtime_status');
+          if (st && st.port_ready) {
+            statusEl.textContent = 'Core online. Opening SCADA Workspace...';
+            window.location.replace(st.server_url || 'http://127.0.0.1:3000/');
+            return;
+          }
+          if (st) {
+            metaEl.textContent = `Service: ${st.service_state} | Data: ${st.data_dir}`;
+          }
+        } catch {}
+        await new Promise(r => setTimeout(r, 450));
+      }
+
+      spinner.style.display = 'none';
+      statusEl.textContent = 'SCADA Core took longer than 30s to respond on port 3000.';
+      retryBtn.style.display = 'inline-block';
+    }
+
+    boot();
+  </script>
+</body>
+</html>

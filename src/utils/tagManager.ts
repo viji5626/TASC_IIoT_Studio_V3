@@ -171,7 +171,7 @@ export function scanAppTags(appState: AppState): TagSummary {
 
     const uniqueDashboards = new Set(linked.map(w => w.dashboardName)).size;
     const isWriteOnly = dt.accessType === 'write';
-    const isReadWrite = dt.accessType === 'read-write' || !dt.accessType;
+    const isReadWrite = dt.accessType === 'read-write' || (dt.accessType as any) === 'read_write' || !dt.accessType;
 
     // Add as read tag if applicable
     if (!isWriteOnly) {

@@ -4,6 +4,8 @@ import { OrbitControlsManager } from '../controls/OrbitControlsManager';
 import { TransformControlsManager } from '../controls/TransformControlsManager';
 import { SelectionManager } from '../objects/SelectionManager';
 import { Object3DManager } from '../objects/Object3DManager';
+// Registers the resolver that builds saved AI assets on demand (load-order safe)
+import '../../services/Ai3dAssetService';
 import { ScadaBindingAdapter } from '../bindings/ScadaBindingAdapter';
 import { ObjectTransformData, TransformMode, CoordinateSpace } from '../types/transform';
 import { CameraPresetView, CameraProjection, Scada3dObject, Scada3dScene } from '../types/scene';
@@ -29,17 +31,21 @@ export interface ThreeViewportRef {
 interface ThreeViewportProps {
   initialScene?: Scada3dScene;
   latestValues?: Record<string, { val: any; time?: string }>;
+  latestValuesRefOverride?: { current: Record<string, { val: any; time?: string }> };
   isRuntimeMode?: boolean;
   onSelectObject?: (objectData: Scada3dObject | null) => void;
   onTransformChange?: (objectData: Scada3dObject) => void;
+  onTransformEnd?: (objectData: Scada3dObject) => void;
 }
 
 export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
   initialScene,
   latestValues = {},
+  latestValuesRefOverride,
   isRuntimeMode = false,
   onSelectObject,
-  onTransformChange
+  onTransformChange,
+  onTransformEnd
 }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   
@@ -62,6 +68,9 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
 
   const onTransformChangeRef = useRef(onTransformChange);
   useEffect(() => { onTransformChangeRef.current = onTransformChange; }, [onTransformChange]);
+
+  const onTransformEndRef = useRef(onTransformEnd);
+  useEffect(() => { onTransformEndRef.current = onTransformEnd; }, [onTransformEnd]);
 
   // Initialize Three.js Engine and Subsystems
   useEffect(() => {
@@ -103,7 +112,7 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
 
     // 6. SCADA Telemetry Binding Adapter
     const bindingAdapter = new ScadaBindingAdapter();
-    bindingAdapter.setLatestValuesRef(latestValuesRef);
+    bindingAdapter.setLatestValuesRef(latestValuesRefOverride || latestValuesRef);
     bindingAdapterRef.current = bindingAdapter;
 
     // Deconflict OrbitControls and TransformControls
@@ -111,8 +120,23 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
       orbitControls.setEnabled(!isDragging);
     });
 
-    // Handle Transform Changes from Gizmo Dragging
+    // Handle Transform Changes from Gizmo Dragging without mid-drag quantization overwrite
     transformControls.onTransformChange((transform: ObjectTransformData) => {
+      const attached = transformControls.getAttachedObject();
+      if (attached) {
+        const scadaId = objectManager.getScadaIdFromThreeObject(attached);
+        if (scadaId) {
+          objectManager.updateTransformMetadataOnly(scadaId, transform);
+          selectionManager.updateSelectionBox();
+          const data = objectManager.getObjectData(scadaId);
+          if (data && onTransformChangeRef.current) {
+            onTransformChangeRef.current(data);
+          }
+        }
+      }
+    });
+
+    transformControls.onTransformEnd((transform: ObjectTransformData) => {
       const attached = transformControls.getAttachedObject();
       if (attached) {
         const scadaId = objectManager.getScadaIdFromThreeObject(attached);
@@ -120,8 +144,8 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
           objectManager.updateTransform(scadaId, transform);
           selectionManager.updateSelectionBox();
           const data = objectManager.getObjectData(scadaId);
-          if (data && onTransformChangeRef.current) {
-            onTransformChangeRef.current(data);
+          if (data && onTransformEndRef.current) {
+            onTransformEndRef.current(data);
           }
         }
       }
@@ -135,6 +159,14 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
         if (onSelectObjectRef.current) onSelectObjectRef.current(data || null);
       } else {
         if (onSelectObjectRef.current) onSelectObjectRef.current(null);
+      }
+    });
+
+    const unregisterAsyncLoad = objectManager.onAsyncModelLoaded((loadedId, loadedThreeObj) => {
+      bindingAdapter.invalidateCacheForObject(loadedId);
+      const currSelected = selectionManager.getSelectedObject();
+      if (currSelected && objectManager.getScadaIdFromThreeObject(currSelected) === loadedId) {
+        selectionManager.select(loadedThreeObj);
       }
     });
 
@@ -154,9 +186,13 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
     // Load initial scene if provided
     if (initialScene) {
       if (initialScene.environment) engine.setupEnvironment(initialScene.environment);
+      if (initialScene.lights) engine.lightingManager.applyConfig(initialScene.lights);
       if (initialScene.camera) engine.cameraManager.applyConfig(initialScene.camera);
       if (initialScene.objects) objectManager.syncFromSceneData(initialScene.objects);
-      orbitControls.sync(engine.cameraManager.activeCamera, engine.cameraManager.target);
+      const activeCam = engine.cameraManager.activeCamera;
+      orbitControls.sync(activeCam, engine.cameraManager.target);
+      transformControls.updateCamera(activeCam);
+      selectionManager.updateCamera(activeCam);
     }
 
     // ResizeObserver for responsive layout updates
@@ -175,6 +211,7 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
 
     return () => {
       clearTimeout(tId);
+      unregisterAsyncLoad();
       unregisterTick();
       resizeObserver.disconnect();
       selectionManager.dispose();
@@ -187,10 +224,9 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
 
   // Update Runtime Mode behavior
   useEffect(() => {
-    if (transformRef.current) {
-      if (isRuntimeMode) {
-        transformRef.current.detach();
-      }
+    selectionRef.current?.setRuntimeMode(isRuntimeMode);
+    if (transformRef.current && isRuntimeMode) {
+      transformRef.current.detach();
     }
   }, [isRuntimeMode]);
 
@@ -256,10 +292,16 @@ export const ThreeViewport = forwardRef<ThreeViewportRef, ThreeViewportProps>(({
     },
     loadScene: (scene: Scada3dScene) => {
       if (engineRef.current && objectManagerRef.current && orbitRef.current) {
+        selectionRef.current?.select(null);
+        bindingAdapterRef.current?.resetTransforms();
         if (scene.environment) engineRef.current.setupEnvironment(scene.environment);
+        if (scene.lights) engineRef.current.lightingManager.applyConfig(scene.lights);
         if (scene.camera) engineRef.current.cameraManager.applyConfig(scene.camera);
         if (scene.objects) objectManagerRef.current.syncFromSceneData(scene.objects);
-        orbitRef.current.sync(engineRef.current.cameraManager.activeCamera, engineRef.current.cameraManager.target);
+        const activeCam = engineRef.current.cameraManager.activeCamera;
+        orbitRef.current.sync(activeCam, engineRef.current.cameraManager.target);
+        transformRef.current?.updateCamera(activeCam);
+        selectionRef.current?.updateCamera(activeCam);
       }
     },
     getSceneData: () => {

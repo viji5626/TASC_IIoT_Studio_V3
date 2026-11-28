@@ -7,6 +7,7 @@ import {
   ProductEdition 
 } from '../types';
 import AppLogo from './AppLogo';
+import { escapeRegExp } from '../utils/plcValueParser';
 import { MultiDriverStatusPill } from './MultiDriverStatusPill';
 import { EdgeBridgeStatusPill } from './bridge/EdgeBridgeStatusPill';
 import { useDeviceCapability } from '../utils/deviceDetection';
@@ -473,43 +474,89 @@ export const TopNavbar: React.FC<TopNavbarProps> = React.memo(({
         ) : null}
 
         {/* HMI Screen Switcher Dropdown & Add Screen (+) Button */}
-        {appState.dashboards && appState.dashboards.length > 0 && (
-          <div className="flex items-center space-x-1.5 shrink-0">
-            <select
-              value={activeDashboardId}
-              onChange={(e) => handleSelectDashboard(e.target.value)}
-              className="bg-slate-950 text-sky-400 font-bold text-xs sm:text-sm px-3 h-10 rounded-xl border border-slate-700/80 outline-none focus:border-sky-500 cursor-pointer max-w-[140px] sm:max-w-[200px] shadow-inner shrink-0 truncate hover:border-slate-600 transition-colors"
-              title="Switch Active HMI Screen Page"
-            >
-              {appState.dashboards.map(d => {
-                const homeDash = appState.dashboards.find(x => x.isHome) || appState.dashboards[0];
-                const isLockedScreen = isCommunity && homeDash && d.dashboardId !== homeDash.dashboardId;
-                return (
-                  <option
-                    key={d.dashboardId}
-                    value={d.dashboardId}
-                    disabled={isLockedScreen}
-                    className={isLockedScreen ? "bg-slate-950 text-slate-500 italic" : "bg-slate-900 text-white font-normal"}
-                  >
-                    {d.dashboardName} {d.isHome ? '★ (Home)' : ''} {isLockedScreen ? '🔒 (Engineering Studio)' : ''}
-                  </option>
-                );
-              })}
-            </select>
+        {appState.dashboards && appState.dashboards.length > 0 && (() => {
+          // Contextual Sub-Customer vs Master Screen Filtering
+          const currentActiveDash = (appState.dashboards || []).find(d => d.dashboardId === activeDashboardId);
+          const isCurrentSubScreen = Boolean(
+            currentActiveDash?.isFleetSubScreen ||
+            currentActiveDash?.dashboardId?.startsWith('fleet_') ||
+            currentActiveDash?.dashboardName?.startsWith('[')
+          );
 
-            {/* Add Screen (+) Button */}
-            {!isFullscreen && activeEditMode && !isLocked && !isClient && (
-              <button
-                type="button"
-                onClick={handleCreateScreenCheck}
-                className="h-10 w-10 bg-sky-500 hover:bg-sky-400 text-slate-950 font-black rounded-xl text-sm transition-all flex items-center justify-center cursor-pointer shrink-0 shadow-md active:scale-95 border border-sky-400/80 hover:shadow-sky-500/20"
-                title="Add New HMI Screen"
+          const currentSubClientPkgId = currentActiveDash?.subCustomerPackageId ||
+            (currentActiveDash?.dashboardId?.startsWith('fleet_') ? currentActiveDash.dashboardId.split('_dash_')[0] : null);
+          const currentSubClientName = currentActiveDash?.subCustomerName ||
+            (currentActiveDash?.dashboardName?.match(/^\[(.*?)\]/)?.[1] || null);
+
+          // On Master Screen: Show ONLY master dashboards (exclude all sub-customer imported screens)
+          // Inside a Sub-Customer: Show ONLY screens belonging to THIS sub-customer
+          const visibleDashboards = !isCurrentSubScreen
+            ? appState.dashboards.filter(d => {
+                const isSub = d.isFleetSubScreen || d.dashboardId.startsWith('fleet_') || d.dashboardName.startsWith('[');
+                return !isSub;
+              })
+            : appState.dashboards.filter(d => {
+                const matchPkg = currentSubClientPkgId && d.dashboardId.startsWith(currentSubClientPkgId);
+                const matchName = currentSubClientName && d.dashboardName.startsWith(`[${currentSubClientName}]`);
+                const matchProp = currentActiveDash?.subCustomerPackageId && d.subCustomerPackageId === currentActiveDash.subCustomerPackageId;
+                return Boolean(matchPkg || matchName || matchProp);
+              });
+
+          return (
+            <div className="flex items-center space-x-1.5 shrink-0">
+              <select
+                value={activeDashboardId}
+                onChange={(e) => {
+                  if (e.target.value === '__BACK_TO_MASTER__') {
+                    const masterId = currentActiveDash?.masterDashboardId ||
+                      appState.dashboards.find(d => !d.isFleetSubScreen && !d.dashboardId.startsWith('fleet_') && !d.dashboardName.startsWith('[') && d.isHome)?.dashboardId ||
+                      appState.dashboards.find(d => !d.isFleetSubScreen && !d.dashboardId.startsWith('fleet_') && !d.dashboardName.startsWith('['))?.dashboardId;
+                    if (masterId) handleSelectDashboard(masterId);
+                    return;
+                  }
+                  handleSelectDashboard(e.target.value);
+                }}
+                className="bg-slate-950 text-sky-400 font-bold text-xs sm:text-sm px-3 h-10 rounded-xl border border-slate-700/80 outline-none focus:border-sky-500 cursor-pointer max-w-[160px] sm:max-w-[240px] shadow-inner shrink-0 truncate hover:border-slate-600 transition-colors"
+                title="Switch Active HMI Screen Page"
               >
-                <i className="fas fa-plus text-xs"></i>
-              </button>
-            )}
-          </div>
-        )}
+                {isCurrentSubScreen && (
+                  <option value="__BACK_TO_MASTER__" className="bg-sky-950 text-sky-300 font-extrabold">
+                    ← Back to Master Fleet
+                  </option>
+                )}
+                {visibleDashboards.map(d => {
+                  const homeDash = appState.dashboards.find(x => x.isHome) || appState.dashboards[0];
+                  const isLockedScreen = isCommunity && homeDash && d.dashboardId !== homeDash.dashboardId;
+                  const cleanName = isCurrentSubScreen && currentSubClientName
+                    ? d.dashboardName.replace(new RegExp(`^\\[${escapeRegExp(currentSubClientName)}\\]\\s*`), '')
+                    : d.dashboardName;
+                  return (
+                    <option
+                      key={d.dashboardId}
+                      value={d.dashboardId}
+                      disabled={isLockedScreen}
+                      className={isLockedScreen ? "bg-slate-950 text-slate-500 italic" : "bg-slate-900 text-white font-normal"}
+                    >
+                      {cleanName} {d.isHome ? '★ (Home)' : ''} {isLockedScreen ? '🔒 (Engineering Studio)' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+
+              {/* Add Screen (+) Button */}
+              {!isFullscreen && activeEditMode && !isLocked && !isClient && !isCurrentSubScreen && (
+                <button
+                  type="button"
+                  onClick={handleCreateScreenCheck}
+                  className="h-10 w-10 bg-sky-500 hover:bg-sky-400 text-slate-950 font-black rounded-xl text-sm transition-all flex items-center justify-center cursor-pointer shrink-0 shadow-md active:scale-95 border border-sky-400/80 hover:shadow-sky-500/20"
+                  title="Add New HMI Screen"
+                >
+                  <i className="fas fa-plus text-xs"></i>
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Inline Fullscreen Controls */}
         {isFullscreen && (

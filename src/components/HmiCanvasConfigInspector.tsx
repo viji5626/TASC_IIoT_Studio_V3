@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Panel, AppState, SvgSubPartConfig } from '../types';
+import { Panel, PanelType, AppState, SvgSubPartConfig } from '../types';
 import { ColorBoxPopover } from './ColorBoxPopover';
 import { TagAutocompleteInput } from './TagAutocompleteInput';
 import { TopicAutocompleteInput } from './TopicAutocompleteInput';
@@ -922,12 +922,16 @@ export const HmiCanvasConfigInspector: React.FC<HmiCanvasConfigInspectorProps> =
                   <div>
                     <TagAutocompleteInput
                       name="driverTagId"
-                      label="Driver Tag ID (Modbus / Siemens / OPC-UA / Serial)"
-                      value={targetPanel.driverTagId || ''}
-                      onChange={(val) => onUpdatePanelProp(targetPanel.panelId, 'driverTagId', val)}
-                      tagType="read"
+                      label="Driver Tag ID (Modbus / Mitsubishi / Siemens / OPC-UA / Serial)"
+                      value={targetPanel.driverTagId || targetPanel.driverWriteTagId || ''}
+                      onChange={(val) => {
+                        onUpdatePanelProp(targetPanel.panelId, 'driverTagId', val);
+                        if (targetPanel.type === PanelType.SWITCH || targetPanel.type === PanelType.BUTTON || targetPanel.type === PanelType.TEXT_INPUT) {
+                          onUpdatePanelProp(targetPanel.panelId, 'driverWriteTagId', val);
+                        }
+                      }}
                       appState={appState}
-                      placeholder="e.g. MODBUS_HOLDING_40001, SIEMENS_DB1_DBD0"
+                      placeholder="e.g. tag_fx5s_m770, M770, D100"
                     />
                   </div>
                 ) : (
@@ -992,3 +996,5 @@ export const HmiCanvasConfigInspector: React.FC<HmiCanvasConfigInspectorProps> =
     </div>
   );
 };
+
+export default HmiCanvasConfigInspector;

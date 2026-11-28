@@ -14,7 +14,28 @@ export class ScadaBindingAdapter {
   private latestValuesRef: { current: Record<string, { val: any; time?: string }> } = { current: {} };
   private initialTransformMap: Map<string, InitialTransform> = new Map();
   private rotationAccumulatorMap: Map<string, number> = new Map();
+  private resolvedTargetsCache: Map<string, { mesh: THREE.Object3D; axisOverride?: 'x' | 'y' | 'z' }[]> = new Map();
+  private smoothedScalarMap: Map<string, number> = new Map();
   private totalElapsedTime: number = 0;
+
+  private parsePayloadForJsonPath(raw: any, jsonPath: string): any {
+    if (raw === undefined || raw === null) return undefined;
+    let obj = raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          obj = JSON.parse(trimmed);
+        } catch {
+          return raw;
+        }
+      }
+    }
+    if (typeof obj === 'object' && obj !== null) {
+      return getJsonValue(obj, jsonPath);
+    }
+    return raw;
+  }
 
   /**
    * Updates the mutable telemetry reference.
@@ -31,7 +52,10 @@ export class ScadaBindingAdapter {
 
     if (binding.dataSourceMode === 'driver' && binding.driverTagId) {
       const entry = values[binding.driverTagId];
-      return entry !== undefined ? entry.val : undefined;
+      if (!entry) return undefined;
+      const raw = entry.val;
+      if (binding.jsonPath) return this.parsePayloadForJsonPath(raw, binding.jsonPath);
+      return raw;
     }
 
     if (binding.dataSourceMode === 'mqtt' && binding.topic) {
@@ -39,8 +63,8 @@ export class ScadaBindingAdapter {
       if (!entry) return undefined;
       const raw = entry.val;
 
-      if (binding.jsonPath && typeof raw === 'object' && raw !== null) {
-        return getJsonValue(raw, binding.jsonPath);
+      if (binding.jsonPath) {
+        return this.parsePayloadForJsonPath(raw, binding.jsonPath);
       }
       return raw;
     }
@@ -56,7 +80,10 @@ export class ScadaBindingAdapter {
 
     if (binding.speedDataSourceMode === 'driver' && binding.speedDriverTagId) {
       const entry = values[binding.speedDriverTagId];
-      return entry !== undefined ? entry.val : undefined;
+      if (!entry) return undefined;
+      const raw = entry.val;
+      if (binding.speedJsonPath) return this.parsePayloadForJsonPath(raw, binding.speedJsonPath);
+      return raw;
     }
 
     if (binding.speedTopic) {
@@ -64,8 +91,8 @@ export class ScadaBindingAdapter {
       if (!entry) return undefined;
       const raw = entry.val;
 
-      if (binding.speedJsonPath && typeof raw === 'object' && raw !== null) {
-        return getJsonValue(raw, binding.speedJsonPath);
+      if (binding.speedJsonPath) {
+        return this.parsePayloadForJsonPath(raw, binding.speedJsonPath);
       }
       return raw;
     }
@@ -100,12 +127,24 @@ export class ScadaBindingAdapter {
   }
 
   /**
-   * Clears cached transform baselines on scene reset.
+   * Clears cached transform baselines and resolved sub-part targets on scene reset.
    */
   public resetTransforms(): void {
     this.initialTransformMap.clear();
     this.rotationAccumulatorMap.clear();
+    this.resolvedTargetsCache.clear();
+    this.smoothedScalarMap.clear();
     this.totalElapsedTime = 0;
+  }
+
+  public invalidateCacheForObject(equipmentId: string): void {
+    const prefix = `${equipmentId}::`;
+    for (const key of Array.from(this.resolvedTargetsCache.keys())) {
+      if (key.startsWith(prefix)) this.resolvedTargetsCache.delete(key);
+    }
+    for (const key of Array.from(this.initialTransformMap.keys())) {
+      if (key.startsWith(prefix)) this.initialTransformMap.delete(key);
+    }
   }
 
   /**
@@ -146,63 +185,75 @@ export class ScadaBindingAdapter {
     rawVal: any,
     delta: number
   ): void {
-    // 1. Resolve Target Node(s)
-    const targetMeshes: { mesh: THREE.Object3D; axisOverride?: 'x' | 'y' | 'z' }[] = [];
-    const targetSubPart = binding.subPartId || (binding.property !== 'running' && binding.property !== 'speed' ? binding.property : undefined);
+    // 1. Resolve Target Node(s) using per-binding cache (avoids 60 FPS subtree traversals)
+    const targetSubPart = binding.subPartId;
+    const cacheKey = `${equipmentId}::${threeObj.uuid}::${binding.id || binding.property}::${targetSubPart || ''}::${binding.targetNodeName || ''}`;
+    let targetMeshes = this.resolvedTargetsCache.get(cacheKey);
 
-    if (binding.targetNodeName) {
-      const found = threeObj.getObjectByName(binding.targetNodeName);
-      if (found) targetMeshes.push({ mesh: found, axisOverride: found.userData?.defaultAxis });
-    } else if (targetSubPart) {
-      threeObj.traverse(child => {
-        if (
-          child.userData &&
-          (child.userData.subPartId === targetSubPart ||
-            (targetSubPart === 'fans' && (child.userData.subPartId === 'fan_1' || child.userData.subPartId === 'fan_2' || child.userData.isRotatingFan || child.userData.subPartId === 'impeller')) ||
-            (targetSubPart === 'impeller' && child.userData.isRotatingSubpart))
-        ) {
-          targetMeshes.push({ mesh: child, axisOverride: child.userData?.defaultAxis });
-        }
-      });
-    }
-
-    // Fallback: If continuous_spin/running/speed or position on equipment root with no subpart chosen, auto-target internal moving subparts!
-    if (targetMeshes.length === 0) {
-      if (binding.property === 'continuous_spin' || binding.property === 'running' || binding.property === 'speed') {
+    if (!targetMeshes) {
+      targetMeshes = [];
+      if (binding.targetNodeName) {
+        const found = threeObj.getObjectByName(binding.targetNodeName);
+        if (found) targetMeshes.push({ mesh: found, axisOverride: found.userData?.defaultAxis });
+      } else if (targetSubPart) {
         threeObj.traverse(child => {
+          const ud = child.userData;
+          if (!ud) return;
+          const matchesAlias = Array.isArray(ud.subPartAliases) && ud.subPartAliases.includes(targetSubPart);
           if (
-            child.userData &&
-            (child.userData.isRotatingSubpart ||
-              child.userData.subPartId === 'cooling_fan' ||
-              child.userData.subPartId === 'impeller' ||
-              child.userData.subPartId === 'shaft' ||
-              child.userData.subPartId === 'rotor' ||
-              child.userData.subPartId === 'turbine_rotor' ||
-              child.name === 'Motor_Fan' ||
-              child.name === 'Impeller_Rotor' ||
-              child.name === 'Shaft_Coupling' ||
-              child.name === 'MultiStage_Rotor')
+            ud.subPartId === targetSubPart ||
+            matchesAlias ||
+            (targetSubPart === 'fans' && (ud.subPartId === 'fan_1' || ud.subPartId === 'fan_2' || ud.isRotatingFan || ud.subPartId === 'impeller')) ||
+            (targetSubPart === 'impeller' && ud.isRotatingSubpart)
           ) {
-            targetMeshes.push({ mesh: child, axisOverride: child.userData?.defaultAxis || 'x' });
-          }
-        });
-      } else if (binding.property === 'position' || binding.property === 'angular_position' || binding.property === 'rotation_angle') {
-        threeObj.traverse(child => {
-          if (
-            child.userData &&
-            (child.userData.subPartId === 'valve_disc' ||
-              child.userData.subPartId === 'valve_stem' ||
-              child.userData.subPartId === 'damper_blade' ||
-              child.name === 'Valve_Disc' ||
-              child.name === 'Valve_Stem')
-          ) {
-            targetMeshes.push({ mesh: child, axisOverride: child.userData?.defaultAxis || 'y' });
+            targetMeshes!.push({ mesh: child, axisOverride: ud.defaultAxis });
           }
         });
       }
+
+      // Fallback: auto-target internal moving/level subparts when no explicit subpart chosen
       if (targetMeshes.length === 0) {
-        targetMeshes.push({ mesh: threeObj });
+        if (binding.property === 'continuous_spin' || binding.property === 'running' || binding.property === 'speed') {
+          threeObj.traverse(child => {
+            if (
+              child.userData &&
+              (child.userData.isRotatingSubpart ||
+                child.userData.subPartId === 'cooling_fan' ||
+                child.userData.subPartId === 'impeller' ||
+                child.userData.subPartId === 'shaft' ||
+                child.userData.subPartId === 'rotor' ||
+                child.userData.subPartId === 'turbine_rotor' ||
+                child.name === 'Motor_Fan' ||
+                child.name === 'Impeller_Rotor' ||
+                child.name === 'Shaft_Coupling' ||
+                child.name === 'MultiStage_Rotor')
+            ) {
+              targetMeshes!.push({ mesh: child, axisOverride: child.userData?.defaultAxis || 'x' });
+            }
+          });
+        } else if (binding.property === 'position' || binding.property === 'angular_position' || binding.property === 'rotation_angle') {
+          threeObj.traverse(child => {
+            if (
+              child.userData &&
+              (child.userData.subPartId === 'valve_disc' ||
+                child.userData.subPartId === 'valve_stem' ||
+                child.userData.subPartId === 'damper_blade' ||
+                child.name === 'Valve_Disc' ||
+                child.name === 'Valve_Stem')
+            ) {
+              targetMeshes!.push({ mesh: child, axisOverride: child.userData?.defaultAxis || 'y' });
+            }
+          });
+        } else if (binding.property === 'fluid_level' || binding.property === 'level') {
+          const fl = threeObj.getObjectByName('Fluid_Level');
+          if (fl) targetMeshes.push({ mesh: fl });
+        }
+        if (targetMeshes.length === 0) {
+          targetMeshes.push({ mesh: threeObj });
+        }
       }
+
+      this.resolvedTargetsCache.set(cacheKey, targetMeshes);
     }
 
     const { isTruthy, numVal, isNum } = ScadaBindingAdapter.normalizeSignal(rawVal, binding.digitalActiveValue);
@@ -237,8 +288,8 @@ export class ScadaBindingAdapter {
 
       const baseline = this.initialTransformMap.get(transformKey)!;
 
-      // 3. Resolve Axis & Direction
-      const axis: 'x' | 'y' | 'z' = axisOverride || binding.axis || binding.spinAxis || binding.rotationAxis || binding.travelAxis || 'x';
+      // 3. Resolve Axis & Direction (explicit user config always overrides implicit primitive default)
+      const axis: 'x' | 'y' | 'z' = binding.axis || binding.spinAxis || binding.rotationAxis || binding.travelAxis || axisOverride || 'x';
 
       // 4. Apply Dynamics by Property Type
       switch (prop) {
@@ -305,167 +356,189 @@ export class ScadaBindingAdapter {
           break;
         }
 
-      // -----------------------------------------------------------------------
-      // 4B. 3D ANGULAR POSITION (Valves, Flaps, Dampers, Needles)
-      // -----------------------------------------------------------------------
-      case 'angular_position':
-      case 'position':
-      case 'rotation_angle': {
-        const signalMode = binding.signalMode || (isNum ? 'analog' : 'digital');
-        let angleDeg = 0;
+        // -----------------------------------------------------------------------
+        // 4B. 3D ANGULAR POSITION (Valves, Flaps, Dampers, Needles)
+        // -----------------------------------------------------------------------
+        case 'angular_position':
+        case 'position':
+        case 'rotation_angle': {
+          const signalMode = binding.signalMode || (isNum ? 'analog' : 'digital');
+          let angleDeg = 0;
 
-        if (signalMode === 'digital') {
-          angleDeg = isTruthy
-            ? (binding.activeAngleDeg !== undefined ? binding.activeAngleDeg : 90)
-            : (binding.inactiveAngleDeg !== undefined ? binding.inactiveAngleDeg : 0);
-        } else {
-          const minRaw = binding.minRaw !== undefined ? binding.minRaw : 0;
-          const maxRaw = binding.maxRaw !== undefined ? binding.maxRaw : 100;
-          const minDeg = binding.rotationMinDeg !== undefined ? binding.rotationMinDeg : (binding.minTarget !== undefined ? binding.minTarget : 0);
-          const maxDeg = binding.rotationMaxDeg !== undefined ? binding.rotationMaxDeg : (binding.maxTarget !== undefined ? binding.maxTarget : 90);
+          if (signalMode === 'digital') {
+            angleDeg = isTruthy
+              ? (binding.activeAngleDeg !== undefined ? binding.activeAngleDeg : 90)
+              : (binding.inactiveAngleDeg !== undefined ? binding.inactiveAngleDeg : 0);
+          } else {
+            const minRaw = binding.minRaw !== undefined ? binding.minRaw : 0;
+            const maxRaw = binding.maxRaw !== undefined ? binding.maxRaw : 100;
+            const minDeg = binding.rotationMinDeg !== undefined ? binding.rotationMinDeg : (binding.minTarget !== undefined ? binding.minTarget : 0);
+            const maxDeg = binding.rotationMaxDeg !== undefined ? binding.rotationMaxDeg : (binding.maxTarget !== undefined ? binding.maxTarget : 90);
 
-          const span = Math.max(maxRaw - minRaw, 0.0001);
-          let ratio = (numVal - minRaw) / span;
-          if (binding.clamp !== false) ratio = Math.max(0, Math.min(1, ratio));
+            const span = Math.max(maxRaw - minRaw, 0.0001);
+            let ratio = (numVal - minRaw) / span;
+            if (binding.clamp !== false) ratio = Math.max(0, Math.min(1, ratio));
 
-          angleDeg = minDeg + ratio * (maxDeg - minDeg);
-        }
-
-        const rad = THREE.MathUtils.degToRad(angleDeg * directionSign);
-
-        if (axis === 'x') targetMesh.rotation.x = baseline.rotation.x + rad;
-        else if (axis === 'y') targetMesh.rotation.y = baseline.rotation.y + rad;
-        else targetMesh.rotation.z = baseline.rotation.z + rad;
-        break;
-      }
-
-      // -----------------------------------------------------------------------
-      // 4C. 3D LINEAR TRAVEL (Valve Stems, Cylinders, Pistons, Actuators, Hoists)
-      // -----------------------------------------------------------------------
-      case 'linear_travel': {
-        const signalMode = binding.signalMode || (isNum ? 'analog' : 'digital');
-        let offsetM = 0;
-
-        if (signalMode === 'digital') {
-          offsetM = isTruthy
-            ? (binding.activeOffsetMeters !== undefined ? binding.activeOffsetMeters : 0.15)
-            : (binding.inactiveOffsetMeters !== undefined ? binding.inactiveOffsetMeters : 0);
-        } else {
-          const minRaw = binding.minRaw !== undefined ? binding.minRaw : 0;
-          const maxRaw = binding.maxRaw !== undefined ? binding.maxRaw : 100;
-          const minM = binding.travelMinMeters !== undefined ? binding.travelMinMeters : (binding.minTarget !== undefined ? binding.minTarget : 0);
-          const maxM = binding.travelMaxMeters !== undefined ? binding.travelMaxMeters : (binding.maxTarget !== undefined ? binding.maxTarget : 0.5);
-
-          const span = Math.max(maxRaw - minRaw, 0.0001);
-          let ratio = (numVal - minRaw) / span;
-          if (binding.clamp !== false) ratio = Math.max(0, Math.min(1, ratio));
-
-          offsetM = minM + ratio * (maxM - minM);
-        }
-
-        const signedOffset = offsetM * directionSign;
-
-        if (axis === 'x') targetMesh.position.x = baseline.position.x + signedOffset;
-        else if (axis === 'y') targetMesh.position.y = baseline.position.y + signedOffset;
-        else targetMesh.position.z = baseline.position.z + signedOffset;
-        break;
-      }
-
-      // -----------------------------------------------------------------------
-      // 4D. 3D FLUID / LIQUID LEVEL FILL (Tanks, Vessels, Silos)
-      // -----------------------------------------------------------------------
-      case 'fluid_level':
-      case 'level': {
-        if (isNum) {
-          const min = binding.minRaw !== undefined ? binding.minRaw : 0;
-          const max = binding.maxRaw !== undefined ? binding.maxRaw : 100;
-          const span = Math.max(max - min, 0.0001);
-          const pct = Math.max(0.01, Math.min(1, (numVal - min) / span));
-
-          const fluidMesh = targetMesh.name === 'Fluid_Level' ? targetMesh : threeObj.getObjectByName('Fluid_Level');
-          if (fluidMesh) {
-            fluidMesh.scale.y = pct;
-            const initialHeight = fluidMesh.userData.initialHeight || 3.2;
-            fluidMesh.position.y = (initialHeight * pct) / 2 + 0.4;
-          }
-        }
-        break;
-      }
-
-      // -----------------------------------------------------------------------
-      // 4E. 3D VISIBILITY (Show / Hide on Condition)
-      // -----------------------------------------------------------------------
-      case 'visibility': {
-        targetMesh.visible = isTruthy;
-        break;
-      }
-
-      // -----------------------------------------------------------------------
-      // 4F. PBR COLOR SHIFT & EMISSIVE GLOW ALARMS
-      // -----------------------------------------------------------------------
-      case 'color':
-      case 'color_shift':
-      case 'emissive':
-      case 'emissive_glow': {
-        if (binding.thresholds && binding.thresholds.length > 0) {
-          let activeRule: Scada3dThresholdRule | null = null;
-
-          for (const rule of binding.thresholds) {
-            const ruleVal = typeof rule.value === 'number' ? rule.value : parseFloat(String(rule.value));
-            let match = false;
-
-            if (isNum && !isNaN(ruleVal)) {
-              if (rule.condition === '>') match = numVal > ruleVal;
-              else if (rule.condition === '>=') match = numVal >= ruleVal;
-              else if (rule.condition === '<') match = numVal < ruleVal;
-              else if (rule.condition === '<=') match = numVal <= ruleVal;
-              else if (rule.condition === '=') match = numVal === ruleVal;
-              else if (rule.condition === '!=') match = numVal !== ruleVal;
-            } else {
-              match = String(rawVal).trim().toLowerCase() === String(rule.value).trim().toLowerCase();
-            }
-
-            if (match) {
-              activeRule = rule;
-              break;
-            }
+            angleDeg = minDeg + ratio * (maxDeg - minDeg);
           }
 
-          targetMesh.traverse(child => {
-            if (child instanceof THREE.Mesh && child.material && (child.material as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
-              const mat = child.material as THREE.MeshStandardMaterial;
+          const smoothKey = `${transformKey}::angle::${binding.id || prop}`;
+          const prevDeg = this.smoothedScalarMap.get(smoothKey);
+          const lerpAlpha = Math.min(1, Math.max(0.15, delta * 14));
+          const smoothDeg = prevDeg !== undefined ? prevDeg + (angleDeg - prevDeg) * lerpAlpha : angleDeg;
+          this.smoothedScalarMap.set(smoothKey, smoothDeg);
 
-              // Ensure isolated material clone
-              if (!child.userData.isDynamicMaterial) {
-                child.material = mat.clone();
-                child.userData.isDynamicMaterial = true;
+          const rad = THREE.MathUtils.degToRad(smoothDeg * directionSign);
+
+          if (axis === 'x') targetMesh.rotation.x = baseline.rotation.x + rad;
+          else if (axis === 'y') targetMesh.rotation.y = baseline.rotation.y + rad;
+          else targetMesh.rotation.z = baseline.rotation.z + rad;
+          break;
+        }
+
+        // -----------------------------------------------------------------------
+        // 4C. 3D LINEAR TRAVEL (Valve Stems, Cylinders, Pistons, Actuators, Hoists)
+        // -----------------------------------------------------------------------
+        case 'linear_travel': {
+          const signalMode = binding.signalMode || (isNum ? 'analog' : 'digital');
+          let offsetM = 0;
+
+          if (signalMode === 'digital') {
+            offsetM = isTruthy
+              ? (binding.activeOffsetMeters !== undefined ? binding.activeOffsetMeters : 0.15)
+              : (binding.inactiveOffsetMeters !== undefined ? binding.inactiveOffsetMeters : 0);
+          } else {
+            const minRaw = binding.minRaw !== undefined ? binding.minRaw : 0;
+            const maxRaw = binding.maxRaw !== undefined ? binding.maxRaw : 100;
+            const minM = binding.travelMinMeters !== undefined ? binding.travelMinMeters : (binding.minTarget !== undefined ? binding.minTarget : 0);
+            const maxM = binding.travelMaxMeters !== undefined ? binding.travelMaxMeters : (binding.maxTarget !== undefined ? binding.maxTarget : 0.5);
+
+            const span = Math.max(maxRaw - minRaw, 0.0001);
+            let ratio = (numVal - minRaw) / span;
+            if (binding.clamp !== false) ratio = Math.max(0, Math.min(1, ratio));
+
+            offsetM = minM + ratio * (maxM - minM);
+          }
+
+          const smoothKey = `${transformKey}::travel::${binding.id || prop}`;
+          const prevM = this.smoothedScalarMap.get(smoothKey);
+          const lerpAlpha = Math.min(1, Math.max(0.15, delta * 14));
+          const smoothM = prevM !== undefined ? prevM + (offsetM - prevM) * lerpAlpha : offsetM;
+          this.smoothedScalarMap.set(smoothKey, smoothM);
+
+          const signedOffset = smoothM * directionSign;
+
+          if (axis === 'x') targetMesh.position.x = baseline.position.x + signedOffset;
+          else if (axis === 'y') targetMesh.position.y = baseline.position.y + signedOffset;
+          else targetMesh.position.z = baseline.position.z + signedOffset;
+          break;
+        }
+
+        // -----------------------------------------------------------------------
+        // 4D. 3D FLUID / LIQUID LEVEL FILL (Tanks, Vessels, Silos)
+        // -----------------------------------------------------------------------
+        case 'fluid_level':
+        case 'level': {
+          if (isNum) {
+            const min = binding.minRaw !== undefined ? binding.minRaw : 0;
+            const max = binding.maxRaw !== undefined ? binding.maxRaw : 100;
+            const span = Math.max(max - min, 0.0001);
+            const targetPct = Math.max(0.01, Math.min(1, (numVal - min) / span));
+
+            const smoothKey = `${transformKey}::level::${binding.id || prop}`;
+            const prevPct = this.smoothedScalarMap.get(smoothKey);
+            const lerpAlpha = Math.min(1, Math.max(0.15, delta * 10));
+            const pct = prevPct !== undefined ? prevPct + (targetPct - prevPct) * lerpAlpha : targetPct;
+            this.smoothedScalarMap.set(smoothKey, pct);
+
+            const fluidMesh =
+              (targetMesh.name === 'Fluid_Level' || targetMesh.userData?.subPartId === 'liquid' || targetMesh.userData?.subPartId === 'level')
+                ? targetMesh
+                : threeObj.getObjectByName('Fluid_Level');
+            if (fluidMesh) {
+              fluidMesh.scale.y = pct;
+              const initialHeight = fluidMesh.userData.initialHeight ?? 3.2;
+              const baseBottomY = fluidMesh.userData.baseBottomY ?? 0.4;
+              fluidMesh.position.y = baseBottomY + (initialHeight * pct) / 2;
+            }
+          }
+          break;
+        }
+
+        // -----------------------------------------------------------------------
+        // 4E. 3D VISIBILITY (Show / Hide on Condition)
+        // -----------------------------------------------------------------------
+        case 'visibility': {
+          targetMesh.visible = isTruthy;
+          break;
+        }
+
+        // -----------------------------------------------------------------------
+        // 4F. PBR COLOR SHIFT & EMISSIVE GLOW ALARMS
+        // -----------------------------------------------------------------------
+        case 'color':
+        case 'color_shift':
+        case 'emissive':
+        case 'emissive_glow': {
+          if (binding.thresholds && binding.thresholds.length > 0) {
+            let activeRule: Scada3dThresholdRule | null = null;
+
+            for (const rule of binding.thresholds) {
+              const ruleVal = typeof rule.value === 'number' ? rule.value : parseFloat(String(rule.value));
+              let match = false;
+
+              if (isNum && !isNaN(ruleVal)) {
+                if (rule.condition === '>') match = numVal > ruleVal;
+                else if (rule.condition === '>=') match = numVal >= ruleVal;
+                else if (rule.condition === '<') match = numVal < ruleVal;
+                else if (rule.condition === '<=') match = numVal <= ruleVal;
+                else if (rule.condition === '=') match = numVal === ruleVal;
+                else if (rule.condition === '!=') match = numVal !== ruleVal;
+              } else {
+                match = String(rawVal).trim().toLowerCase() === String(rule.value).trim().toLowerCase();
               }
 
-              const dynamicMat = child.material as THREE.MeshStandardMaterial;
-              const orig = baseline.origMaterials?.get(child);
+              if (match) {
+                activeRule = rule;
+                break;
+              }
+            }
 
-              if (activeRule) {
-                if (activeRule.color) dynamicMat.color.set(activeRule.color);
-                if (activeRule.emissive) dynamicMat.emissive.set(activeRule.emissive);
+            targetMesh.traverse(child => {
+              if (child instanceof THREE.Mesh && child.material && (child.material as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+                const mat = child.material as THREE.MeshStandardMaterial;
 
-                let intensity = activeRule.emissiveIntensity !== undefined ? activeRule.emissiveIntensity : 0.8;
-                if (activeRule.pulse) {
-                  const pulseFactor = Math.sin(this.totalElapsedTime * 6) * 0.5 + 0.5;
-                  intensity = intensity * pulseFactor;
+                // Ensure isolated material clone
+                if (!child.userData.isDynamicMaterial) {
+                  child.material = mat.clone();
+                  child.userData.isDynamicMaterial = true;
                 }
-                dynamicMat.emissiveIntensity = intensity;
-              } else if (orig) {
-                // Reset to normal baseline color
-                dynamicMat.color.copy(orig.color);
-                dynamicMat.emissive.copy(orig.emissive);
-                dynamicMat.emissiveIntensity = orig.emissiveIntensity;
+
+                const dynamicMat = child.material as THREE.MeshStandardMaterial;
+                const orig = baseline.origMaterials?.get(child);
+
+                if (activeRule) {
+                  if (activeRule.color) dynamicMat.color.set(activeRule.color);
+                  if (activeRule.emissive) dynamicMat.emissive.set(activeRule.emissive);
+
+                  let intensity = activeRule.emissiveIntensity !== undefined ? activeRule.emissiveIntensity : 0.8;
+                  if (activeRule.pulse) {
+                    const pulseFactor = Math.sin(this.totalElapsedTime * 6) * 0.5 + 0.5;
+                    intensity = intensity * pulseFactor;
+                  }
+                  dynamicMat.emissiveIntensity = intensity;
+                } else if (orig) {
+                  // Reset to normal baseline color
+                  dynamicMat.color.copy(orig.color);
+                  dynamicMat.emissive.copy(orig.emissive);
+                  dynamicMat.emissiveIntensity = orig.emissiveIntensity;
+                }
               }
-            }
-          });
+            });
+          }
+          break;
         }
-        break;
       }
     }
   }
-}
 }

@@ -4,6 +4,7 @@ import { CoachMarkOverlay } from './CoachMarkOverlay';
 import { isTourSuppressed } from '../utils/tourRegistry';
 import { useAppStore } from '../store/useAppStore';
 import { EditionManager } from '../utils/EditionManager';
+import { getBridgeHttpUrl } from '../utils/bridgeConfig';
 
 import { createEmptyDriverConnection } from './driverConnections/constants';
 import { DriverConnectionList } from './driverConnections/DriverConnectionList';
@@ -70,7 +71,7 @@ const DriverConnectionsView: React.FC<DriverConnectionsViewProps> = ({
     setIsScanningPorts(true);
     setScanError(null);
     try {
-      const res = await fetch('/api/serial/ports');
+      const res = await fetch(getBridgeHttpUrl('/api/serial/ports'));
       const data = await res.json();
       if (data.success && Array.isArray(data.ports)) {
         setDetectedPorts(data.ports);
@@ -248,6 +249,18 @@ const DriverConnectionsView: React.FC<DriverConnectionsViewProps> = ({
                 onProtocolChange={(nextProto: DriverProtocol) => {
                   if (['modbus_rtu', 'rs485', 'rs232', 'usb_serial'].includes(nextProto)) {
                     scanSerialPorts();
+                  }
+                  if (nextProto === 'melsec') {
+                    if (!editingConn.port || editingConn.port === 502) setField('port', 5007);
+                    if (!editingConn.connectionName || editingConn.connectionName === 'PLC Connection 1') setField('connectionName', 'Mitsubishi FX5S');
+                  } else if (nextProto === 's7' && (!editingConn.port || editingConn.port === 502)) {
+                    setField('port', 102);
+                  } else if (nextProto === 'ethernet_ip' && (!editingConn.port || editingConn.port === 502)) {
+                    setField('port', 44818);
+                  } else if (nextProto === 'iec61850' && (!editingConn.port || editingConn.port === 502)) {
+                    setField('port', 102);
+                  } else if (nextProto === 'modbus_tcp' && (!editingConn.port || editingConn.port === 5007 || editingConn.port === 102 || editingConn.port === 44818)) {
+                    setField('port', 502);
                   }
                 }}
               />

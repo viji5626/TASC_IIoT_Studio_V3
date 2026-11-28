@@ -72,7 +72,7 @@ export const MelsecConfigForm: React.FC<MelsecConfigFormProps> = ({ conn, setFie
               onChange={e => setField('melsecSeries', e.target.value as any)}
               className="w-full bg-slate-900 border border-slate-600 text-white text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-rose-500"
             >
-              <option value="iq_f">MELSEC iQ-F Series (FX5U / FX5UJ)</option>
+              <option value="iq_f">MELSEC iQ-F Series (FX5S / FX5U / FX5UJ)</option>
               <option value="iq_r">MELSEC iQ-R Series (R04, R08, R16)</option>
               <option value="q_series">MELSEC-Q Series (Q02, Q06, Q13)</option>
               <option value="l_series">MELSEC-L Series</option>

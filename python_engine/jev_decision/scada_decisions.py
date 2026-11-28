@@ -46,6 +46,12 @@ class ScadaDecisions:
                 "SENSOR_TRANSMITTER_FAILURE",
                 "POWER_SUPPLY_SAG_SURGE",
                 "OPERATOR_MANUAL_VALVE_ERROR",
+                # Non-pump causes (energy, HVAC, controls) so other assets are not forced into pump answers
+                "ELECTRICAL_PHASE_IMBALANCE_OR_LOW_POWER_FACTOR",
+                "HVAC_AIRFLOW_OR_FILTER_BLOCKAGE",
+                "CHILLER_REFRIGERANT_OR_COMPRESSOR_FAULT",
+                "PLC_OR_NETWORK_COMMUNICATION_LOSS",
+                "SETPOINT_OR_CONTROL_LOGIC_ERROR",
                 "NORMAL_TRANSIENT_DYNAMICS"
             ]
         ),
@@ -57,7 +63,10 @@ class ScadaDecisions:
                 "VIBRATION_SPIKE_STAGE",
                 "TEMPERATURE_LIMIT_EXCEEDED",
                 "VALVE_FEEDBACK_FAULT",
-                "FLOW_RATE_ZERO_DROP"
+                "FLOW_RATE_ZERO_DROP",
+                "ENERGY_DEMAND_SPIKE",
+                "AIRFLOW_OR_DIFFERENTIAL_PRESSURE_DROP",
+                "COMMUNICATION_TIMEOUT_BAD_QUALITY"
             ]
         ),
         "severity_badge": DecisionField(
@@ -74,7 +83,10 @@ class ScadaDecisions:
                 "ACTIVATE_COOLING_BOOST",
                 "ISOLATE_FEED_STREAM",
                 "RESET_TRIP_LATCH_AND_MONITOR",
-                "DISPATCH_ELECTRICIAN"
+                "DISPATCH_ELECTRICIAN",
+                "SHED_NON_CRITICAL_LOAD",
+                "CHECK_PLC_AND_NETWORK_LINK",
+                "DISPATCH_HVAC_TECHNICIAN"
             ]
         ),
         "subsystem_target": DecisionField(
@@ -85,7 +97,10 @@ class ScadaDecisions:
                 "ELECTRICAL_MCC_ROOM",
                 "DISTILLATION_COLUMN",
                 "FEEDWATER_STORAGE_TANK",
-                "FIELD_INSTRUMENT_JUNCTION"
+                "FIELD_INSTRUMENT_JUNCTION",
+                "HVAC_AHU_CHILLER_PLANT",
+                "ENERGY_METERING_SUBSTATION",
+                "CONTROL_NETWORK_PLC_PANEL"
             ]
         ),
         "secondary_damage_risk": DecisionField(
@@ -95,6 +110,8 @@ class ScadaDecisions:
                 "STATOR_WINDING_BURNOUT",
                 "PIPE_WATERHAMMER_RUPTURE",
                 "SEAL_OVERHEAT_LEAKAGE",
+                "TRANSFORMER_OR_CABLE_OVERHEATING",
+                "LOSS_OF_MONITORING_VISIBILITY",
                 "NONE_TRANSIENT_SAFE"
             ]
         )

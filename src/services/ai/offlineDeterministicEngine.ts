@@ -18,6 +18,15 @@ export interface DeterministicReportOptions {
   currencySymbol?: string;
 }
 
+function escHtml(s: any): string {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function generateDeterministicReport(options: DeterministicReportOptions): {
   markdownReport: string;
   htmlReport: string;
@@ -88,39 +97,84 @@ export function generateDeterministicReport(options: DeterministicReportOptions)
     md += `2. Routine inspection of lubrication levels and filter differential pressure.\n`;
   }
 
+  const faultRowsHtml = faults.length > 0
+    ? `<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:12px;">
+        <thead><tr style="background:#0f172a;color:#38bdf8;text-align:left;">
+          <th style="padding:8px;">Asset</th><th style="padding:8px;">Fault Rule</th><th style="padding:8px;">Severity</th><th style="padding:8px;">Waste (${escHtml(curr)}/hr)</th><th style="padding:8px;">Recommendation</th>
+        </tr></thead>
+        <tbody>${faults.map(f => `<tr style="border-bottom:1px solid #334155;">
+          <td style="padding:8px;font-weight:bold;">${escHtml(f.assetId)}</td>
+          <td style="padding:8px;">${escHtml(f.ruleName)}</td>
+          <td style="padding:8px;">${escHtml(f.severity)}</td>
+          <td style="padding:8px;">${escHtml(curr)} ${Number(f.costPerHour || 0).toFixed(2)}</td>
+          <td style="padding:8px;">${escHtml(f.recommendation)}</td>
+        </tr>`).join('')}</tbody>
+      </table>`
+    : `<p style="color:#94a3b8;font-size:13px;">All monitored equipment assets are operating within nominal tolerances (0 active FDD faults).</p>`;
+
+  const alarmRowsHtml = alarms.length > 0
+    ? `<table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:12px;">
+        <thead><tr style="background:#0f172a;color:#38bdf8;text-align:left;">
+          <th style="padding:8px;">Time</th><th style="padding:8px;">Tag / Equipment</th><th style="padding:8px;">Severity</th><th style="padding:8px;">Message</th>
+        </tr></thead>
+        <tbody>${alarms.map(a => `<tr style="border-bottom:1px solid #334155;">
+          <td style="padding:8px;">${escHtml(a.timestamp)}</td>
+          <td style="padding:8px;font-family:monospace;">${escHtml(a.tag)}</td>
+          <td style="padding:8px;color:#f87171;">${escHtml(a.severity)}</td>
+          <td style="padding:8px;">${escHtml(a.message)}</td>
+        </tr>`).join('')}</tbody>
+      </table>`
+    : `<p style="color:#94a3b8;font-size:13px;">No active or recent alarm trips recorded.</p>`;
+
+  const telemetryHtml = options.telemetrySummaries && options.telemetrySummaries.length > 0
+    ? `<div style="background:#1e293b;padding:20px;border-radius:8px;border:1px solid #334155;margin-bottom:24px;">
+        <h3 style="margin-top:0;color:#f8fafc;">Live Telemetry Snapshot</h3>
+        <pre style="white-space:pre-wrap;font-size:12px;color:#cbd5e1;font-family:monospace;margin:0;">${escHtml(options.telemetrySummaries.map(t => t.compactMarkdownSummary).join('\n\n'))}</pre>
+      </div>`
+    : '';
+
   // Generate Styled HTML version
   const html = `
-  <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #334155;">
-    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; padding-bottom: 16px; margin-bottom: 20px;">
+  <!DOCTYPE html><html><head><meta charset="utf-8"><title>${escHtml(options.reportTitle)}</title></head>
+  <body style="margin:0;padding:16px;background:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <div style="background:#0f172a;color:#f8fafc;padding:24px;border-radius:12px;border:1px solid #334155;">
+    <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #334155;padding-bottom:16px;margin-bottom:20px;">
       <div>
-        <h1 style="margin: 0; color: #38bdf8; font-size: 24px;">${options.reportTitle}</h1>
-        <p style="margin: 4px 0 0 0; color: #94a3b8; font-size: 12px;">Generated: ${new Date().toLocaleString()} | Engine: <strong>Local Deterministic FDD (Offline Safe)</strong></p>
+        <h1 style="margin:0;color:#38bdf8;font-size:24px;">${escHtml(options.reportTitle)}</h1>
+        <p style="margin:4px 0 0 0;color:#94a3b8;font-size:12px;">Generated: ${escHtml(new Date().toLocaleString())} | Engine: <strong>Local Deterministic FDD (Offline Safe)</strong></p>
       </div>
-      <div style="background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); padding: 8px 16px; border-radius: 8px; font-weight: bold; color: #38bdf8;">
-        ${statusBadge}
-      </div>
-    </div>
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px;">
-      <div style="background: #1e293b; padding: 16px; border-radius: 8px; border: 1px solid #334155;">
-        <div style="font-size: 11px; color: #94a3b8; font-weight: bold;">ACTIVE FAULTS</div>
-        <div style="font-size: 24px; font-weight: bold; color: #f43f5e; margin-top: 4px;">${faults.length}</div>
-      </div>
-      <div style="background: #1e293b; padding: 16px; border-radius: 8px; border: 1px solid #334155;">
-        <div style="font-size: 11px; color: #94a3b8; font-weight: bold;">ENERGY LOSS</div>
-        <div style="font-size: 24px; font-weight: bold; color: #f59e0b; margin-top: 4px;">${totalKwWaste.toFixed(1)} kW</div>
-      </div>
-      <div style="background: #1e293b; padding: 16px; border-radius: 8px; border: 1px solid #334155;">
-        <div style="font-size: 11px; color: #94a3b8; font-weight: bold;">HOURLY FINANCIAL WASTE</div>
-        <div style="font-size: 24px; font-weight: bold; color: #38bdf8; margin-top: 4px;">${curr} ${totalFinancialWastePerHour.toLocaleString()}</div>
+      <div style="background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.3);padding:8px 16px;border-radius:8px;font-weight:bold;color:#38bdf8;">
+        ${escHtml(statusBadge)}
       </div>
     </div>
-    <div style="background: #1e293b; padding: 20px; border-radius: 8px; border: 1px solid #334155; margin-bottom: 24px;">
-      <h3 style="margin-top: 0; color: #f8fafc;">Diagnostic & Telemetry Findings</h3>
-      <p style="color: #cbd5e1; font-size: 14px; line-height: 1.6;">
-        ${faults.length > 0 ? `Identified ${faults.length} equipment operational anomalies requiring technician intervention.` : 'Plant equipment operating within designated parameters.'}
-      </p>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:24px;">
+      <div style="background:#1e293b;padding:16px;border-radius:8px;border:1px solid #334155;">
+        <div style="font-size:11px;color:#94a3b8;font-weight:bold;">ACTIVE FAULTS</div>
+        <div style="font-size:24px;font-weight:bold;color:#f43f5e;margin-top:4px;">${faults.length}</div>
+      </div>
+      <div style="background:#1e293b;padding:16px;border-radius:8px;border:1px solid #334155;">
+        <div style="font-size:11px;color:#94a3b8;font-weight:bold;">ALARM EVENTS</div>
+        <div style="font-size:24px;font-weight:bold;color:#fbbf24;margin-top:4px;">${alarms.length}</div>
+      </div>
+      <div style="background:#1e293b;padding:16px;border-radius:8px;border:1px solid #334155;">
+        <div style="font-size:11px;color:#94a3b8;font-weight:bold;">ENERGY LOSS</div>
+        <div style="font-size:24px;font-weight:bold;color:#f59e0b;margin-top:4px;">${totalKwWaste.toFixed(1)} kW</div>
+      </div>
+      <div style="background:#1e293b;padding:16px;border-radius:8px;border:1px solid #334155;">
+        <div style="font-size:11px;color:#94a3b8;font-weight:bold;">HOURLY FINANCIAL WASTE</div>
+        <div style="font-size:24px;font-weight:bold;color:#38bdf8;margin-top:4px;">${escHtml(curr)} ${totalFinancialWastePerHour.toLocaleString()}</div>
+      </div>
     </div>
-  </div>`;
+    <div style="background:#1e293b;padding:20px;border-radius:8px;border:1px solid #334155;margin-bottom:24px;">
+      <h3 style="margin-top:0;color:#f8fafc;">Condition-Based Maintenance (CBM) Findings</h3>
+      ${faultRowsHtml}
+    </div>
+    <div style="background:#1e293b;padding:20px;border-radius:8px;border:1px solid #334155;margin-bottom:24px;">
+      <h3 style="margin-top:0;color:#f8fafc;">Alarm Trip Log</h3>
+      ${alarmRowsHtml}
+    </div>
+    ${telemetryHtml}
+  </div></body></html>`;
 
   return {
     markdownReport: md,

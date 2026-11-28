@@ -12,6 +12,7 @@
  */
 
 import { DriverTagDataType } from '../../types';
+import { parsePlcBool } from '../../utils/plcValueParser';
 
 export class MelsecCodec {
   /**
@@ -24,7 +25,8 @@ export class MelsecCodec {
       return (buffer[0] & 0x01) !== 0 || buffer[0] > 0;
     }
 
-    switch (dataType) {
+    const type = String(dataType || 'int16').toLowerCase();
+    switch (type) {
       case 'boolean': {
         const word = buffer.readUInt16LE(0);
         const bit = (bitIndex >= 0 && bitIndex <= 15) ? bitIndex : 0;
@@ -65,13 +67,14 @@ export class MelsecCodec {
   public static encodeValue(value: any, dataType: DriverTagDataType, bitIndex: number = 0, isBitDevice: boolean = false, existingWord: number = 0): Buffer {
     if (isBitDevice) {
       const buf = Buffer.alloc(1);
-      buf[0] = (Boolean(value) || value === 1 || value === '1') ? 0x01 : 0x00;
+      buf[0] = parsePlcBool(value) ? 0x01 : 0x00;
       return buf;
     }
 
-    switch (dataType) {
+    const type = String(dataType || 'int16').toLowerCase();
+    switch (type) {
       case 'boolean': {
-        const boolVal = Boolean(value);
+        const boolVal = parsePlcBool(value);
         const bit = (bitIndex >= 0 && bitIndex <= 15) ? bitIndex : 0;
         let w = existingWord;
         if (boolVal) {
@@ -128,7 +131,8 @@ export class MelsecCodec {
    */
   public static getWordPoints(dataType: DriverTagDataType, isBitDevice: boolean = false): number {
     if (isBitDevice) return 1;
-    switch (dataType) {
+    const type = String(dataType || 'int16').toLowerCase();
+    switch (type) {
       case 'boolean':
       case 'int16':
       case 'uint16': return 1;

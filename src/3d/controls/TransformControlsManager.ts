@@ -10,6 +10,7 @@ export class TransformControlsManager {
   private attachedObject: THREE.Object3D | null = null;
   private onDraggingChangeCallbacks: Set<(isDragging: boolean) => void> = new Set();
   private onTransformChangeCallbacks: Set<(transform: ObjectTransformData) => void> = new Set();
+  private onTransformEndCallbacks: Set<(transform: ObjectTransformData) => void> = new Set();
 
   private mode: TransformMode = 'translate';
   private space: CoordinateSpace = 'world';
@@ -40,6 +41,7 @@ export class TransformControlsManager {
       if (!isDragging && this.attachedObject) {
         const transform = this.getCurrentTransform();
         this.onTransformChangeCallbacks.forEach(cb => cb(transform));
+        this.onTransformEndCallbacks.forEach(cb => cb(transform));
       }
     });
 
@@ -203,6 +205,15 @@ export class TransformControlsManager {
   public onTransformChange(callback: (transform: ObjectTransformData) => void): () => void {
     this.onTransformChangeCallbacks.add(callback);
     return () => this.onTransformChangeCallbacks.delete(callback);
+  }
+
+  public onTransformEnd(callback: (transform: ObjectTransformData) => void): () => void {
+    this.onTransformEndCallbacks.add(callback);
+    return () => this.onTransformEndCallbacks.delete(callback);
+  }
+
+  public getGizmoRoot(): THREE.Object3D {
+    return this.controls.getHelper();
   }
 
   public dispose(): void {

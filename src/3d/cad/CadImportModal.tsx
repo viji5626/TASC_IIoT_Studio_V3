@@ -2,13 +2,23 @@ import React, { useState, useRef, useEffect } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { CadImporter, CadImportResult } from './CadImporter';
+import { CadStorage } from './CadStorage';
 import { MaterialManager } from '../core/MaterialManager';
+
+export interface CadPlaceMetadata {
+  name: string;
+  assetId: string;
+  assetType: CadImportResult['format'];
+  assetUri: string;
+  scale: number;
+  materialPreset?: string;
+}
 
 interface CadImportModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onPlaceOnCanvas: (importedGroup: THREE.Group, metadata: { name: string; assetId: string; scale: number }) => void;
-  onSaveToLibrary?: (importedGroup: THREE.Group, metadata: { name: string; assetId: string; scale: number }) => void;
+  onPlaceOnCanvas: (importedGroup: THREE.Group, metadata: CadPlaceMetadata) => void;
+  onSaveToLibrary?: (importedGroup: THREE.Group, metadata: CadPlaceMetadata) => void;
   materialManager: MaterialManager;
 }
 
@@ -99,7 +109,15 @@ export const CadImportModal: React.FC<CadImportModalProps> = ({
 
     return () => {
       cancelAnimationFrame(animFrameRef.current);
+      controls.dispose();
+      scene.traverse(obj => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry?.dispose();
+        }
+      });
+      grid.dispose();
       renderer.dispose();
+      renderer.forceContextLoss();
       if (previewContainerRef.current) previewContainerRef.current.innerHTML = '';
     };
   }, [isOpen]);
@@ -108,37 +126,42 @@ export const CadImportModal: React.FC<CadImportModalProps> = ({
   useEffect(() => {
     if (!previewSceneRef.current || !importResult) return;
 
-    // Remove old preview group
+    // Remove & clean old preview group
     if (previewObjGroupRef.current) {
       previewSceneRef.current.remove(previewObjGroupRef.current);
+      previewObjGroupRef.current = null;
     }
 
-    const cloned = importResult.group.clone(true);
-    previewObjGroupRef.current = cloned;
+    const activeScale = scaleMode === 'mm'
+      ? 0.001
+      : scaleMode === 'inches'
+      ? 0.0254
+      : scaleMode === '1to1'
+      ? 1.0
+      : scaleMode === 'custom'
+      ? customScale
+      : importResult.suggestedScale;
 
-    // Apply scaling
-    let activeScale = importResult.suggestedScale;
-    if (scaleMode === 'mm') activeScale = 0.001;
-    else if (scaleMode === 'inches') activeScale = 0.0254;
-    else if (scaleMode === '1to1') activeScale = 1.0;
-    else if (scaleMode === 'custom') activeScale = customScale;
-
-    cloned.scale.set(activeScale, activeScale, activeScale);
-    cloned.rotation.set(
+    const previewWrapper = new THREE.Group();
+    const orientedInner = importResult.group.clone(true);
+    orientedInner.rotation.set(
       THREE.MathUtils.degToRad(rotX),
       THREE.MathUtils.degToRad(rotY),
       THREE.MathUtils.degToRad(rotZ)
     );
+    previewWrapper.add(orientedInner);
+    CadImporter.regroundGroup(previewWrapper);
+    previewWrapper.scale.set(activeScale, activeScale, activeScale);
 
-    // Apply material preset if selected
     if (selectedMaterial !== 'original') {
-      importerRef.current.applyMaterialPreset(cloned, selectedMaterial);
+      importerRef.current.applyMaterialPreset(previewWrapper, selectedMaterial);
     }
 
-    previewSceneRef.current.add(cloned);
+    previewObjGroupRef.current = previewWrapper;
+    previewSceneRef.current.add(previewWrapper);
 
     // Frame camera on imported object
-    const box = new THREE.Box3().setFromObject(cloned);
+    const box = new THREE.Box3().setFromObject(previewWrapper);
     const center = new THREE.Vector3();
     const size = new THREE.Vector3();
     box.getCenter(center);
@@ -155,6 +178,10 @@ export const CadImportModal: React.FC<CadImportModalProps> = ({
   // Handle CAD File Parsing
   const handleProcessFile = async (file: File) => {
     setErrorMsg(null);
+    setRotX(0);
+    setRotY(0);
+    setRotZ(0);
+    setSelectedMaterial('original');
     setLoading(true);
     try {
       const result = await importerRef.current.loadCadFile(file);
@@ -182,38 +209,67 @@ export const CadImportModal: React.FC<CadImportModalProps> = ({
     if (e.target.files && e.target.files.length > 0) {
       handleProcessFile(e.target.files[0]);
     }
+    e.target.value = '';
   };
 
-  // Place on canvas handler
-  const handleConfirmPlace = () => {
-    if (!importResult) return;
+  const buildOrientedAndPersistedModel = async (): Promise<{ group: THREE.Group; metadata: CadPlaceMetadata } | null> => {
+    if (!importResult) return null;
 
-    let activeScale = importResult.suggestedScale;
-    if (scaleMode === 'mm') activeScale = 0.001;
-    else if (scaleMode === 'inches') activeScale = 0.0254;
-    else if (scaleMode === '1to1') activeScale = 1.0;
-    else if (scaleMode === 'custom') activeScale = customScale;
+    const activeScale = scaleMode === 'mm'
+      ? 0.001
+      : scaleMode === 'inches'
+      ? 0.0254
+      : scaleMode === '1to1'
+      ? 1.0
+      : scaleMode === 'custom'
+      ? customScale
+      : importResult.suggestedScale;
 
-    const finalGroup = importResult.group.clone(true);
-    finalGroup.scale.set(activeScale, activeScale, activeScale);
-    finalGroup.rotation.set(
+    // Bake orientation & reground Y=0 cleanly inside wrapper group so gizmo & reload match
+    const finalGroup = new THREE.Group();
+    const orientedInner = importResult.group.clone(true);
+    orientedInner.rotation.set(
       THREE.MathUtils.degToRad(rotX),
       THREE.MathUtils.degToRad(rotY),
       THREE.MathUtils.degToRad(rotZ)
     );
+    finalGroup.add(orientedInner);
+    CadImporter.regroundGroup(finalGroup);
 
     if (selectedMaterial !== 'original') {
       importerRef.current.applyMaterialPreset(finalGroup, selectedMaterial);
     }
 
-    const cleanAssetId = `cad.${importResult.format}.${equipmentName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
+    const baseSlug = (equipmentName || 'cad_model').toLowerCase().replace(/[^a-z0-9]/g, '_');
+    const uniqueSuffix = Date.now().toString(36);
+    const cleanAssetId = `cad.${importResult.format}.${baseSlug}_${uniqueSuffix}`;
+    const cadStorageKey = `${baseSlug}_${uniqueSuffix}`;
 
-    onPlaceOnCanvas(finalGroup, {
+    await CadStorage.saveModel(cadStorageKey, finalGroup, {
       name: equipmentName || importResult.fileName,
-      assetId: cleanAssetId,
-      scale: activeScale
+      format: importResult.format
     });
 
+    finalGroup.scale.set(activeScale, activeScale, activeScale);
+
+    return {
+      group: finalGroup,
+      metadata: {
+        name: equipmentName || importResult.fileName,
+        assetId: cleanAssetId,
+        assetType: importResult.format,
+        assetUri: `idb://cad/${cadStorageKey}`,
+        scale: activeScale,
+        materialPreset: selectedMaterial !== 'original' ? selectedMaterial : undefined
+      }
+    };
+  };
+
+  // Place on canvas handler
+  const handleConfirmPlace = async () => {
+    const built = await buildOrientedAndPersistedModel();
+    if (!built) return;
+    onPlaceOnCanvas(built.group, built.metadata);
     onClose();
   };
 
@@ -421,6 +477,18 @@ export const CadImportModal: React.FC<CadImportModalProps> = ({
                   <span className="block font-bold">1:1 Native Scale</span>
                   <span className="text-[10px] text-slate-400">Unmodified model scale</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setScaleMode('custom')}
+                  className={`col-span-2 px-2.5 py-1 rounded-lg text-xs font-medium border text-left transition-all ${
+                    scaleMode === 'custom'
+                      ? 'bg-violet-600/30 border-violet-500 text-violet-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span className="font-bold">Custom Multiplier</span>
+                </button>
               </div>
 
               {scaleMode === 'custom' && (
@@ -516,6 +584,25 @@ export const CadImportModal: React.FC<CadImportModalProps> = ({
             >
               Cancel
             </button>
+            {onSaveToLibrary && (
+              <button
+                type="button"
+                disabled={!importResult}
+                onClick={async () => {
+                  const built = await buildOrientedAndPersistedModel();
+                  if (!built) return;
+                  onSaveToLibrary(built.group, built.metadata);
+                }}
+                className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-2 transition-all border ${
+                  importResult
+                    ? 'bg-indigo-700/80 hover:bg-indigo-600 text-white border-indigo-500/40 cursor-pointer'
+                    : 'bg-slate-800 text-slate-600 border-slate-700 cursor-not-allowed'
+                }`}
+              >
+                <i className="fas fa-layer-group"></i>
+                <span>Save to Library</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={!importResult}

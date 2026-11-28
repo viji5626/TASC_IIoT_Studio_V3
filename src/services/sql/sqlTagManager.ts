@@ -262,8 +262,19 @@ export class SqlTagManager {
         params.set('filters', JSON.stringify(group.filters));
       }
 
-      const res = await fetch(`${this.baseQueryEndpoint}?${params.toString()}`, {
-        headers: { Accept: 'application/json' },
+      const res = await fetch(this.baseQueryEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json'
+        },
+        body: JSON.stringify({
+          table: group.table,
+          schema: group.schema,
+          limit: 100,
+          page: 1,
+          ...(group.filters && group.filters.length > 0 ? { filters: group.filters } : {})
+        }),
       });
 
       if (!res.ok) {
@@ -392,7 +403,7 @@ export class SqlTagManager {
         body: JSON.stringify({
           type: 'query',
           sql: updateSql,
-          params,
+          parameters: params,
         }),
       });
 

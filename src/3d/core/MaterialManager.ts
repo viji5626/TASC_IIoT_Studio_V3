@@ -28,6 +28,12 @@ export const INDUSTRIAL_MATERIAL_PRESETS: Record<string, MaterialPresetDef> = {
     roughness: 0.4,
     metalness: 0.1
   },
+  hazard_yellow: {
+    name: 'Hazard Warning Yellow',
+    color: '#facc15',
+    roughness: 0.35,
+    metalness: 0.15
+  },
   hazard_orange: {
     name: 'Industrial Safety Orange',
     color: '#f97316',
@@ -111,6 +117,14 @@ export const INDUSTRIAL_MATERIAL_PRESETS: Record<string, MaterialPresetDef> = {
     metalness: 0.1,
     transparent: true,
     opacity: 0.35
+  },
+  acrylic_glass: {
+    name: 'Acrylic Sight Glass',
+    color: '#e2e8f0',
+    roughness: 0.05,
+    metalness: 0.05,
+    transparent: true,
+    opacity: 0.45
   }
 };
 
@@ -127,7 +141,11 @@ export class MaterialManager {
     }
 
     const preset = INDUSTRIAL_MATERIAL_PRESETS[presetKey] || INDUSTRIAL_MATERIAL_PRESETS['painted_steel_blue'];
-    const mat = new THREE.MeshStandardMaterial({
+    const clearcoat = customOverrides?.clearcoat !== undefined ? customOverrides.clearcoat : preset.clearcoat;
+    const clearcoatRoughness =
+      customOverrides?.clearcoatRoughness !== undefined ? customOverrides.clearcoatRoughness : preset.clearcoatRoughness;
+
+    const baseParams: THREE.MeshStandardMaterialParameters = {
       color: new THREE.Color(customOverrides?.color || preset.color),
       roughness: customOverrides?.roughness !== undefined ? customOverrides.roughness : preset.roughness,
       metalness: customOverrides?.metalness !== undefined ? customOverrides.metalness : preset.metalness,
@@ -135,10 +153,25 @@ export class MaterialManager {
       opacity: customOverrides?.opacity !== undefined ? customOverrides.opacity : (preset.opacity !== undefined ? preset.opacity : 1.0),
       emissive: new THREE.Color(customOverrides?.emissive || preset.emissive || 0x000000),
       emissiveIntensity: customOverrides?.emissiveIntensity !== undefined ? customOverrides.emissiveIntensity : (preset.emissiveIntensity || 0.0)
-    });
+    };
+
+    const mat: THREE.MeshStandardMaterial = clearcoat !== undefined && clearcoat > 0
+      ? new THREE.MeshPhysicalMaterial({
+          ...baseParams,
+          clearcoat,
+          clearcoatRoughness: clearcoatRoughness ?? 0.1
+        })
+      : new THREE.MeshStandardMaterial(baseParams);
 
     this.materialCache.set(key, mat);
     return mat;
+  }
+
+  public isCachedMaterial(mat: THREE.Material): boolean {
+    for (const cached of this.materialCache.values()) {
+      if (cached === mat) return true;
+    }
+    return false;
   }
 
   /**

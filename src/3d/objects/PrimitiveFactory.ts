@@ -246,6 +246,81 @@ export class PrimitiveFactory {
     return group;
   }
 
+  /**
+   * Creates a Vertical Turbine Sump Pump with discharge head, vertical TEFC motor, column shaft, and bowl assembly.
+   */
+  public createVerticalTurbinePump(): THREE.Group {
+    const group = new THREE.Group();
+    group.name = 'Vertical_Turbine_Pump';
+    group.userData = { isEquipmentRoot: true, assetId: 'pumps.vertical.turbine_sump' };
+
+    const steelMat = this.materialManager.getMaterial('painted_steel_blue');
+    const castIronMat = this.materialManager.getMaterial('cast_iron');
+    const stainlessMat = this.materialManager.getMaterial('stainless_steel');
+    const skidMat = this.materialManager.getMaterial('dark_slate_skid');
+    const brassMat = this.materialManager.getMaterial('brass_bronze');
+
+    // Mounting Soleplate (Floor Level)
+    const soleplate = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 1.1), skidMat);
+    soleplate.position.set(0, 0.04, 0);
+    soleplate.receiveShadow = true;
+    group.add(soleplate);
+
+    // Lower Column Pipe & Strainer Bowl (extending into sump / visible base)
+    const columnPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.9, 24), castIronMat);
+    columnPipe.position.set(0, 0.53, 0);
+    columnPipe.castShadow = true;
+    group.add(columnPipe);
+
+    // Discharge Elbow Head
+    const headBase = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.32, 0.45, 24), steelMat);
+    headBase.position.set(0, 1.15, 0);
+    headBase.castShadow = true;
+    group.add(headBase);
+
+    const sideDischarge = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.55, 20), castIronMat);
+    sideDischarge.rotation.z = Math.PI / 2;
+    sideDischarge.position.set(0.35, 1.15, 0);
+    group.add(sideDischarge);
+
+    // Exposed Rotating Vertical Drive Shaft & Impeller Indicator
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.55, 16), stainlessMat);
+    shaft.name = 'Vertical_Shaft';
+    shaft.userData = { subPartId: 'shaft', isRotatingSubpart: true, defaultAxis: 'y' };
+    shaft.position.set(0, 1.65, 0);
+    group.add(shaft);
+
+    const impellerGroup = new THREE.Group();
+    impellerGroup.name = 'Impeller_Rotor';
+    impellerGroup.userData = { subPartId: 'impeller', isRotatingSubpart: true, defaultAxis: 'y' };
+    impellerGroup.position.set(0, 0.98, 0);
+    for (let v = 0; v < 4; v++) {
+      const vane = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.08, 0.05), brassMat);
+      vane.rotation.y = (v * Math.PI) / 4;
+      impellerGroup.add(vane);
+    }
+    group.add(impellerGroup);
+
+    // Vertical Top Motor Casing & Top Cooling Fan
+    const motorBody = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.72, 24), steelMat);
+    motorBody.position.set(0, 2.25, 0);
+    motorBody.castShadow = true;
+    group.add(motorBody);
+
+    const fanGroup = new THREE.Group();
+    fanGroup.name = 'Motor_Fan';
+    fanGroup.userData = { subPartId: 'cooling_fan', isRotatingSubpart: true, defaultAxis: 'y' };
+    fanGroup.position.set(0, 2.66, 0);
+    for (let b = 0; b < 6; b++) {
+      const blade = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.03, 0.08), brassMat);
+      blade.rotation.y = (b * Math.PI) / 3;
+      fanGroup.add(blade);
+    }
+    group.add(fanGroup);
+
+    return group;
+  }
+
   // =========================================================================
   // 2. MOTORS & MECHANICAL DRIVES
   // =========================================================================
@@ -492,7 +567,7 @@ export class PrimitiveFactory {
     const fluidGeo = new THREE.CylinderGeometry(radius - 0.02, radius - 0.02, height, 32);
     const fluidMesh = new THREE.Mesh(fluidGeo, fluidMat);
     fluidMesh.name = 'Fluid_Level';
-    fluidMesh.userData = { subPartId: 'liquid', initialHeight: height };
+    fluidMesh.userData = { subPartId: 'liquid', initialHeight: height, baseBottomY: 0.4 };
     fluidMesh.position.set(0, height / 2 + 0.4, 0);
     fluidMesh.scale.set(1, 0.5, 1);
     group.add(fluidMesh);
@@ -545,14 +620,18 @@ export class PrimitiveFactory {
     nozzle.position.set(0, 1.2 + radius + 0.15, 0);
     group.add(nozzle);
 
-    // Dynamic Liquid Level
-    const fluidMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius - 0.03, radius - 0.03, length - 0.1, 24), fluidMat);
-    fluidMesh.name = 'Fluid_Level';
-    fluidMesh.userData = { subPartId: 'liquid' };
+    // Dynamic Liquid Level inside unrotated wrapper so scale.y always grows bottom-to-top
+    const fluidHeight = (radius - 0.04) * 2;
+    const fluidGroup = new THREE.Group();
+    fluidGroup.name = 'Fluid_Level';
+    fluidGroup.userData = { subPartId: 'liquid', initialHeight: fluidHeight, baseBottomY: 1.2 - radius + 0.04 };
+    fluidGroup.position.set(0, 1.2 - radius + 0.04 + (fluidHeight * 0.6) / 2, 0);
+    fluidGroup.scale.set(1, 0.6, 1);
+
+    const fluidMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius - 0.04, radius - 0.04, length - 0.1, 24), fluidMat);
     fluidMesh.rotation.z = Math.PI / 2;
-    fluidMesh.position.set(0, 1.2, 0);
-    fluidMesh.scale.set(1, 0.6, 1);
-    group.add(fluidMesh);
+    fluidGroup.add(fluidMesh);
+    group.add(fluidGroup);
 
     return group;
   }
@@ -568,6 +647,7 @@ export class PrimitiveFactory {
     const steelMat = this.materialManager.getMaterial('galvanized_zinc');
     const legMat = this.materialManager.getMaterial('carbon_steel');
     const safetyYellow = this.materialManager.getMaterial('safety_yellow');
+    const fillMat = this.materialManager.getMaterial('fluid_oil_amber');
 
     const radius = 1.3;
     const bodyHeight = 2.8;
@@ -587,6 +667,16 @@ export class PrimitiveFactory {
     const cone = new THREE.Mesh(new THREE.CylinderGeometry(radius, 0.25, coneHeight, 32), steelMat);
     cone.position.set(0, 1.5 + coneHeight / 2, 0);
     group.add(cone);
+
+    // Internal Material Level Column (Targetable via 'level' or 'liquid')
+    const levelHeight = bodyHeight * 0.85;
+    const baseBottomY = 1.5 + coneHeight;
+    const fluidMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius - 0.05, radius - 0.05, levelHeight, 24), fillMat);
+    fluidMesh.name = 'Fluid_Level';
+    fluidMesh.userData = { subPartId: 'level', subPartAliases: ['liquid'], initialHeight: levelHeight, baseBottomY };
+    fluidMesh.position.set(0, baseBottomY + (levelHeight * 0.5) / 2, 0);
+    fluidMesh.scale.set(1, 0.5, 1);
+    group.add(fluidMesh);
 
     // Bottom Rotary Valve / Chute
     const chute = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.4, 20), legMat);
@@ -676,10 +766,11 @@ export class PrimitiveFactory {
     }
 
     // Dynamic Liquid inside
-    const fluidMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius - 0.02, radius - 0.02, bodyHeight - 0.2, 24), fluidMat);
+    const liquidHeight = bodyHeight - 0.2;
+    const fluidMesh = new THREE.Mesh(new THREE.CylinderGeometry(radius - 0.02, radius - 0.02, liquidHeight, 24), fluidMat);
     fluidMesh.name = 'Fluid_Level';
-    fluidMesh.userData = { subPartId: 'liquid' };
-    fluidMesh.position.set(0, bodyHeight / 2 + 0.5, 0);
+    fluidMesh.userData = { subPartId: 'liquid', initialHeight: liquidHeight, baseBottomY: 0.6 };
+    fluidMesh.position.set(0, 0.6 + (liquidHeight * 0.7) / 2, 0);
     fluidMesh.scale.set(1, 0.7, 1);
     group.add(fluidMesh);
 
@@ -872,12 +963,21 @@ export class PrimitiveFactory {
     posBox.position.set(0.22, centerY + 0.60, 0);
     group.add(posBox);
 
-    // Linear Moving Stem Indicator
+    // Linear Moving Stem & Plug Assembly
+    const stemGroup = new THREE.Group();
+    stemGroup.name = 'Valve_Stem';
+    stemGroup.userData = { subPartId: 'valve_stem', subPartAliases: ['plug'], defaultAxis: 'y' };
+    stemGroup.position.set(0, centerY + 0.45, 0);
+
     const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.4, 12), stainlessMat);
-    stem.name = 'Valve_Stem';
-    stem.userData = { subPartId: 'valve_stem' };
-    stem.position.set(0, centerY + 0.45, 0);
-    group.add(stem);
+    stemGroup.add(stem);
+
+    const plugCone = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.12, 16), stainlessMat);
+    plugCone.rotation.x = Math.PI;
+    plugCone.position.set(0, -0.26, 0);
+    stemGroup.add(plugCone);
+
+    group.add(stemGroup);
 
     return group;
   }
@@ -931,14 +1031,17 @@ export class PrimitiveFactory {
     actBody.castShadow = true;
     group.add(actBody);
 
-    // Actuator Position Dome Indicator (Rotatable)
+    // Actuator Position Dome Indicator & Ball Core (Rotatable)
     const indGroup = new THREE.Group();
     indGroup.name = 'Valve_Indicator';
-    indGroup.userData = { subPartId: 'indicator' };
+    indGroup.userData = { subPartId: 'indicator', subPartAliases: ['ball_core'], defaultAxis: 'y' };
     indGroup.position.set(0, centerY + 0.95, 0);
 
     const indDome = new THREE.Mesh(new THREE.SphereGeometry(0.10, 16, 12), yellowMat);
     indGroup.add(indDome);
+    const indBar = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.04, 0.06), yellowMat);
+    indBar.position.set(0, 0.06, 0);
+    indGroup.add(indBar);
     group.add(indGroup);
 
     return group;
@@ -982,7 +1085,7 @@ export class PrimitiveFactory {
     // 2. Rotating Impeller Blades Group (Targetable for SCADA Spin Animation)
     const rotorGroup = new THREE.Group();
     rotorGroup.name = 'Fan_Blades';
-    rotorGroup.userData = { subPartId: 'impeller' };
+    rotorGroup.userData = { subPartId: 'impeller', subPartAliases: ['shaft'], isRotatingSubpart: true, defaultAxis: 'x' };
     rotorGroup.position.set(0, 0.8, 0);
 
     const hubGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.22, 20);
@@ -1390,7 +1493,18 @@ export class PrimitiveFactory {
     const shell = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, length, 32), shellMat);
     shell.rotation.z = Math.PI / 2;
     shell.position.set(0, 0.9, 0);
+    shell.userData = { subPartId: 'fluid_shell' };
     group.add(shell);
+
+    // Internal Tube Bundle (for fluid_tubes status/color telemetry)
+    const tubes = new THREE.Mesh(
+      new THREE.CylinderGeometry(radius * 0.55, radius * 0.55, length - 0.1, 20),
+      this.materialManager.getMaterial('copper_polished')
+    );
+    tubes.rotation.z = Math.PI / 2;
+    tubes.position.set(0, 0.9, 0);
+    tubes.userData = { subPartId: 'fluid_tubes' };
+    group.add(tubes);
 
     // Channel End Heads (Bonnet Caps)
     for (const hx of [-length / 2 - 0.25, length / 2 + 0.25]) {
@@ -1546,20 +1660,21 @@ export class PrimitiveFactory {
     const depth = 3.0;   // Z-axis
     const height = 2.4;  // Y-axis to roof deck
 
-    // Materials
-    const casingMat = new THREE.MeshStandardMaterial({ color: 0xeae7dc, roughness: 0.45, metalness: 0.15 });
-    const basinMat = new THREE.MeshStandardMaterial({ color: 0xdedad0, roughness: 0.6, metalness: 0.2 });
-    const louverMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.5 });
-    const framingMat = new THREE.MeshStandardMaterial({ color: 0xd6d2c4, roughness: 0.5, metalness: 0.2 });
-    const steelRailingMat = new THREE.MeshStandardMaterial({ color: 0x262e38, roughness: 0.6, metalness: 0.7 });
-    const pipeMat = new THREE.MeshStandardMaterial({ color: 0xa0aec0, roughness: 0.35, metalness: 0.75 });
-    const fanBladeMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.3 });
-    const fanHubMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.2, metalness: 0.85 });
-    const guardWireMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.4, metalness: 0.8 });
+    // Cached Materials via MaterialManager (avoids per-instance GPU shader leaks)
+    const casingMat = this.materialManager.getMaterial('dual_ct_casing', { color: 0xeae7dc, roughness: 0.45, metalness: 0.15 });
+    const basinMat = this.materialManager.getMaterial('dual_ct_basin', { color: 0xdedad0, roughness: 0.6, metalness: 0.2 });
+    const louverMat = this.materialManager.getMaterial('dual_ct_louver', { color: 0x334155, roughness: 0.5, metalness: 0.5 });
+    const framingMat = this.materialManager.getMaterial('dual_ct_framing', { color: 0xd6d2c4, roughness: 0.5, metalness: 0.2 });
+    const steelRailingMat = this.materialManager.getMaterial('dual_ct_railing', { color: 0x262e38, roughness: 0.6, metalness: 0.7 });
+    const pipeMat = this.materialManager.getMaterial('dual_ct_pipe', { color: 0xa0aec0, roughness: 0.35, metalness: 0.75 });
+    const fanBladeMat = this.materialManager.getMaterial('dual_ct_blade', { color: 0x1e293b, roughness: 0.35, metalness: 0.3 });
+    const fanHubMat = this.materialManager.getMaterial('dual_ct_hub', { color: 0xe2e8f0, roughness: 0.2, metalness: 0.85 });
+    const guardWireMat = this.materialManager.getMaterial('dual_ct_guard', { color: 0x475569, roughness: 0.4, metalness: 0.8 });
 
     // 1. LOWER COLD WATER BASIN & FOUNDATION PLINTH
     const basinBase = new THREE.Mesh(new THREE.BoxGeometry(width + 0.24, 0.18, depth + 0.24), basinMat);
     basinBase.position.set(0, 0.09, 0);
+    basinBase.userData = { subPartId: 'water_basin' };
     basinBase.castShadow = true;
     basinBase.receiveShadow = true;
     group.add(basinBase);
@@ -1576,12 +1691,17 @@ export class PrimitiveFactory {
     casingBody.receiveShadow = true;
     group.add(casingBody);
 
-    // 3. FRONT & REAR AIR INTAKE LOUVER BANKS (4 bays per face)
+    // 3. FRONT & REAR AIR INTAKE LOUVER BANKS (Instanced slats: 2 draw calls instead of 144)
     const bayCount = 4;
     const bayWidth = (width - 0.3) / bayCount;
     const louverHeight = height - 0.6;
     const slatCount = 18;
     const slatSpacing = louverHeight / slatCount;
+
+    const totalSlats = 2 * bayCount * slatCount;
+    const slatInstanced = new THREE.InstancedMesh(new THREE.BoxGeometry(bayWidth - 0.04, 0.045, 0.01), louverMat, totalSlats);
+    const dummy = new THREE.Object3D();
+    let slatIdx = 0;
 
     for (const zSide of [depth / 2 + 0.015, -depth / 2 - 0.015]) {
       // Outer Perimeter Frame around Louver Wall
@@ -1607,16 +1727,18 @@ export class PrimitiveFactory {
           group.add(mullionR);
         }
 
-        // Louver Slats inside this bay (pitched at 20 degrees)
+        // Louver Slats inside this bay (pitched at 25 degrees)
         for (let s = 0; s < slatCount; s++) {
           const slatY = 0.38 + s * slatSpacing;
-          const slat = new THREE.Mesh(new THREE.BoxGeometry(bayWidth - 0.04, 0.045, 0.01), louverMat);
-          slat.rotation.x = THREE.MathUtils.degToRad(zSide > 0 ? 25 : -25);
-          slat.position.set(bayCenterX, slatY, zSide);
-          group.add(slat);
+          dummy.position.set(bayCenterX, slatY, zSide);
+          dummy.rotation.set(THREE.MathUtils.degToRad(zSide > 0 ? 25 : -25), 0, 0);
+          dummy.updateMatrix();
+          slatInstanced.setMatrixAt(slatIdx++, dummy.matrix);
         }
       }
     }
+    slatInstanced.instanceMatrix.needsUpdate = true;
+    group.add(slatInstanced);
 
     // 4. LEFT & RIGHT END FACES (Solid Casing with Vertical Structural Battens / Pilasters)
     for (const xSide of [-width / 2 - 0.015, width / 2 + 0.015]) {
@@ -1734,6 +1856,7 @@ export class PrimitiveFactory {
       rotor.name = fp.name;
       rotor.userData = {
         subPartId: 'fans',
+        subPartAliases: [fp.id, 'cooling_fan', 'fan_blades'],
         fanIndex: fp.id,
         isRotatingSubpart: true,
         isRotatingFan: true,
@@ -1908,10 +2031,13 @@ export class PrimitiveFactory {
 
     // Top & Bottom Belt Loops
     const topBelt = new THREE.Mesh(new THREE.BoxGeometry(length - 0.4, 0.04, width - 0.1), beltMat);
+    topBelt.name = 'Conveyor_Belt';
+    topBelt.userData = { subPartId: 'belt' };
     topBelt.position.set(0, 0.88, 0);
     group.add(topBelt);
 
     const btmBelt = new THREE.Mesh(new THREE.BoxGeometry(length - 0.4, 0.04, width - 0.1), beltMat);
+    btmBelt.userData = { subPartId: 'belt' };
     btmBelt.position.set(0, 0.52, 0);
     group.add(btmBelt);
 
@@ -1928,64 +2054,75 @@ export class PrimitiveFactory {
   public createPrimitive(assetId: string): THREE.Group {
     const id = assetId.toLowerCase();
 
+    let result: THREE.Group;
+
     // Piping & Pipe Fittings
-    if (id.includes('pipes.straight') || id === 'pipe_straight' || (id.includes('pipe') && id.includes('straight'))) return this.createStraightPipe();
-    if (id.includes('pipes.elbow_90') || (id.includes('pipe') && (id.includes('90') || id.includes('bend')))) return this.create90PipeElbow();
-    if (id.includes('pipes.elbow_45') || (id.includes('pipe') && id.includes('45'))) return this.create45PipeElbow();
-    if (id.includes('pipes.tee') || (id.includes('pipe') && id.includes('tee'))) return this.createPipeTee();
-    if (id.includes('pipes.cross') || (id.includes('pipe') && id.includes('cross'))) return this.createPipeCross();
-    if (id.includes('pipes.reducer') || (id.includes('pipe') && id.includes('reducer'))) return this.createPipeReducer();
-    if (id.includes('pipes.flange') || (id.includes('flange') && id.includes('joint'))) return this.createFlangePairJoint();
+    if (id.includes('pipes.straight') || id === 'pipe_straight' || (id.includes('pipe') && id.includes('straight'))) result = this.createStraightPipe();
+    else if (id.includes('pipes.elbow_90') || (id.includes('pipe') && (id.includes('90') || id.includes('bend')))) result = this.create90PipeElbow();
+    else if (id.includes('pipes.elbow_45') || (id.includes('pipe') && id.includes('45'))) result = this.create45PipeElbow();
+    else if (id.includes('pipes.tee') || (id.includes('pipe') && id.includes('tee'))) result = this.createPipeTee();
+    else if (id.includes('pipes.cross') || (id.includes('pipe') && id.includes('cross'))) result = this.createPipeCross();
+    else if (id.includes('pipes.reducer') || (id.includes('pipe') && id.includes('reducer'))) result = this.createPipeReducer();
+    else if (id.includes('pipes.flange') || (id.includes('flange') && id.includes('joint'))) result = this.createFlangePairJoint();
 
     // Ducts & HVAC Ventilation
-    if (id.includes('ducts.straight_rectangular') || (id.includes('duct') && id.includes('rectangular') && id.includes('straight'))) return this.createRectangularDuct();
-    if (id.includes('ducts.elbow_90_rectangular') || (id.includes('duct') && id.includes('rectangular') && (id.includes('90') || id.includes('elbow')))) return this.create90RectangularDuctElbow();
-    if (id.includes('ducts.transition') || (id.includes('duct') && id.includes('transition'))) return this.createDuctTransition();
-    if (id.includes('ducts.spiral_round_straight') || (id.includes('duct') && id.includes('spiral') && id.includes('straight'))) return this.createSpiralRoundDuct();
-    if (id.includes('ducts.elbow_90_round_spiral') || (id.includes('duct') && (id.includes('spiral') || id.includes('round')) && id.includes('elbow'))) return this.create90RoundDuctElbow();
-    if (id.includes('ducts.tee_branch') || (id.includes('duct') && (id.includes('tee') || id.includes('branch')))) return this.createRectangularDuctTee();
-    if (id.includes('duct')) return this.createRectangularDuct();
-    if (id.includes('pipe')) return this.createStraightPipe();
+    else if (id.includes('ducts.straight_rectangular') || (id.includes('duct') && id.includes('rectangular') && id.includes('straight'))) result = this.createRectangularDuct();
+    else if (id.includes('ducts.elbow_90_rectangular') || (id.includes('duct') && id.includes('rectangular') && (id.includes('90') || id.includes('elbow')))) result = this.create90RectangularDuctElbow();
+    else if (id.includes('ducts.transition') || (id.includes('duct') && id.includes('transition'))) result = this.createDuctTransition();
+    else if (id.includes('ducts.spiral_round_straight') || (id.includes('duct') && id.includes('spiral') && id.includes('straight'))) result = this.createSpiralRoundDuct();
+    else if (id.includes('ducts.elbow_90_round_spiral') || (id.includes('duct') && (id.includes('spiral') || id.includes('round')) && id.includes('elbow'))) result = this.create90RoundDuctElbow();
+    else if (id.includes('ducts.tee_branch') || (id.includes('duct') && (id.includes('tee') || id.includes('branch')))) result = this.createRectangularDuctTee();
+    else if (id.includes('duct')) result = this.createRectangularDuct();
+    else if (id.includes('pipe')) result = this.createStraightPipe();
+
+    // Valves (checked before 'motor' so 'valves.motorized_ball' never matches TEFC Motor)
+    else if (id.includes('globe') || id.includes('diaphragm')) result = this.createGlobeControlValve();
+    else if (id.includes('ball') || id.includes('motorized_ball')) result = this.createMotorizedBallValve();
+    else if (id.includes('valve')) result = this.createButterflyValve();
 
     // Pumps
-    if (id.includes('multistage')) return this.createMultiStagePump();
-    if (id.includes('pump')) return this.createCentrifugalPump();
+    else if (id.includes('multistage')) result = this.createMultiStagePump();
+    else if (id.includes('vertical') || id.includes('turbine_sump') || id.includes('sump')) result = this.createVerticalTurbinePump();
+    else if (id.includes('pump')) result = this.createCentrifugalPump();
 
     // Motors & Drives
-    if (id.includes('gearbox') || id.includes('reducer')) return this.createGearboxReducer();
-    if (id.includes('motor')) return this.createTEFCMotor();
+    else if (id.includes('gearbox') || id.includes('reducer')) result = this.createGearboxReducer();
+    else if (id.includes('motor')) result = this.createTEFCMotor();
 
     // Tanks & Vessels
-    if (id.includes('bullet') || id.includes('horizontal_bullet')) return this.createHorizontalBulletVessel();
-    if (id.includes('silo') || id.includes('hopper')) return this.createConicalSilo();
-    if (id.includes('agitator') || id.includes('reactor') || id.includes('mixer')) return this.createAgitatorReactor();
-    if (id.includes('tank') || id.includes('vessel')) return this.createStorageTank();
-
-    // Valves
-    if (id.includes('globe') || id.includes('diaphragm')) return this.createGlobeControlValve();
-    if (id.includes('ball') || id.includes('motorized_ball')) return this.createMotorizedBallValve();
-    if (id.includes('valve')) return this.createButterflyValve();
+    else if (id.includes('bullet') || id.includes('horizontal_bullet')) result = this.createHorizontalBulletVessel();
+    else if (id.includes('silo') || id.includes('hopper')) result = this.createConicalSilo();
+    else if (id.includes('agitator') || id.includes('reactor') || id.includes('mixer')) result = this.createAgitatorReactor();
+    else if (id.includes('tank') || id.includes('vessel')) result = this.createStorageTank();
 
     // Thermal & Heat Exchangers
-    if (id.includes('dual_fan_cooling_tower') || id.includes('dual_fan') || id.includes('cooling_tower_dual')) return this.createDualFanCoolingTower();
-    if (id.includes('plate')) return this.createPlateHeatExchanger();
-    if (id.includes('cooling_tower') || id.includes('tower')) return this.createCoolingTower();
-    if (id.includes('heat_exchanger') || id.includes('shell_tube') || id.includes('exchanger')) return this.createShellAndTubeHeatExchanger();
+    else if (id.includes('dual_fan_cooling_tower') || id.includes('dual_fan') || id.includes('cooling_tower_dual')) result = this.createDualFanCoolingTower();
+    else if (id.includes('plate')) result = this.createPlateHeatExchanger();
+    else if (id.includes('cooling_tower') || id.includes('tower')) result = this.createCoolingTower();
+    else if (id.includes('heat_exchanger') || id.includes('shell_tube') || id.includes('exchanger')) result = this.createShellAndTubeHeatExchanger();
 
     // Fans & Blowers
-    if (id.includes('fans.box_wall_exhaust') || id.includes('box_wall') || id.includes('wall_exhaust') || id.includes('marenco')) return this.createBoxWallExhaustFan();
-    if (id.includes('blower') || id.includes('scroll')) return this.createCentrifugalBlower();
-    if (id.includes('fan')) return this.createAxialFan();
+    else if (id.includes('fans.box_wall_exhaust') || id.includes('box_wall') || id.includes('wall_exhaust') || id.includes('marenco')) result = this.createBoxWallExhaustFan();
+    else if (id.includes('blower') || id.includes('scroll')) result = this.createCentrifugalBlower();
+    else if (id.includes('fan')) result = this.createAxialFan();
 
     // Conveyors
-    if (id.includes('conveyor') || id.includes('belt')) return this.createBeltConveyorSection();
+    else if (id.includes('conveyor') || id.includes('belt')) result = this.createBeltConveyorSection();
 
     // Power Generation & Generators
-    if (id.includes('diesel') || id.includes('genset') || id.includes('dg')) return this.createDieselGeneratorSet();
-    if (id.includes('gas_turbine') || id.includes('turbine') || id.includes('gg')) return this.createGasTurbineGenerator();
+    else if (id.includes('diesel') || id.includes('genset') || id.includes('dg')) result = this.createDieselGeneratorSet();
+    else if (id.includes('gas_turbine') || id.includes('turbine') || id.includes('gg')) result = this.createGasTurbineGenerator();
 
     // Default fallback
-    return this.createCentrifugalPump();
+    else result = this.createCentrifugalPump();
+
+    if (id.startsWith('pipes.') || id.includes('pipe')) {
+      result.userData = { ...result.userData, subPartAliases: ['fluid_flow'] };
+    } else if (id.startsWith('ducts.') || id.includes('duct')) {
+      result.userData = { ...result.userData, subPartAliases: ['air_flow'] };
+    }
+
+    return result;
   }
 
   // =========================================================================
@@ -2159,7 +2296,13 @@ export class PrimitiveFactory {
     // 5. ANIMATABLE HIGH-SPEED TURBINE ROTOR (Pivot-centered at local origin 0,0,0)
     const rotorGroup = new THREE.Group();
     rotorGroup.name = 'Turbine_Rotor';
-    rotorGroup.userData = { subPartId: 'turbine_rotor', pivotAxis: 'x' };
+    rotorGroup.userData = {
+      subPartId: 'turbine_rotor',
+      subPartAliases: ['compressor_stages', 'cooling_fan'],
+      isRotatingSubpart: true,
+      defaultAxis: 'x',
+      pivotAxis: 'x'
+    };
     rotorGroup.position.set(-0.7, 1.2, 0);
 
     // Central Shaft along X
@@ -2255,30 +2398,28 @@ export class PrimitiveFactory {
     hub.castShadow = true;
     flangeGroup.add(hub);
 
-    // 4. Heavy Hex Bolts with Washers and Nuts evenly spaced on Bolt Circle
+    // 4. Heavy Hex Bolts with Washers and Nuts evenly spaced on Bolt Circle (shared geometries)
     const boltCircleRadius = (pipeRadius + flangeRadius) / 2;
     const boltLen = flangeThickness + 0.06;
+    const sharedBoltGeo = new THREE.CylinderGeometry(0.02, 0.02, boltLen, 8);
+    sharedBoltGeo.userData = { sharedGeometry: true };
+    const sharedNutGeo = new THREE.CylinderGeometry(0.032, 0.032, 0.025, 6);
+    sharedNutGeo.userData = { sharedGeometry: true };
+
     for (let b = 0; b < numBolts; b++) {
       const angle = (b * Math.PI * 2) / numBolts;
       const bx = boltCircleRadius * Math.sin(angle);
       const bz = boltCircleRadius * Math.cos(angle);
 
-      // Bolt Stud Pin
-      const boltMesh = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.02, 0.02, boltLen, 8),
-        boltMat
-      );
+      const boltMesh = new THREE.Mesh(sharedBoltGeo, boltMat);
       boltMesh.position.set(bx, 0, bz);
       flangeGroup.add(boltMesh);
 
-      // Hex Nut Front
-      const nutGeo = new THREE.CylinderGeometry(0.032, 0.032, 0.025, 6);
-      const nutFront = new THREE.Mesh(nutGeo, boltMat);
+      const nutFront = new THREE.Mesh(sharedNutGeo, boltMat);
       nutFront.position.set(bx, flangeThickness / 2 + 0.0125, bz);
       flangeGroup.add(nutFront);
 
-      // Hex Nut Rear
-      const nutRear = new THREE.Mesh(nutGeo, boltMat);
+      const nutRear = new THREE.Mesh(sharedNutGeo, boltMat);
       nutRear.position.set(bx, -flangeThickness / 2 - 0.0125, bz);
       flangeGroup.add(nutRear);
     }

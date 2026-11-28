@@ -1,10 +1,10 @@
 import fs from 'fs';
-import path from 'path';
 import { serverEmailService } from '../email/ServerEmailService';
 import { operatorAuthService } from '../auth/operatorAuthService';
 import { resolveCarrierGatewayEmail } from './carrierGateways';
 import { ServerAlarm } from '../alarms/ServerAlarmEngine';
 import type { SmtpServerConfig } from '../../types/reporting';
+import { getTascDataDir, getTascDataFile } from '../../utils/appPaths';
 
 export interface SmsRecipient {
   id: string;
@@ -30,7 +30,7 @@ export interface SmsConfig {
   recipients: SmsRecipient[];
 }
 
-const CONFIG_FILE = path.join(process.cwd(), 'data', 'tasc_sms_config.json');
+const CONFIG_FILE = getTascDataFile('tasc_sms_config.json');
 
 export class ServerSmsEngine {
   private static instance: ServerSmsEngine;
@@ -79,10 +79,7 @@ export class ServerSmsEngine {
   }
 
   public saveConfig(newConfig: Partial<SmsConfig>, operatorUsername?: string, ip?: string): SmsConfig {
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
+    getTascDataDir();
 
     // Preserve existing secondary password if placeholder '******' is submitted
     let secondarySmtpToSave = newConfig.secondarySmtp;

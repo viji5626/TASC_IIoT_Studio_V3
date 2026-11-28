@@ -20,9 +20,15 @@ import { calculateNextRunTime } from '../utils/reportScheduler';
 import { TRANSFORM_LABELS } from '../utils/reportTransformEngine';
 import { useAppStore } from '../store/useAppStore';
 import { EditionManager } from '../utils/EditionManager';
+import { TagPickerModal } from './reporting/TagPickerModal';
 
 function genId(): string {
   return `tmpl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function toLocalDateTimeInput(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 type Step = 'library' | 'upload' | 'mapping' | 'generate';
@@ -71,13 +77,14 @@ export const TemplateReportManager: React.FC = () => {
   // Generate step state
   const [fromDate, setFromDate] = useState<string>(() => {
     const d = new Date(); d.setDate(d.getDate() - 1);
-    return d.toISOString().slice(0, 16);
+    return toLocalDateTimeInput(d);
   });
-  const [toDate, setToDate] = useState<string>(() => new Date().toISOString().slice(0, 16));
+  const [toDate, setToDate] = useState<string>(() => toLocalDateTimeInput(new Date()));
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateResult, setGenerateResult] = useState<string | null>(null);
   const [bypassCap, setBypassCap] = useState(false);
   const [generatingTemplateId, setGeneratingTemplateId] = useState<string | null>(null);
+  const [pickerColumnIndex, setPickerColumnIndex] = useState<number | null>(null);
 
   // Batch Generation State
   const [batchProgress, setBatchProgress] = useState<BatchReportProgress | null>(null);
@@ -679,12 +686,22 @@ export const TemplateReportManager: React.FC = () => {
 
                       <div className="col-span-4">
                         {!fm.isTimestamp ? (
-                          <input
-                            value={fm.tagId || ''}
-                            onChange={e => updateFieldMap(fm.columnIndex, { tagId: e.target.value, tagName: e.target.value })}
-                            placeholder="Historian Tag / Pen ID"
-                            className="w-full bg-slate-700/80 border border-slate-600 rounded-lg px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-sky-500 font-mono"
-                          />
+                          <div className="flex items-center space-x-1">
+                            <input
+                              value={fm.tagId || ''}
+                              onChange={e => updateFieldMap(fm.columnIndex ?? 0, { tagId: e.target.value, tagName: e.target.value })}
+                              placeholder="Historian Tag / Pen ID"
+                              className="flex-1 min-w-0 bg-slate-700/80 border border-slate-600 rounded-lg px-2.5 py-1 text-xs text-slate-100 focus:outline-none focus:border-sky-500 font-mono"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setPickerColumnIndex(fm.columnIndex ?? 0)}
+                              className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-sky-900/50 border border-slate-600 text-sky-400 text-[11px] shrink-0"
+                              title="Browse SCADA, SQLite & Historian tags"
+                            >
+                              <i className="fas fa-tags" />
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-xs text-sky-400 italic flex items-center space-x-1">
                             <i className="fas fa-clock text-[10px]" />
@@ -993,6 +1010,17 @@ export const TemplateReportManager: React.FC = () => {
           </div>
         </div>
       )}
+
+      <TagPickerModal
+        isOpen={pickerColumnIndex !== null}
+        onClose={() => setPickerColumnIndex(null)}
+        onSelectTag={tag => {
+          if (pickerColumnIndex !== null) {
+            updateFieldMap(pickerColumnIndex, { tagId: tag.tagId, tagName: tag.tagName });
+          }
+          setPickerColumnIndex(null);
+        }}
+      />
     </div>
   );
 };

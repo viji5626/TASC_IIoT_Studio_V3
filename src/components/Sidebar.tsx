@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { AppView, Dashboard, ClientRuntimeFeatures, ClientSecuritySettings } from '../types';
 import { getAppTheme } from '../utils/theme';
+import { escapeRegExp } from '../utils/plcValueParser';
 import AppLogo from './AppLogo';
 import { useDeviceCapability } from '../utils/deviceDetection';
 import { useNetbirdVpn } from '../hooks/useNetbirdVpn';
 import { NetbirdVpnControlWidget } from './vpn/NetbirdVpnControlWidget';
+import { useAppContext } from '../store/AppContext';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -59,6 +61,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   clientFeatures,
   clientSecurity
 }) => {
+  const appCtx = useAppContext();
+  const activeDashboardId = appCtx?.activeDashboardId;
   const { isDesktop, isMobile } = useDeviceCapability();
   const [activeDashMenuId, setActiveDashMenuId] = useState<string | null>(null);
   const [showVpnModal, setShowVpnModal] = useState(false);
@@ -365,57 +369,102 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         <nav className="p-2 sm:p-3 space-y-1 flex-grow overflow-y-auto custom-scrollbar">
           
           {/* Group 1: Workstations & Active Screens */}
-          {renderAccordionSection('workstations', 'Workstations & Screens', 'fa-display', 'text-sky-400', (
-            <div className="space-y-1">
-              {/* Active Dashboards List */}
-              {dashboards && dashboards.length > 0 && (
-                <div className="space-y-0.5 mb-1 pl-1 border-l-2 border-slate-800">
-                  {dashboards.map(dash => {
-                    const homeDash = dashboards.find(d => d.isHome) || dashboards[0];
-                    const isLockedScreen = isCommunity && homeDash && dash.dashboardId !== homeDash.dashboardId;
-                    return (
-                      <div key={dash.dashboardId} className="relative flex items-center">
-                        <button
-                          onClick={() => {
-                            onSelectDashboard(dash.dashboardId);
-                            onNavigate(AppView.DASHBOARD);
-                            onClose();
-                          }}
-                          className={`flex-grow flex items-center space-x-2 px-2.5 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer ${
-                            isLockedScreen
-                              ? 'text-slate-500 hover:text-amber-300 hover:bg-slate-800/40 opacity-75'
-                              : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
-                          }`}
-                          title={isLockedScreen ? 'Community Edition: Screen switching revoked. Upgrade to Engineering Studio.' : undefined}
-                        >
-                          <i
-                            className={`fas ${dash.icon || 'fa-table-cells-large'} text-xs`}
-                            style={{ color: isLockedScreen ? '#64748b' : activeThemeObj.primary }}
-                          ></i>
-                          <span className="truncate font-medium">{dash.dashboardName}</span>
-                          {dash.isHome && <span className="text-[9px] text-amber-400 font-bold">★</span>}
-                          {isLockedScreen && (
-                            <span className="text-[8px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1 py-0.2 rounded font-mono font-bold ml-auto shrink-0">
-                              🔒 LOCKED
-                            </span>
-                          )}
-                        </button>
+          {renderAccordionSection('workstations', 'Workstations & Screens', 'fa-display', 'text-sky-400', (() => {
+            const currentActiveDash = (dashboards || []).find(d => d.dashboardId === activeDashboardId);
+            const isCurrentSubScreen = Boolean(
+              currentActiveDash?.isFleetSubScreen ||
+              currentActiveDash?.dashboardId?.startsWith('fleet_') ||
+              currentActiveDash?.dashboardName?.startsWith('[')
+            );
+            const currentSubClientPkgId = currentActiveDash?.subCustomerPackageId ||
+              (currentActiveDash?.dashboardId?.startsWith('fleet_') ? currentActiveDash.dashboardId.split('_dash_')[0] : null);
+            const currentSubClientName = currentActiveDash?.subCustomerName ||
+              (currentActiveDash?.dashboardName?.match(/^\[(.*?)\]/)?.[1] || null);
 
-                      {!isClient && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveDashMenuId(activeDashMenuId === dash.dashboardId ? null : dash.dashboardId);
-                          }}
-                          className={`w-6 h-6 flex items-center justify-center rounded-lg text-slate-400 hover:text-white transition-all cursor-pointer ${
-                            activeDashMenuId === dash.dashboardId ? 'bg-slate-800 text-white' : 'hover:bg-slate-800'
-                          }`}
-                          title="Dashboard Options"
-                        >
-                          <i className="fas fa-ellipsis-vertical text-xs"></i>
-                        </button>
-                      )}
+            const visibleDashboards = !isCurrentSubScreen
+              ? (dashboards || []).filter(d => {
+                  const isSub = d.isFleetSubScreen || d.dashboardId.startsWith('fleet_') || d.dashboardName.startsWith('[');
+                  return !isSub;
+                })
+              : (dashboards || []).filter(d => {
+                  const matchPkg = currentSubClientPkgId && d.dashboardId.startsWith(currentSubClientPkgId);
+                  const matchName = currentSubClientName && d.dashboardName.startsWith(`[${currentSubClientName}]`);
+                  const matchProp = currentActiveDash?.subCustomerPackageId && d.subCustomerPackageId === currentActiveDash.subCustomerPackageId;
+                  return Boolean(matchPkg || matchName || matchProp);
+                });
+
+            return (
+              <div className="space-y-1">
+                {/* Back to Master Fleet button when inside a sub-customer */}
+                {isCurrentSubScreen && (
+                  <button
+                    onClick={() => {
+                      const masterId = currentActiveDash?.masterDashboardId ||
+                        dashboards.find(d => !d.isFleetSubScreen && !d.dashboardId.startsWith('fleet_') && !d.dashboardName.startsWith('[') && d.isHome)?.dashboardId ||
+                        dashboards.find(d => !d.isFleetSubScreen && !d.dashboardId.startsWith('fleet_') && !d.dashboardName.startsWith('['))?.dashboardId;
+                      if (masterId) onSelectDashboard(masterId);
+                      onNavigate(AppView.DASHBOARD);
+                      onClose();
+                    }}
+                    className="w-full flex items-center space-x-2 px-2.5 py-1.5 text-xs font-bold rounded-lg bg-sky-950/60 hover:bg-sky-600/30 text-sky-300 border border-sky-500/30 mb-2 transition-all cursor-pointer"
+                  >
+                    <i className="fas fa-arrow-left text-xs"></i>
+                    <span>← Back to Master Fleet</span>
+                  </button>
+                )}
+
+                {/* Active Dashboards List */}
+                {visibleDashboards && visibleDashboards.length > 0 && (
+                  <div className="space-y-0.5 mb-1 pl-1 border-l-2 border-slate-800">
+                    {visibleDashboards.map(dash => {
+                      const homeDash = dashboards.find(d => d.isHome) || dashboards[0];
+                      const isLockedScreen = isCommunity && homeDash && dash.dashboardId !== homeDash.dashboardId;
+                      const cleanName = isCurrentSubScreen && currentSubClientName
+                        ? dash.dashboardName.replace(new RegExp(`^\\[${escapeRegExp(currentSubClientName)}\\]\\s*`), '')
+                        : dash.dashboardName;
+                      return (
+                        <div key={dash.dashboardId} className="relative flex items-center">
+                          <button
+                            onClick={() => {
+                              onSelectDashboard(dash.dashboardId);
+                              onNavigate(AppView.DASHBOARD);
+                              onClose();
+                            }}
+                            className={`flex-grow flex items-center space-x-2 px-2.5 py-1.5 text-xs rounded-lg transition-colors text-left truncate cursor-pointer ${
+                              isLockedScreen
+                                ? 'text-slate-500 hover:text-amber-300 hover:bg-slate-800/40 opacity-75'
+                                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                            }`}
+                            title={isLockedScreen ? 'Community Edition: Screen switching revoked. Upgrade to Engineering Studio.' : undefined}
+                          >
+                            <i
+                              className={`fas ${dash.icon || 'fa-table-cells-large'} text-xs`}
+                              style={{ color: isLockedScreen ? '#64748b' : activeThemeObj.primary }}
+                            ></i>
+                            <span className="truncate font-medium">{cleanName}</span>
+                            {dash.isHome && <span className="text-[9px] text-amber-400 font-bold">★</span>}
+                            {isLockedScreen && (
+                              <span className="text-[8px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1 py-0.2 rounded font-mono font-bold ml-auto shrink-0">
+                                🔒 LOCKED
+                              </span>
+                            )}
+                          </button>
+
+                          {!isClient && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveDashMenuId(activeDashMenuId === dash.dashboardId ? null : dash.dashboardId);
+                              }}
+                              className={`w-6 h-6 flex items-center justify-center rounded-lg text-slate-400 hover:text-white transition-all cursor-pointer ${
+                                activeDashMenuId === dash.dashboardId ? 'bg-slate-800 text-white' : 'hover:bg-slate-800'
+                              }`}
+                              title="Dashboard Options"
+                            >
+                              <i className="fas fa-ellipsis-vertical text-xs"></i>
+                            </button>
+                          )}
 
                       {/* Dropdown for dashboard options */}
                       {!isClient && activeDashMenuId === dash.dashboardId && (
@@ -474,7 +523,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               )}
               {renderNavList(workstationItems)}
             </div>
-          ))}
+          );
+        })())}
 
           {/* Group 2: Data Connections & Drivers */}
           {dataItems.length > 0 && renderAccordionSection('data', 'Data & Drivers', 'fa-network-wired', 'text-emerald-400', renderNavList(dataItems))}

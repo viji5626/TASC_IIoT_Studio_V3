@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { AppState, AppView } from '../types';
 import { CoachMarkOverlay } from './CoachMarkOverlay';
 import { isTourSuppressed } from '../utils/tourRegistry';
+import { formatDriverTagAddress } from '../utils/driverTagManager';
 
 interface DriverDiagnosticsViewProps {
   onBack?: () => void;
@@ -207,7 +208,7 @@ const DriverDiagnosticsView: React.FC<DriverDiagnosticsViewProps> = ({ onBack, a
                       </span>
                     </div>
                     <p className="text-slate-400 font-mono">
-                      Connection: <span className="text-slate-200">{conn?.connectionName || tag.connectionId}</span> | Register: <span className="text-slate-200">{tag.registerType || 'holding_register'}</span> | Address: <span className="text-amber-400 font-bold">{tag.address}</span> | Poll Rate: <span className="text-slate-200">{tag.pollRate}ms</span>
+                      Connection: <span className="text-slate-200">{conn?.connectionName || tag.connectionId}</span> | Address: <span className="text-amber-400 font-bold">{formatDriverTagAddress(tag)}</span> | Poll Rate: <span className="text-slate-200">{tag.pollRate}ms</span>
                     </p>
                   </div>
 

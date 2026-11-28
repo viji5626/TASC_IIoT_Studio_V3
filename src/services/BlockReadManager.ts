@@ -72,13 +72,13 @@ export class BlockReadManager {
     for (const t of tags) {
       const rType = t.tag.registerType || 'holding_register';
       const unitId = Number((t.tag?.slaveId !== undefined && t.tag?.slaveId !== null && t.tag?.slaveId !== 0) ? t.tag.slaveId : (t.connection?.unitId || 1));
-      const key = `${unitId}_${rType}`;
+      const key = `${unitId}|${rType}`;
       if (!byGroup.has(key)) byGroup.set(key, []);
       byGroup.get(key)!.push(t);
     }
 
     for (const [key, typeTags] of byGroup.entries()) {
-      const [unitIdStr, regType] = key.split('_');
+      const [unitIdStr, regType] = key.split('|');
       const unitId = Number(unitIdStr);
       // Annotate each tag with its translated address and required word count
       const annotated = typeTags.map(t => {

@@ -15,6 +15,7 @@ export class SelectionManager {
 
   private isPointerDownOnGizmo: boolean = false;
   private isPointerDragging: boolean = false;
+  private isRuntimeMode: boolean = false;
   private pointerDownPos: { x: number; y: number } = { x: 0, y: 0 };
 
   constructor(
@@ -35,6 +36,35 @@ export class SelectionManager {
 
   public updateCamera(camera: THREE.Camera): void {
     this.camera = camera;
+  }
+
+  public setRuntimeMode(isRuntime: boolean): void {
+    this.isRuntimeMode = isRuntime;
+    if (isRuntime) {
+      this.transformControlsManager.detach();
+    } else if (this.selectedObject && !this.selectedObject.userData?.locked) {
+      this.transformControlsManager.attach(this.selectedObject);
+    }
+  }
+
+  private isObjectVisibleInHierarchy(obj: THREE.Object3D): boolean {
+    let curr: THREE.Object3D | null = obj;
+    while (curr) {
+      if (!curr.visible) return false;
+      if (curr === this.scene) break;
+      curr = curr.parent;
+    }
+    return true;
+  }
+
+  private isInsideRoot(obj: THREE.Object3D, root: THREE.Object3D | null): boolean {
+    if (!root) return false;
+    let curr: THREE.Object3D | null = obj;
+    while (curr) {
+      if (curr === root) return true;
+      curr = curr.parent;
+    }
+    return false;
   }
 
   private onPointerDown = (event: PointerEvent): void => {
@@ -69,27 +99,32 @@ export class SelectionManager {
 
     this.raycaster.setFromCamera(this.pointer, this.camera);
 
-    // Find all meshes in the scene (excluding helpers/gizmos/environment)
+    // Find all meshes in the scene (excluding helpers/gizmos/environment/hidden/locked)
+    const gizmoRoot = this.transformControlsManager.getGizmoRoot();
     const selectableObjects: THREE.Object3D[] = [];
     this.scene.traverse(child => {
       if (
         child instanceof THREE.Mesh &&
-        child.visible &&
         !child.name.startsWith('__SCADA_') &&
         !(child as any).isGizmo &&
-        !(child as any).isTransformGizmo
+        !(child as any).isTransformGizmo &&
+        !this.isInsideRoot(child, gizmoRoot) &&
+        this.isObjectVisibleInHierarchy(child)
       ) {
         selectableObjects.push(child);
       }
     });
 
-    const intersects = this.raycaster.intersectObjects(selectableObjects, true);
+    const intersects = this.raycaster.intersectObjects(selectableObjects, false);
 
     if (intersects.length > 0) {
       // Traverse up to find the top-level equipment root object
       let target: THREE.Object3D | null = intersects[0].object;
       while (target && target.parent && target.parent !== this.scene && !(target.userData && target.userData.isEquipmentRoot)) {
         target = target.parent;
+      }
+      if (target && target.userData?.locked && !this.isRuntimeMode) {
+        return;
       }
       this.select(target);
     } else {
@@ -120,8 +155,12 @@ export class SelectionManager {
       this.selectionBoxHelper.update();
       this.scene.add(this.selectionBoxHelper);
 
-      // Attach transform gizmo
-      this.transformControlsManager.attach(object);
+      // Attach transform gizmo only in editor mode for unlocked objects
+      if (!this.isRuntimeMode && !object.userData?.locked) {
+        this.transformControlsManager.attach(object);
+      } else {
+        this.transformControlsManager.detach();
+      }
     } else {
       this.transformControlsManager.detach();
     }

@@ -8,6 +8,7 @@ import sqlTedious from 'mssql';
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module';
+import { getTascDataFile } from '../../utils/appPaths';
 
 // Safely obtain require across both bundled CommonJS and tsx/ESM
 const dynamicRequire: any = (typeof require === 'function')
@@ -25,7 +26,7 @@ import type {
 } from '../../types/sql';
 
 // Storage file for persistent Data Sources & Manipulators
-const CONFIG_FILE_PATH = path.resolve(process.cwd(), 'data', 'sql_scada_config.json');
+const CONFIG_FILE_PATH = getTascDataFile('sql_scada_config.json');
 
 // Ensure data directory exists
 function ensureDataDir() {
@@ -570,19 +571,21 @@ export class ScadaSqlService {
         const countRes = await req.query(`SELECT COUNT(*) AS total FROM ${fullTable} ${whereSql}`);
         totalCount = countRes.recordset[0]?.total ?? 0;
 
-        // Selected columns
-        const colSql =
-          options.columns && options.columns.length > 0
-            ? options.columns.map((c) => (isSafeIdent(c) ? `[${c.replace(/\]/g, '')}]` : c)).join(', ')
-            : '*';
+        // Selected columns (strict identifier validation — never emit unvalidated raw column tokens)
+        const rawColumns = effectiveOptions.columns && effectiveOptions.columns.length > 0 ? effectiveOptions.columns : options.columns;
+        const safeColumns = rawColumns ? rawColumns.filter((c) => isSafeIdent(c)).map((c) => `[${c.replace(/\]/g, '')}]`) : [];
+        const colSql = safeColumns.length > 0 ? safeColumns.join(', ') : '*';
 
         // Order By
         let orderSql = '';
-        if (options.sortBy && isSafeIdent(options.sortBy)) {
-          const dir = (options.sortDir || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
-          orderSql = `ORDER BY [${options.sortBy.replace(/\]/g, '')}] ${dir}`;
-        } else if (options.orderBy && options.orderBy.length > 0) {
-          const parts = options.orderBy
+        const sortBy = effectiveOptions.sortBy || options.sortBy;
+        const sortDir = effectiveOptions.sortDir || options.sortDir;
+        const orderByList = effectiveOptions.orderBy || options.orderBy;
+        if (sortBy && isSafeIdent(sortBy)) {
+          const dir = (sortDir || 'ASC').toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+          orderSql = `ORDER BY [${sortBy.replace(/\]/g, '')}] ${dir}`;
+        } else if (orderByList && orderByList.length > 0) {
+          const parts = orderByList
             .filter((o) => isSafeIdent(o.column))
             .map((o) => `[${o.column.replace(/\]/g, '')}] ${o.direction.toUpperCase() === 'DESC' ? 'DESC' : 'ASC'}`);
           if (parts.length > 0) orderSql = `ORDER BY ${parts.join(', ')}`;
@@ -592,14 +595,18 @@ export class ScadaSqlService {
           orderSql = 'ORDER BY (SELECT NULL)';
         }
 
+        // Strict integer bounds for pagination to prevent SQL injection
+        const safeLimit = Math.max(1, Math.min(10000, Math.floor(Number(limit)) || 100));
+        const safeOffset = Math.max(0, Math.floor(Number(offset)) || 0);
+
         // Pagination query
         const dataSql = `
           SELECT ${colSql}
           FROM ${fullTable}
           ${whereSql}
           ${orderSql}
-          OFFSET ${offset} ROWS
-          FETCH NEXT ${limit} ROWS ONLY
+          OFFSET ${safeOffset} ROWS
+          FETCH NEXT ${safeLimit} ROWS ONLY
         `;
 
         const dataRes = await req.query(dataSql);

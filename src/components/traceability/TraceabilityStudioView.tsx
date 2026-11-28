@@ -64,7 +64,11 @@ export const TraceabilityStudioView: React.FC<TraceabilityStudioViewProps> = ({
     });
 
     if (hasChanges) {
-      setBatches(prev => prev.map(b => b.id === activeBatch.id ? { ...b, parameters: updatedParams } : b));
+      setBatches(prev => {
+        const next = prev.map(b => b.id === activeBatch.id ? { ...b, parameters: updatedParams } : b);
+        TraceabilityService.saveBatches(next);
+        return next;
+      });
     }
   }, [latestValues, activeBatch]);
 

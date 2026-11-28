@@ -1,10 +1,10 @@
 import path from 'path';
-import fs from 'fs';
 import { EventEmitter } from 'events';
 // @ts-ignore - node:sqlite is natively available in Node.js 22.5+
 import { DatabaseSync } from 'node:sqlite';
 import { ServerSmsEngine } from '../sms/ServerSmsEngine';
 import { ServerAlarmEmailEngine } from './ServerAlarmEmailEngine';
+import { getTascDataDir } from '../../utils/appPaths';
 
 export type AlarmSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 export type AlarmCategory = 'HH' | 'H' | 'L' | 'LL' | 'ROC' | 'TRIP' | 'FAULT';
@@ -56,10 +56,7 @@ export class ServerAlarmEngine extends EventEmitter {
 
   constructor(customDbPath?: string) {
     super();
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
+    const dataDir = getTascDataDir();
     this.dbPath = customDbPath || path.join(dataDir, 'tasc_historian.db');
     this.db = new DatabaseSync(this.dbPath);
     this.initSchema();

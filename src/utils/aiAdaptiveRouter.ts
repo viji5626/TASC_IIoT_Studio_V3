@@ -210,7 +210,7 @@ export function selectAdaptiveModel(
       tierLabel: tierLabels[tier],
       selectedModel: activeModel,
       reason,
-      contextLength: tier === 'tier1_fast' ? 2048 : (tier === 'tier2_balanced' ? 4096 : 8192),
+      contextLength: 8192, // was 2048/4096: too small for project context + tool schemas
       temperature: tier === 'tier1_fast' ? 0.1 : 0.2,
       hasVisionRequired: hasImages,
       switchedModel: false
@@ -241,7 +241,7 @@ export function selectAdaptiveModel(
         tierLabel: tierLabels[tier],
         selectedModel: currentModel,
         reason: `${reason} (Preserving warm model "${currentModel}")`,
-        contextLength: tier === 'tier1_fast' ? 2048 : (tier === 'tier2_balanced' ? 4096 : 8192),
+        contextLength: 8192, // was 2048/4096: too small for project context + tool schemas
         temperature: tier === 'tier1_fast' ? 0.1 : 0.2,
         hasVisionRequired: hasImages,
         switchedModel: false

@@ -225,6 +225,7 @@ export interface GenerateReportResult {
   filename: string;
   blob?: Blob;
   jobId?: string;
+  job?: ReportJob;
   errorMessage?: string;
   rowLimitApplied?: boolean;
 }
@@ -404,6 +405,7 @@ export async function generateTemplateReport(
     filename,
     blob,
     jobId,
+    job,
     rowLimitApplied: (dataset as any).rowLimitApplied
   };
 }
@@ -439,7 +441,9 @@ export async function generateBatchTemplateReports(
 
     try {
       const res = await generateTemplateReport(tmpl, fromMs, toMs, bypassCap, { autoDownload: true });
-      if (!res.success) {
+      if (res.success && res.job) {
+        completedJobs.push(res.job);
+      } else {
         errors.push(`${tmpl.templateName}: ${res.errorMessage || 'Failed'}`);
       }
     } catch (e: any) {
@@ -476,7 +480,8 @@ function updateSheetRange(
   const existingRef = ws['!ref'];
   if (!existingRef) return;
   const existingRange = XLSX.utils.decode_range(existingRef);
-  const maxCol = Math.max(existingRange.e.c, ...fieldMaps.map(fm => fm.columnIndex));
+  const colIndices = fieldMaps.map((fm, idx) => (typeof fm.columnIndex === 'number' && isFinite(fm.columnIndex) ? fm.columnIndex : idx));
+  const maxCol = Math.max(existingRange.e.c, ...(colIndices.length > 0 ? colIndices : [0]));
   const maxRow = Math.max(existingRange.e.r, startRow + rowCount - 2); // 0-based
   ws['!ref'] = XLSX.utils.encode_range({
     s: existingRange.s,

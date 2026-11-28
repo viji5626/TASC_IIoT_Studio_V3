@@ -10,7 +10,9 @@ import time
 import math
 from typing import List, Dict, Any, Optional
 
-# Sample Industrial SOPs & Register Maps for Initial Seed
+# EXAMPLE SOPs ONLY — fictional (chiller, bottling line, 750 kW limit). They are NOT seeded any more:
+# seeding them made the assistant quote another plant's procedures. Ingest your own documents with
+# ingest_documents() instead. Kept here as a format reference.
 DEFAULT_INDUSTRIAL_SOPS = [
     {
         "id": "sop_hvac_chiller_01",
@@ -68,12 +70,17 @@ class LocalIndustrialRAG:
                 name="tasc_industrial_knowledge",
                 metadata={"description": "TASC IIoT Studio SCADA SOPs & Register Maps"}
             )
-            # Ingest default SOPs if empty
-            if self.collection.count() == 0:
-                self.ingest_documents(DEFAULT_INDUSTRIAL_SOPS)
+            # Remove the fictional example SOPs that earlier versions seeded into the store
+            try:
+                example_ids = [d["id"] for d in DEFAULT_INDUSTRIAL_SOPS]
+                existing = self.collection.get(ids=example_ids).get("ids", [])
+                if existing:
+                    self.collection.delete(ids=existing)
+            except Exception:
+                pass
         except Exception as e:
-            # Fallback to internal keyword + BM25/Cosine store
-            self.documents = list(DEFAULT_INDUSTRIAL_SOPS)
+            # Fallback to the in-memory keyword store (starts empty; no fictional seed data)
+            self.documents = []
 
     def ingest_documents(self, docs: List[Dict[str, Any]]) -> int:
         """Ingests documents with Parent-Child hierarchical metadata."""

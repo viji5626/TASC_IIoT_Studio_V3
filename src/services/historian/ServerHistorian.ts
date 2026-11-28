@@ -2,6 +2,7 @@ import path from 'path';
 import fs from 'fs';
 // @ts-ignore - node:sqlite is natively available in Node.js 22.5+
 import { DatabaseSync } from 'node:sqlite';
+import { getTascDataDir } from '../../utils/appPaths';
 
 export interface HistorianTagConfig {
   tagId: string;
@@ -25,6 +26,8 @@ export interface DownsampledPoint {
   avgValue: number | null;
   minValue: number | null;
   maxValue: number | null;
+  sumValue?: number | null;
+  lastValue?: number | null;
   count: number;
 }
 
@@ -46,10 +49,7 @@ export class ServerHistorian {
   private flushIntervalMs = 1000;
 
   constructor(customDbPath?: string) {
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
+    const dataDir = getTascDataDir();
     
     this.dbPath = customDbPath || path.join(dataDir, 'tasc_historian.db');
     this.db = new DatabaseSync(this.dbPath);
@@ -148,7 +148,17 @@ export class ServerHistorian {
     if (!config.enabled) return false;
 
     const now = timestampMs || Date.now();
-    const numVal = typeof rawVal === 'number' ? rawVal : (rawVal !== null && rawVal !== undefined && !isNaN(Number(rawVal)) ? Number(rawVal) : null);
+    let numVal: number | null = null;
+    if (typeof rawVal === 'number') {
+      numVal = isFinite(rawVal) ? rawVal : null;
+    } else if (typeof rawVal === 'boolean') {
+      numVal = rawVal ? 1 : 0;
+    } else if (typeof rawVal === 'string') {
+      const trimmed = rawVal.trim().toLowerCase();
+      if (trimmed === 'true') numVal = 1;
+      else if (trimmed === 'false') numVal = 0;
+      else if (trimmed !== '' && !isNaN(Number(trimmed))) numVal = Number(trimmed);
+    }
 
     const lastLogged = this.lastLoggedPoints.get(tagId);
     const lastEval = this.lastEvaluatedPoints.get(tagId);
@@ -253,7 +263,7 @@ export class ServerHistorian {
    * Queries historical points for a tag within [startMs, endMs].
    * If downsampleIntervalMs is supplied, groups by time bucket using SQL aggregates.
    */
-  public queryTagHistory(tagId: string, startMs: number, endMs: number, downsampleIntervalMs?: number): Array<HistorianPoint | DownsampledPoint> {
+  public queryTagHistory(tagId: string, startMs: number, endMs: number, downsampleIntervalMs?: number, limit: number = 50000): Array<HistorianPoint | DownsampledPoint> {
     // Flush any pending buffer points first so query has real-time accuracy
     if (this.buffer.length > 0) {
       this.flushBatch();
@@ -267,31 +277,45 @@ export class ServerHistorian {
           AVG(value) as avg_val,
           MIN(value) as min_val,
           MAX(value) as max_val,
-          COUNT(*) as pt_count
+          SUM(value) as sum_val,
+          COUNT(*) as pt_count,
+          (SELECT h2.value FROM historian_raw h2
+           WHERE h2.tag_id = ?
+             AND h2.timestamp >= (historian_raw.timestamp / ?) * ?
+             AND h2.timestamp < ((historian_raw.timestamp / ?) + 1) * ?
+             AND h2.timestamp >= ? AND h2.timestamp <= ?
+           ORDER BY h2.timestamp DESC, h2.id DESC LIMIT 1) as last_val
         FROM historian_raw
         WHERE tag_id = ? AND timestamp >= ? AND timestamp <= ?
         GROUP BY bucket_time
         ORDER BY bucket_time ASC
       `;
-      const rows = this.db.prepare(sql).all(downsampleIntervalMs, downsampleIntervalMs, tagId, startMs, endMs);
+      const rows = this.db.prepare(sql).all(
+        downsampleIntervalMs, downsampleIntervalMs,
+        tagId, downsampleIntervalMs, downsampleIntervalMs, downsampleIntervalMs, downsampleIntervalMs, startMs, endMs,
+        tagId, startMs, endMs
+      );
       return (rows as any[]).map(r => ({
         timestamp: Number(r.bucket_time),
         avgValue: r.avg_val !== null ? Number(Number(r.avg_val).toFixed(3)) : null,
         minValue: r.min_val !== null ? Number(r.min_val) : null,
         maxValue: r.max_val !== null ? Number(r.max_val) : null,
+        sumValue: r.sum_val !== null ? Number(Number(r.sum_val).toFixed(3)) : null,
+        lastValue: r.last_val !== null && r.last_val !== undefined ? Number(r.last_val) : null,
         count: Number(r.pt_count)
       }));
     }
 
     // Raw points
+    const safeLimit = Math.max(1, Math.min(200000, Number(limit) || 50000));
     const sql = `
       SELECT id, tag_id, timestamp, value, quality, quality_text
       FROM historian_raw
       WHERE tag_id = ? AND timestamp >= ? AND timestamp <= ?
-      ORDER BY timestamp ASC
-      LIMIT 5000
+      ORDER BY timestamp ASC, id ASC
+      LIMIT ?
     `;
-    const rows = this.db.prepare(sql).all(tagId, startMs, endMs);
+    const rows = this.db.prepare(sql).all(tagId, startMs, endMs, safeLimit);
     return (rows as any[]).map(r => ({
       id: r.id,
       tagId: r.tag_id,
@@ -300,6 +324,11 @@ export class ServerHistorian {
       quality: r.quality,
       qualityText: r.quality_text
     }));
+  }
+
+  public getConfiguredTagIds(): string[] {
+    const ids = new Set<string>(this.tagConfigs.keys());
+    return Array.from(ids);
   }
 
   public getStats(): { totalPoints: number; databaseSizeMb: number; configuredTags: number; bufferedPoints: number } {

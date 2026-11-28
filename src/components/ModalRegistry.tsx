@@ -56,6 +56,7 @@ export interface ModalRegistryProps {
   isExportClientPackageOpen: boolean;
   setIsExportClientPackageOpen: (val: boolean) => void;
   isClearAllModalOpen: boolean;
+  setIsClearAllModalOpen: React.Dispatch<React.SetStateAction<boolean>>;
   confirmModal: {
     isOpen: boolean;
     title: string;
@@ -130,6 +131,7 @@ export const ModalRegistry: React.FC<ModalRegistryProps> = React.memo(({
   isExportClientPackageOpen,
   setIsExportClientPackageOpen,
   isClearAllModalOpen,
+  setIsClearAllModalOpen,
   confirmModal,
   setConfirmModal,
   isClientSetupSaved,
@@ -287,7 +289,7 @@ export const ModalRegistry: React.FC<ModalRegistryProps> = React.memo(({
       {/* Factory Clear All Modal */}
       <ClearAllModal
         isOpen={isClearAllModalOpen}
-        onClose={() => setConfirmModal(prev => ({ ...prev, isOpen: false }))}
+        onClose={() => setIsClearAllModalOpen(false)}
         onConfirmClearAll={handleConfirmClearAll}
         widgetCount={appState.panels.length}
         connectionCount={appState.connections.length}
@@ -413,6 +415,7 @@ export const ModalRegistry: React.FC<ModalRegistryProps> = React.memo(({
           latestValues={latestValues}
           appState={appState}
           activeAlarms={activeAlarms}
+          activeDashboardId={activeDashboard?.dashboardId}
           onOpenFullAssistant={() => {
             setIsAiDrawerOpen(false);
             setCurrentView(AppView.AI_ASSISTANT);

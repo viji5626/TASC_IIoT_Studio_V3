@@ -20,6 +20,7 @@ import { getFddState } from './fddEngine';
 import { OeePersistence } from '../services/OeePersistence';
 import { OeeCalculationEngine } from '../services/OeeCalculationEngine';
 import { TraceabilityService } from '../services/TraceabilityService';
+import { getTagQualityCounts } from './aiTools';
 
 export interface MultiAgentContext {
   appState: AppState;
@@ -260,7 +261,10 @@ export function runFddSpecialist(): {
   };
 }
 
-export function runDiagnosticSpecialist(appState: AppState): {
+export function runDiagnosticSpecialist(
+  appState: AppState,
+  latestValues: MultiAgentContext['latestValues'] = {}
+): {
   connectedDrivers: number;
   totalDrivers: number;
   badQualityTagsCount: number;
@@ -271,7 +275,8 @@ export function runDiagnosticSpecialist(appState: AppState): {
   const driverTags = appState.driverTags || [];
 
   const connectedDrivers = drivers.filter(d => d.connected).length;
-  const badQualityTagsCount = driverTags.filter(t => t.quality === 'bad').length;
+  // Same rule as the live snapshot, so the prompt never shows two different bad-tag counts
+  const badQualityTagsCount = getTagQualityCounts(driverTags, latestValues).bad;
 
   const driverSummaries = drivers.map(d => 
     `- Driver "${d.connectionName}" (${d.protocol}): ${d.connected ? 'ONLINE' : 'OFFLINE'}`
@@ -394,7 +399,7 @@ export async function gatherMultiAgentEvidence(
   // 6. Run Diagnostic Specialist if needed
   let diagEvidence: any = null;
   if (needsDiag) {
-    diagEvidence = runDiagnosticSpecialist(ctx.appState);
+    diagEvidence = runDiagnosticSpecialist(ctx.appState, ctx.latestValues);
   }
 
   // 7. Run OEE Specialist if needed

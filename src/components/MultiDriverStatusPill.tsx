@@ -148,6 +148,15 @@ export const MultiDriverStatusPill: React.FC<MultiDriverStatusPillProps> = ({
       } else if (proto.includes('melsec') || proto.includes('slmp') || proto.includes('mc')) {
         protocolType = 'melsec';
         endpoint = `${d.host || '127.0.0.1'}:${d.port || 5007} (${d.melsecSeries?.toUpperCase() || 'MELSEC'})`;
+      } else if (proto.includes('ethernet_ip') || proto.includes('cip') || proto.includes('rockwell')) {
+        protocolType = 'custom';
+        endpoint = `${d.host || '127.0.0.1'}:${d.port || 44818} (Slot ${d.slot ?? 0})`;
+      } else if (proto.includes('profinet')) {
+        protocolType = 'custom';
+        endpoint = `${d.host || '127.0.0.1'} (PROFINET IO)`;
+      } else if (proto.includes('profibus')) {
+        protocolType = 'custom';
+        endpoint = `Node ${d.profibusNodeAddress ?? 3} (PROFIBUS DP)`;
       } else {
         protocolType = 'custom';
         endpoint = d.endpointUrl || `${d.host || '127.0.0.1'}:${d.port || 502}`;

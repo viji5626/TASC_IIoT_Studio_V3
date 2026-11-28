@@ -3,6 +3,10 @@ import { AppState, ProductEdition } from '../types';
 import { verifyClientPackage, DEFAULT_ADMIN_USERNAME, DEFAULT_ADMIN_PASSWORD } from '../utils/clientSecurity';
 import { getCommercialSavedPackage, getCommunitySavedPackage, SavedPackageInfo } from '../utils/editionStorage';
 import { operatorAuthClient } from '../services/operatorAuthClientService';
+import { ScenePersistence } from '../3d/persistence/ScenePersistence';
+import { ProjectLibrary } from '../3d/library/ProjectLibrary';
+import { Ai3dAssetService } from '../services/Ai3dAssetService';
+import { CadStorage } from '../3d/cad/CadStorage';
 import AppLogo from './AppLogo';
 
 interface LandingPageProps {
@@ -96,12 +100,28 @@ const LandingPage: React.FC<LandingPageProps> = ({
       }
 
       if (verification.packageData) {
+        if (Array.isArray(verification.packageData.scenes3d) && verification.packageData.scenes3d.length > 0) {
+          ScenePersistence.replaceAllScenes(verification.packageData.scenes3d);
+        }
+        if (Array.isArray(verification.packageData.assemblies3d) && verification.packageData.assemblies3d.length > 0) {
+          ProjectLibrary.replaceAll(verification.packageData.assemblies3d);
+        }
+        if (Array.isArray(verification.packageData.ai3dAssets) && verification.packageData.ai3dAssets.length > 0) {
+          Ai3dAssetService.saveAllAssets(verification.packageData.ai3dAssets);
+          Ai3dAssetService.initializeRegistry();
+        }
+        if (Array.isArray(verification.packageData.cadModels3d) && verification.packageData.cadModels3d.length > 0) {
+          await CadStorage.importRecordsBase64(verification.packageData.cadModels3d);
+        }
+
         const clientName = verification.clientName || file.name.replace(/\.(json|tasc)$/i, '');
         const newAppState: AppState = {
           ...appState,
           connections: verification.packageData.connections,
           dashboards: verification.packageData.dashboards,
           panels: verification.packageData.panels,
+          driverConnections: (verification.packageData as any).driverConnections ?? [],
+          driverTags: (verification.packageData as any).driverTags ?? [],
           userRole: 'client',
           productEdition: ProductEdition.CLIENT_RUNTIME,
           isLockedPackage: true,

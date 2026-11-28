@@ -186,7 +186,17 @@ function loadInitialHistoryFromIndexedDB(): Promise<void> {
       const request = store.getAll();
 
       request.onsuccess = () => {
-        inMemoryHistory = (request.result as HistorianAlarmEntry[]) || [];
+        const dbEntries = (request.result as HistorianAlarmEntry[]) || [];
+        // Merge any early in-memory entries logged before IndexedDB finished initializing
+        const merged = new Map<string, HistorianAlarmEntry>();
+        dbEntries.forEach(e => merged.set(e.id, e));
+        inMemoryHistory.forEach(e => {
+          if (!merged.has(e.id)) {
+            merged.set(e.id, e);
+            saveEntryToIndexedDB(e);
+          }
+        });
+        inMemoryHistory = Array.from(merged.values());
         inMemoryHistory.sort((a, b) => new Date(b.triggerTime).getTime() - new Date(a.triggerTime).getTime());
         resolve();
       };
@@ -285,7 +295,8 @@ export function recordAlarmTriggerEvent(
   initAlarmHistorianDB();
 
   const cfg = getHistorianConfig();
-  const nowISO = new Date().toISOString();
+  const parsedTs = alarm.timestamp ? new Date(alarm.timestamp).getTime() : NaN;
+  const triggerIso = !isNaN(parsedTs) ? new Date(parsedTs).toISOString() : new Date().toISOString();
 
   const tagTopicStr = [alarm.topic, alarm.jsonPath].filter(Boolean).join(' | ') || alarm.alarmKey;
 
@@ -310,7 +321,7 @@ export function recordAlarmTriggerEvent(
     unit: alarm.unit || '',
     message: alarm.message,
     color: alarm.color,
-    triggerTime: nowISO,
+    triggerTime: triggerIso,
     ackTime: null,
     resolvedTime: null,
     duration: 'ACTIVE',

@@ -21,6 +21,7 @@ interface ViewportToolbarProps {
   onFrameSelected: () => void;
   onFrameAll: () => void;
   isRuntimeMode: boolean;
+  isClientReadOnly?: boolean;
   onToggleRuntimeMode: () => void;
   onSaveScene: () => void;
   onSaveToLibrary: () => void;
@@ -52,6 +53,7 @@ export const ViewportToolbar: React.FC<ViewportToolbarProps> = ({
   onFrameSelected,
   onFrameAll,
   isRuntimeMode,
+  isClientReadOnly = false,
   onToggleRuntimeMode,
   onSaveScene,
   onSaveToLibrary,
@@ -349,20 +351,22 @@ export const ViewportToolbar: React.FC<ViewportToolbarProps> = ({
           </>
         )}
 
-        {/* Runtime Mode Switch */}
-        <button
-          type="button"
-          onClick={onToggleRuntimeMode}
-          className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition-all shadow-sm ${
-            isRuntimeMode
-              ? 'bg-amber-600 hover:bg-amber-500 text-white'
-              : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-          }`}
-          title={isRuntimeMode ? 'Switch to 3D Editor' : 'Switch to SCADA 3D Runtime'}
-        >
-          <i className={`fas ${isRuntimeMode ? 'fa-pen-to-square' : 'fa-play'} text-xs`}></i>
-          <span>{isRuntimeMode ? 'Edit Scene' : 'Run 3D'}</span>
-        </button>
+        {/* Runtime Mode Switch (hidden when locked read-only in Client Edition) */}
+        {!isClientReadOnly && (
+          <button
+            type="button"
+            onClick={onToggleRuntimeMode}
+            className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition-all shadow-sm ${
+              isRuntimeMode
+                ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+            }`}
+            title={isRuntimeMode ? 'Switch to 3D Editor' : 'Switch to SCADA 3D Runtime'}
+          >
+            <i className={`fas ${isRuntimeMode ? 'fa-pen-to-square' : 'fa-play'} text-xs`}></i>
+            <span>{isRuntimeMode ? 'Edit Scene' : 'Run 3D'}</span>
+          </button>
+        )}
 
         {/* Save Scene Button */}
         {!isRuntimeMode && (

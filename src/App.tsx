@@ -81,6 +81,7 @@ function AppContent() {
     isExitSessionModalOpen,
     setIsExitSessionModalOpen,
     isClearAllModalOpen,
+    setIsClearAllModalOpen,
     confirmModal,
     setConfirmModal,
     currentView,
@@ -178,6 +179,16 @@ function AppContent() {
   const { isDesktop, isMobile } = useDeviceCapability();
   const operatorAuth = useOperatorAuth();
   const [isBootSplashVisible, setIsBootSplashVisible] = useState(() => !sessionStorage.getItem('tasc_splash_shown'));
+
+  useEffect(() => {
+    (window as any).__tasc = {
+      appState,
+      setAppState,
+      handlePublish,
+      setCurrentView,
+      handleSelectDashboard
+    };
+  }, [appState, setAppState, handlePublish, setCurrentView, handleSelectDashboard]);
 
   // Global listener for cross-studio navigation events
   useEffect(() => {
@@ -734,6 +745,7 @@ function AppContent() {
               latestValues={latestValues}
               appState={appState}
               activeAlarms={activeAlarms}
+              activeDashboardId={activeDashboardId}
             />
           </AiErrorBoundary>
         )}
@@ -837,6 +849,7 @@ function AppContent() {
         isExportClientPackageOpen={isExportClientPackageOpen}
         setIsExportClientPackageOpen={setIsExportClientPackageOpen}
         isClearAllModalOpen={isClearAllModalOpen}
+        setIsClearAllModalOpen={setIsClearAllModalOpen}
         confirmModal={confirmModal}
         setConfirmModal={setConfirmModal}
         isClientSetupSaved={isClientSetupSaved}

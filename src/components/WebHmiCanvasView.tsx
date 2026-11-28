@@ -16,6 +16,7 @@ import { TASCGrid } from './sql';
 import { EditionManager } from '../utils/EditionManager';
 import { ColorBoxPopover } from './ColorBoxPopover';
 import { getDynamicElementTransform, evaluateMotionDynamics, evaluateRotationDynamics, getEffectiveMotionPathPoints, evaluatePanelDynamics } from '../utils/dynamicsHelper';
+import { staticTagService } from '../services/assets/staticTagService';
 import { useDeviceCapability } from '../utils/deviceDetection';
 import { HmiCanvasLeftDock } from './HmiCanvasLeftDock';
 import { HmiCanvas3dViewport } from '../3d/canvas/HmiCanvas3dViewport';
@@ -45,7 +46,10 @@ import { getSmoothCurvePath, getPipeFilletPath } from '../utils/hmiPathMath';
 import { CANVAS_PRESET_COLORS, ELEMENT_PRESET_COLORS } from './canvas/CanvasPresetColors';
 import { LiveClockWidget } from './canvas/LiveClockWidget';
 import { AiCanvasBuilderModal } from './AiCanvasBuilderModal';
+import { isWritableAccess } from '../services/ai/hmiScreenBuilder';
 import { DashboardFindReplaceModal } from './canvas/DashboardFindReplaceModal';
+import { FleetClientCard } from './canvas/FleetClientCard';
+import { AssignClientTascModal } from './modals/AssignClientTascModal';
 
 const format24HourTime = (timeStr?: string): string => {
   if (!timeStr) return '';
@@ -209,6 +213,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState<boolean>(false);
   const [findReplaceMode, setFindReplaceMode] = useState<'find' | 'replace'>('find');
   const [pulsingPanelId, setPulsingPanelId] = useState<string | null>(null);
+  const [assignFleetModalPanel, setAssignFleetModalPanel] = useState<Panel | null>(null);
 
   const handleHighlightPanel = useCallback((panelId: string) => {
     setPulsingPanelId(panelId);
@@ -221,6 +226,11 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     if (!onUpdateAppState || !appState) return;
     const currentDash = appState.dashboards.find(d => d.dashboardId === activeDashboardId) || appState.dashboards[0];
     if (!currentDash) return;
+    const limitCheck = EditionManager.fromState(appState).CanCreateWidget(appState, newPanels.length);
+    if (!limitCheck.allowed) {
+      alert(limitCheck.reason || 'Adding widgets is not allowed in this edition.');
+      return;
+    }
 
     const availableDriverTags = appState.driverTags || [];
 
@@ -235,7 +245,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         );
         if (found) {
           matchedDriverTagId = found.tagId;
-          if (found.access === 'write' || found.access === 'read_write') {
+          if (isWritableAccess(found.accessType)) {
             matchedWriteTagId = found.tagId;
           }
         }
@@ -301,6 +311,17 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     return appState.dashboards.find(d => d.dashboardId === activeDashboardId) || appState.dashboards[0];
   }, [appState.dashboards, activeDashboardId]);
 
+  const isCurrentSubScreen = Boolean(
+    activeDashboard?.isFleetSubScreen ||
+    activeDashboard?.dashboardId?.startsWith('fleet_') ||
+    activeDashboard?.dashboardName?.startsWith('[') ||
+    activeDashboard?.subCustomerPackageId
+  );
+
+  const masterDashboardId = activeDashboard?.masterDashboardId ||
+    appState.dashboards.find(d => !d.isFleetSubScreen && !d.dashboardId.startsWith('fleet_') && !d.dashboardName.startsWith('[') && d.isHome)?.dashboardId ||
+    appState.dashboards.find(d => !d.isFleetSubScreen && !d.dashboardId.startsWith('fleet_') && !d.dashboardName.startsWith('['))?.dashboardId;
+
   const updateDashboardCanvasSettings = useCallback((updates: Partial<Dashboard>) => {
     if (!onUpdateAppState) return;
     const updatedDashboards = appState.dashboards.map(d => {
@@ -335,10 +356,11 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       setIsAutoFit(true);
       setZoomLevel(1.0);
       setPanPosition({ x: 0, y: 0 });
+      updateDashboardCanvasSettings({ zoomLevel: 1.0, isAutoFit: true });
     };
     const handleToggleFillEvent = () => {
       const nextMode: CanvasFitMode = canvasFitMode === 'stretch' ? 'uniform' : 'stretch';
-      updateDashboardCanvasSettings({ canvasFitMode: nextMode });
+      updateDashboardCanvasSettings({ canvasFitMode: nextMode, isAutoFit: true });
     };
     window.addEventListener('hmi-restore-autofit', handleRestoreEvent);
     window.addEventListener('hmi-toggle-fill-mode', handleToggleFillEvent);
@@ -347,6 +369,23 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       window.removeEventListener('hmi-toggle-fill-mode', handleToggleFillEvent);
     };
   }, [canvasFitMode, updateDashboardCanvasSettings]);
+
+  // Isolate zoom level, scaling mode, and pan position strictly per dashboard screen
+  useEffect(() => {
+    const currentDash = appState.dashboards.find(d => d.dashboardId === activeDashboardId) || appState.dashboards[0];
+    if (currentDash) {
+      setZoomLevel(currentDash.zoomLevel !== undefined ? currentDash.zoomLevel : 1.0);
+      setIsAutoFit(currentDash.isAutoFit !== undefined ? currentDash.isAutoFit : true);
+      setPanPosition({ x: 0, y: 0 });
+    }
+  }, [activeDashboardId]);
+
+  const handleUpdateZoom = useCallback((newZoom: number, autoFit = false) => {
+    const clamped = Math.min(2.0, Math.max(0.5, Number(newZoom.toFixed(2))));
+    setZoomLevel(clamped);
+    setIsAutoFit(autoFit);
+    updateDashboardCanvasSettings({ zoomLevel: clamped, isAutoFit: autoFit });
+  }, [updateDashboardCanvasSettings]);
 
   useEffect(() => {
     const updateDimensions = () => {
@@ -374,6 +413,14 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     return appState.panels.filter(p => p.dashboardId === activeDashboardId);
   }, [appState.panels, activeDashboardId]);
 
+  const hasReturnBtnPanel = useMemo(() => {
+    return activeScreenPanels.some(p =>
+      p.panelId?.includes('_return_btn_') ||
+      p.panelName === 'Return to Master Fleet' ||
+      (p.type === PanelType.SCREEN_JUMP && p.targetScreenId === masterDashboardId)
+    );
+  }, [activeScreenPanels, masterDashboardId]);
+
   // Dynamic Content Bounding Box Calculation (Target Resolution if specified, otherwise auto-scan)
   const contentBounds = useMemo(() => {
     if (isFixedResolution && fixedWidth > 0 && fixedHeight > 0) {
@@ -399,6 +446,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
     let maxY = -Infinity;
 
     for (const p of activeScreenPanels) {
+      // Exclude return button from content bounds calculation so it anchors cleanly to SCADA layout
+      if (p.panelId?.includes('_return_btn_') || p.panelName === 'Return to Master Fleet') continue;
       const left = Number(p.x || 0);
       const top = Number(p.y || 0);
       const right = left + Number(p.w || 180);
@@ -1511,7 +1560,11 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
         const zoomDelta = e.deltaY < 0 ? 0.05 : -0.05;
-        setZoomLevel(prev => Math.min(2.0, Math.max(0.5, Number((prev + zoomDelta).toFixed(2)))));
+        setZoomLevel(prev => {
+          const next = Math.min(2.0, Math.max(0.5, Number((prev + zoomDelta).toFixed(2))));
+          updateDashboardCanvasSettings({ zoomLevel: next, isAutoFit: false });
+          return next;
+        });
       }
     };
 
@@ -1539,6 +1592,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         const scaleFactor = currentDist / touchStartDistRef.current;
         const newZoom = Math.min(2.0, Math.max(0.5, Number((touchStartZoomRef.current * scaleFactor).toFixed(2))));
         setZoomLevel(newZoom);
+        updateDashboardCanvasSettings({ zoomLevel: newZoom, isAutoFit: false });
       } else if (e.touches.length === 1 && isPanning && canvasRef.current) {
         e.preventDefault();
         const touch = e.touches[0];
@@ -1568,6 +1622,19 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
 
   // Ensure panels have default x, y, w, h if missing
   const getPanelPos = (p: Panel, index: number) => {
+    // Position Return to Master Fleet button at Top-Left of SCADA canvas, nested neatly inside header banner
+    const isReturnBtn = p.panelId?.includes('_return_btn_') || p.panelName === 'Return to Master Fleet';
+    if (isReturnBtn) {
+      const btnW = 215;
+      const btnH = 38;
+      return {
+        x: (p.x !== undefined && p.x !== 20) ? p.x : 36,
+        y: (p.y !== undefined && p.y !== 20) ? p.y : 8,
+        w: btnW,
+        h: btnH
+      };
+    }
+
     const isGridTable = p.type === PanelType.TASC_GRID || (p.type as string) === 'tasc_grid';
     const defaultWidth = p.type === PanelType.STATIC_TEXT ? 220 : p.type === PanelType.LED ? 140 : p.type === PanelType.SLIDER ? 200 : p.type === PanelType.CANVAS_3D ? 400 : isGridTable ? 560 : 180;
     const defaultHeight = p.type === PanelType.STATIC_TEXT ? 45 : p.type === PanelType.LED ? 60 : p.type === PanelType.SLIDER ? 75 : p.type === PanelType.CANVAS_3D ? 320 : isGridTable ? 320 : 70;
@@ -3394,6 +3461,13 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       return;
     }
 
+    if (panel.type === PanelType.FLEET_CLIENT_CARD && panel.targetDashboardId) {
+      if (onSelectDashboard) {
+        onSelectDashboard(panel.targetDashboardId);
+      }
+      return;
+    }
+
     if (effectiveEditMode) return;
 
     const dynEval = evaluatePanelDynamics(panel, latestValues, panels);
@@ -3411,13 +3485,13 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       if (now - (lastToggleClickTimeRef.current[panel.panelId] || 0) < 400) return;
       lastToggleClickTimeRef.current[panel.panelId] = now;
 
-      const liveData = latestValues[panel.panelId] || (panel.topic ? latestValues[panel.topic] : undefined);
+      const liveData = latestValues[panel.panelId] || (panel.driverTagId ? latestValues[panel.driverTagId] : undefined) || (panel.topic ? latestValues[panel.topic] : undefined);
       const currentVal = liveData?.val;
       const onVal = panel.payloadOn ?? '1';
       const offVal = panel.payloadOff ?? '0';
-      const newPayload = String(currentVal) === String(onVal) ? offVal : onVal;
+      const newPayload = (currentVal === true || String(currentVal) === '1' || String(currentVal).toLowerCase() === 'true' || String(currentVal) === String(onVal)) ? offVal : onVal;
 
-      const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim();
+      const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim() || panel.panelId;
       if (onPublish && targetTopic) {
         const formatted = formatPublishPayload(newPayload, panel);
         onPublish(targetTopic, formatted);
@@ -3438,7 +3512,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         if (now - (lastToggleClickTimeRef.current[panel.panelId] || 0) < 400) return;
         lastToggleClickTimeRef.current[panel.panelId] = now;
 
-        const liveData = latestValues[panel.panelId] || (panel.topic ? latestValues[panel.topic] : undefined);
+        const liveData = latestValues[panel.panelId] || (panel.driverTagId ? latestValues[panel.driverTagId] : undefined) || (panel.topic ? latestValues[panel.topic] : undefined);
         const currentVal = liveData?.val;
         const isCurrentlyOn = String(currentVal) === String(onVal);
         const nextPayload = isCurrentlyOn ? offVal : onVal;
@@ -3466,7 +3540,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
       setKeypadConfig({ isOpen: false });
       return;
     }
-    const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim();
+    const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
     if (onPublish && targetTopic) {
       const formatted = formatPublishPayload(newVal, panel);
       onPublish(targetTopic, formatted);
@@ -3975,7 +4049,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                 <div className="flex items-center space-x-0.5 bg-slate-950 px-1 py-0.5 rounded-xl border border-slate-800 shrink-0" title="Canvas Zoom Level">
                   <button
                     type="button"
-                    onClick={() => setZoomLevel(prev => Math.max(0.5, Number((prev - 0.1).toFixed(1))))}
+                    onClick={() => handleUpdateZoom(zoomLevel - 0.1, false)}
                     disabled={zoomLevel <= 0.5}
                     className="w-4 h-4 flex items-center justify-center rounded bg-slate-900 hover:bg-slate-800 text-slate-300 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-[9px] cursor-pointer"
                     title="Zoom Out (-10%)"
@@ -3983,7 +4057,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                     <i className="fas fa-minus"></i>
                   </button>
                   <span
-                    onClick={() => setZoomLevel(1.0)}
+                    onClick={() => handleUpdateZoom(1.0, true)}
                     className="text-[11px] font-mono font-bold text-sky-300 hover:text-white cursor-pointer px-0.5 min-w-[32px] text-center"
                     title="Click to Reset Zoom to 100%"
                   >
@@ -3991,7 +4065,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setZoomLevel(prev => Math.min(2.0, Number((prev + 0.1).toFixed(1))))}
+                    onClick={() => handleUpdateZoom(zoomLevel + 0.1, false)}
                     disabled={zoomLevel >= 2.0}
                     className="w-4 h-4 flex items-center justify-center rounded bg-slate-900 hover:bg-slate-800 text-slate-300 disabled:opacity-30 disabled:cursor-not-allowed transition-colors text-[9px] cursor-pointer"
                     title="Zoom In (+10%)"
@@ -4022,7 +4096,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                     type="button"
                     onClick={() => {
                       if (!isAutoFit) setIsAutoFit(true);
-                      updateDashboardCanvasSettings({ canvasFitMode: 'stretch' });
+                      updateDashboardCanvasSettings({ canvasFitMode: 'stretch', isAutoFit: true });
                     }}
                     className={`px-1.5 py-0.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1 cursor-pointer ${isAutoFit && canvasFitMode === 'stretch'
                       ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/50 shadow-sm'
@@ -4038,7 +4112,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                     type="button"
                     onClick={() => {
                       if (!isAutoFit) setIsAutoFit(true);
-                      updateDashboardCanvasSettings({ canvasFitMode: 'uniform' });
+                      updateDashboardCanvasSettings({ canvasFitMode: 'uniform', isAutoFit: true });
                     }}
                     className={`px-1.5 py-0.5 rounded-lg text-xs font-bold transition-all flex items-center space-x-1 cursor-pointer ${isAutoFit && canvasFitMode === 'uniform'
                       ? 'bg-sky-500/20 text-sky-300 border border-sky-500/50 shadow-sm'
@@ -4902,6 +4976,21 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                   }
                 }
 
+                // Static / SQLite / TASC Asset Tag fallback
+                if (!liveData) {
+                  const staticHit = staticTagService.findEntry(panel.driverTagId)
+                    || staticTagService.findEntry(panel.topic)
+                    || staticTagService.findEntry(panel.jsonPath)
+                    || staticTagService.findEntry(dynamicTag);
+                  if (staticHit !== undefined) {
+                    liveData = {
+                      val: staticHit.value,
+                      time: new Date(staticHit.updatedAt).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                      quality: 'good'
+                    };
+                  }
+                }
+
                 const liveValue = liveData?.val;
                 const rawStringValue = liveValue !== undefined && liveValue !== null ? String(liveValue) : '';
 
@@ -4936,6 +5025,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                   (panel.type as string) === 'label' ||
                   panel.type === PanelType.CLOCK ||
                   panel.type === PanelType.SCREEN_JUMP ||
+                  panel.type === PanelType.FLEET_CLIENT_CARD ||
+                  (panel.type as string) === 'fleet_client_card' ||
                   is3dCanvas ||
                   isTascGrid ||
                   (!hasAnyBinding);
@@ -5366,7 +5457,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                         const swHeight = Math.max(18, Math.round(swWidth * 0.52));
                         const knobSize = Math.max(12, swHeight - 6);
                         const align = panel.textAlign || 'left';
-                        const isOn = String(liveValue) === String(panel.payloadOn ?? '1');
+                        const isOn = liveValue === true || String(liveValue) === '1' || String(liveValue).toLowerCase() === 'true' || String(liveValue) === String(panel.payloadOn ?? '1');
 
                         return (
                           <div
@@ -5406,8 +5497,9 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                 lastToggleClickTimeRef.current[panel.panelId] = now;
 
                                 const targetVal = isOn ? (panel.payloadOff ?? '0') : (panel.payloadOn ?? '1');
-                                if (onPublish) {
-                                  onPublish(panel.publishTopic || panel.topic, formatPublishPayload(targetVal, panel));
+                                const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim() || panel.panelId;
+                                if (onPublish && targetTopic) {
+                                  onPublish(targetTopic, formatPublishPayload(targetVal, panel));
                                 }
                               }}
                               className={`border-2 transition-all flex items-center shrink-0 ${isInterlocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'} ${isOn
@@ -5435,14 +5527,26 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                           </div>
                         );
                       })()
+                    ) : panel.type === PanelType.FLEET_CLIENT_CARD ? (
+                      /* Multi-Client Central Fleet Tile */
+                      <FleetClientCard
+                        panel={panel}
+                        latestValues={latestValues}
+                        brokerStatusMap={store.brokerStatusMap}
+                        effectiveEditMode={effectiveEditMode}
+                        onSelectDashboard={onSelectDashboard}
+                        onOpenAssignModal={(p) => setAssignFleetModalPanel(p)}
+                        allConnections={appState.connections}
+                      />
                     ) : panel.type === PanelType.SCREEN_JUMP ? (
                       /* Screen Navigation Button */
                       (() => {
-                        const jumpFontSize = panel.fontSize ? Number(panel.fontSize) : 13;
-                        const iconFontSize = Math.max(10, Math.round(jumpFontSize * 0.85));
+                        const isReturnBtn = panel.panelId?.includes('_return_btn_') || panel.panelName === 'Return to Master Fleet';
+                        const jumpFontSize = isReturnBtn ? 10 : (panel.fontSize ? Number(panel.fontSize) : 13);
+                        const iconFontSize = Math.max(9, Math.round(jumpFontSize * 0.85));
                         const alignJustify = panel.textAlign === 'center' ? 'justify-center' : panel.textAlign === 'right' ? 'justify-end' : 'justify-between';
                         return (
-                          <div className="w-full h-full p-1.5 flex items-center justify-center">
+                          <div className={`w-full h-full ${isReturnBtn ? 'p-1' : 'p-1.5'} flex items-center justify-center`}>
                             <button
                               type="button"
                               disabled={effectiveEditMode}
@@ -5455,21 +5559,22 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                 backgroundColor: panel.bgColor,
                                 borderColor: panel.borderColor,
                                 color: panel.textColor || '#e0f2fe',
-                                fontSize: `${jumpFontSize}px`
+                                fontSize: `${jumpFontSize}px`,
+                                letterSpacing: isReturnBtn ? '-0.02em' : undefined
                               }}
-                              className={`w-full h-full rounded-xl bg-gradient-to-r from-sky-900/80 to-indigo-900/80 hover:from-sky-700 hover:to-indigo-700 border-2 border-sky-400 text-sky-100 font-extrabold uppercase tracking-wider px-3 py-1 flex items-center ${alignJustify} shadow-lg active:scale-95 transition-all cursor-pointer`}
+                              className={`w-full h-full rounded-xl bg-gradient-to-r from-sky-900/80 to-indigo-900/80 hover:from-sky-700 hover:to-indigo-700 border-2 border-sky-400 text-sky-100 font-extrabold uppercase ${isReturnBtn ? 'px-2 py-0.5 tracking-tight' : 'px-3 py-1 tracking-wider'} flex items-center ${alignJustify} shadow-lg active:scale-95 transition-all cursor-pointer`}
                             >
-                              <div className={`flex items-center space-x-2 ${panel.textWrap ? 'min-w-0 flex-1' : 'truncate'}`}>
+                              <div className={`flex items-center ${isReturnBtn ? 'space-x-1.5' : 'space-x-2'} ${panel.textWrap ? 'min-w-0 flex-1' : 'truncate'}`}>
                                 <i
                                   className="fas fa-desktop text-sky-400 shrink-0"
                                   style={{ fontSize: `${iconFontSize}px`, color: panel.textColor ? `${panel.textColor}dd` : undefined }}
                                 ></i>
-                                <span className={panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate'} style={{ color: panel.textColor || '#e0f2fe' }}>
+                                <span className={panel.textWrap ? 'break-words whitespace-normal leading-tight' : 'truncate whitespace-nowrap'} style={{ color: panel.textColor || '#e0f2fe' }}>
                                   {panel.panelName || 'JUMP SCREEN'}
                                 </span>
                               </div>
                               <i
-                                className="fas fa-arrow-right text-sky-400 shrink-0 ml-1.5"
+                                className={`fas fa-arrow-right text-sky-400 shrink-0 ${isReturnBtn ? 'ml-1' : 'ml-1.5'}`}
                                 style={{ fontSize: `${iconFontSize}px`, color: panel.textColor ? `${panel.textColor}dd` : undefined }}
                               ></i>
                             </button>
@@ -5544,7 +5649,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                               if (isInterlocked) return;
                               const val = Number(e.target.value);
                               setSliderValues(prev => ({ ...prev, [panel.panelId]: val }));
-                              const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim();
+                              const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
                               if (onPublish && targetTopic) {
                                 onPublish(targetTopic, formatPublishPayload(val, panel));
                               }
@@ -6099,7 +6204,7 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                             </div>
                           </div>
                         );
-                      })(String(liveValue) === String(panel.payloadOn ?? '1'))
+                      })(liveValue === true || String(liveValue) === '1' || String(liveValue).toLowerCase() === 'true' || String(liveValue) === String(panel.payloadOn ?? '1'))
                     ) : panel.type === PanelType.COMBO_BOX ? (
                       /* Combo Box Dropdown Element */
                       (() => {
@@ -6118,7 +6223,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                 e.stopPropagation();
                                 if (isInterlocked) return;
                                 const selectedVal = e.target.value;
-                                if (onPublish) onPublish(panel.publishTopic || panel.topic, formatPublishPayload(selectedVal, panel));
+                                const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
+                                if (onPublish && targetTopic) onPublish(targetTopic, formatPublishPayload(selectedVal, panel));
                               }}
                               style={{ color: panel.textColor || '#fcd34d', fontSize: `${selectFontSize}px` }}
                               className={`w-full bg-slate-950 border border-slate-700 font-bold rounded-lg px-2 py-1.5 outline-none font-mono ${isInterlocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
@@ -6156,7 +6262,8 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
                                       e.preventDefault();
                                       e.stopPropagation();
                                       if (effectiveEditMode || isInterlocked) return;
-                                      if (onPublish) onPublish(panel.publishTopic || panel.topic, formatPublishPayload(opt.value, panel));
+                                      const targetTopic = panel.publishTopic?.trim() || panel.topic?.trim() || panel.driverWriteTagId?.trim() || panel.driverTagId?.trim();
+                                      if (onPublish && targetTopic) onPublish(targetTopic, formatPublishPayload(opt.value, panel));
                                     }}
                                     style={{ fontSize: `${radioFontSize}px` }}
                                     className={`px-2 py-1 rounded-lg font-semibold flex items-center space-x-1.5 border transition-colors ${isInterlocked ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
@@ -7851,6 +7958,41 @@ export const WebHmiCanvasView: React.FC<WebHmiCanvasViewProps> = ({
         }}
         initialMode={findReplaceMode}
       />
+
+      {/* Assign Sub-Customer .tasc Package Modal */}
+      {assignFleetModalPanel && (
+        <AssignClientTascModal
+          isOpen={!!assignFleetModalPanel}
+          onClose={() => setAssignFleetModalPanel(null)}
+          panel={assignFleetModalPanel}
+          appState={appState}
+          onSaveFleetPanel={(updatedPanel, newAppState) => {
+            if (onUpdateAppState) {
+              onUpdateAppState(newAppState);
+            } else if (store.setAppState) {
+              store.setAppState(newAppState);
+            }
+            setAssignFleetModalPanel(null);
+          }}
+        />
+      )}
+
+      {/* Floating Top-Left "Return to Master Fleet" Button when inside sub-customer screens without canvas button */}
+      {isCurrentSubScreen && masterDashboardId && !hasReturnBtnPanel && (
+        <div className="fixed top-16 left-6 z-50 pointer-events-auto">
+          <button
+            type="button"
+            onClick={() => {
+              if (onSelectDashboard) onSelectDashboard(masterDashboardId);
+            }}
+            className="group flex items-center space-x-2 px-3 py-1.5 rounded-xl bg-slate-900/95 hover:bg-sky-950 text-sky-400 hover:text-sky-300 border border-sky-500/50 hover:border-sky-400 shadow-2xl backdrop-blur-xl transition-all cursor-pointer hover:scale-105 active:scale-95"
+            title="Return back to Master Fleet Dashboard"
+          >
+            <i className="fas fa-arrow-left text-xs group-hover:-translate-x-1 transition-transform"></i>
+            <span className="font-extrabold text-[11px] tracking-wide uppercase">Return to Master Fleet</span>
+          </button>
+        </div>
+      )}
 
     </div>
   );

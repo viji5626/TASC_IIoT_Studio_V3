@@ -49,8 +49,8 @@ export interface JevRcaResult {
   immediate_rec_safety_action: string;
   subsystem_target: string;
   secondary_damage_risk: string;
-  confidence: number;
-  latencyMs: number;
+  confidence?: number;
+  latencyMs?: number;
   backend?: string;
   probabilities?: Record<string, Record<string, number>>;
   answers?: Record<string, string>;
@@ -61,8 +61,8 @@ export interface JevTriageResult {
   target_subsystem: string;
   immediate_action: string;
   operator_notification: string;
-  confidence: number;
-  latencyMs: number;
+  confidence?: number;
+  latencyMs?: number;
   backend?: string;
   probabilities?: Record<string, Record<string, number>>;
   answers?: Record<string, string>;
@@ -166,7 +166,8 @@ class PythonBridgeClient {
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 400);
+      // Embedding the query takes well over 400 ms on CPU, especially the first call
+      const timeoutId = setTimeout(() => controller.abort(), 2500);
 
       const res = await fetch('/api/ai/daemon/evaluate', {
         method: 'POST',
@@ -314,13 +315,16 @@ class PythonBridgeClient {
    * embedded_gguf provider — prevents the "reset to settings" bug.
    */
   public async runSlmChatInference(
-    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+    messages: any[],                 // OpenAI chat format, including tool / tool_calls messages
     maxTokens: number = 1024,
-    temperature: number = 0.1
+    temperature: number = 0.1,
+    tools: any[] = []                // OpenAI tool schemas; needs llama-server started with --jinja
   ): Promise<{
     status: string;
     engine?: string;
     text?: string;
+    toolCalls?: Array<{ id: string; name: string; arguments: string }>;
+    toolsUnsupported?: boolean;
     tokensPerSec?: number;
     executionTimeMs?: number;
   }> {
@@ -334,7 +338,7 @@ class PythonBridgeClient {
         body: JSON.stringify({
           command: 'LOCAL_SLM_INFERENCE',
           requestId: `slm_chat_${Date.now()}`,
-          payload: { messages, maxTokens, temperature }
+          payload: { messages, maxTokens, temperature, tools }
         })
       });
       if (!res.ok) return { status: 'ERROR', text: 'Local GGUF inference endpoint offline' };
@@ -385,9 +389,9 @@ class PythonBridgeClient {
           immediate_rec_safety_action: data.answers.immediate_rec_safety_action || '',
           subsystem_target: data.answers.subsystem_target || '',
           secondary_damage_risk: data.answers.secondary_damage_risk || '',
-          confidence: data.confidence?.primary_root_cause ?? 0.85,
+          confidence: data.confidence?.primary_root_cause,
           latencyMs: data.executionTimeMs ?? Math.round((performance.now() - start) * 10) / 10,
-          backend: data.backend || 'laya-english',
+          backend: data.backend || 'unknown',
           probabilities: data.probabilities,
           answers: data.answers
         };
@@ -433,9 +437,9 @@ class PythonBridgeClient {
           target_subsystem: data.answers.target_subsystem || '',
           immediate_action: data.answers.immediate_action || '',
           operator_notification: data.answers.operator_notification || '',
-          confidence: data.confidence?.severity ?? 0.9,
+          confidence: data.confidence?.severity,
           latencyMs: data.executionTimeMs ?? Math.round((performance.now() - start) * 10) / 10,
-          backend: data.backend || 'laya-english',
+          backend: data.backend || 'unknown',
           probabilities: data.probabilities,
           answers: data.answers
         };

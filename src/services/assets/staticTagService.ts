@@ -1,7 +1,8 @@
 /**
- * Static & Local Memory Tag Service
+ * Static & Local Memory Tag Service (SQLite-Backed + Reactive Cache)
  * Provides persistent memory registers, recipe parameters, and setpoints
- * stored in browser LocalStorage / IndexedDB and synced to backend SQLite.
+ * stored in backend SQLite (`data/tasc_scada.sqlite` via `/api/udm/static-tags`)
+ * with instant in-memory + localStorage caching for <1ms HMI canvas reads/writes.
  */
 
 const STORAGE_KEY = 'tasc_static_asset_tags_v1';
@@ -11,6 +12,8 @@ export interface StaticTagEntry {
   path: string;
   value: string | number | boolean;
   dataType: 'Float' | 'Integer' | 'Boolean' | 'String';
+  unit?: string;
+  description?: string;
   updatedAt: string;
 }
 
@@ -20,6 +23,27 @@ class StaticTagService {
 
   constructor() {
     this.loadFromStorage();
+    if (typeof window !== 'undefined') {
+      this.syncFromServer();
+    }
+  }
+
+  private castValue(
+    value: string | number | boolean,
+    dataType: 'Float' | 'Integer' | 'Boolean' | 'String'
+  ): string | number | boolean {
+    if (dataType === 'Float') {
+      const n = parseFloat(String(value));
+      return isNaN(n) ? 0 : n;
+    }
+    if (dataType === 'Integer') {
+      const n = parseInt(String(value), 10);
+      return isNaN(n) ? 0 : n;
+    }
+    if (dataType === 'Boolean') {
+      return String(value).toLowerCase() === 'true' || value === 1 || value === '1' || value === true;
+    }
+    return String(value);
   }
 
   /**
@@ -41,6 +65,35 @@ class StaticTagService {
   }
 
   /**
+   * Pulls persisted static tags from backend SQLite (`/api/udm/static-tags`)
+   */
+  public async syncFromServer(): Promise<StaticTagEntry[]> {
+    try {
+      const res = await fetch('/api/udm/static-tags');
+      if (!res.ok) return this.getAllStaticTags();
+      const data = await res.json();
+      if (data.success && Array.isArray(data.tags)) {
+        for (const t of data.tags) {
+          const dt = (t.dataType || 'Float') as StaticTagEntry['dataType'];
+          this.memoryCache.set(t.tagId, {
+            tagId: t.tagId,
+            path: t.path,
+            value: this.castValue(t.value, dt),
+            dataType: dt,
+            unit: t.unit || '',
+            description: t.description || '',
+            updatedAt: t.updatedAt || new Date().toISOString()
+          });
+        }
+        this.persist();
+      }
+    } catch {
+      // Offline / headless fallback uses localStorage cache
+    }
+    return this.getAllStaticTags();
+  }
+
+  /**
    * Saves cache to localStorage
    */
   private persist(): void {
@@ -53,55 +106,74 @@ class StaticTagService {
   }
 
   /**
-   * Reads a static tag value by tagId or path
+   * Finds a StaticTagEntry by tagId, path, ac:path, or Asset:path
    */
-  public getTagValue(tagIdOrPath: string): string | number | boolean | undefined {
+  public findEntry(tagIdOrPath?: string): StaticTagEntry | undefined {
+    if (!tagIdOrPath) return undefined;
     if (!this.initialized) this.loadFromStorage();
-    
-    // Direct TagID match
-    const entry = this.memoryCache.get(tagIdOrPath);
-    if (entry !== undefined) return entry.value;
 
-    // Search by Path (e.g. "Plant/Pumps/Pump_01/Speed_SP")
-    for (const val of this.memoryCache.values()) {
-      if (val.path.toLowerCase() === tagIdOrPath.toLowerCase()) {
-        return val.value;
+    const clean = String(tagIdOrPath).trim().replace(/^(ac:|Asset:)/i, '');
+    const direct = this.memoryCache.get(tagIdOrPath) || this.memoryCache.get(clean);
+    if (direct) return direct;
+
+    const lower = clean.toLowerCase();
+    for (const entry of this.memoryCache.values()) {
+      const entryPath = entry.path.replace(/^(ac:|Asset:)/i, '').toLowerCase();
+      if (entryPath === lower || entryPath.endsWith(`/${lower}`)) {
+        return entry;
       }
     }
     return undefined;
   }
 
   /**
-   * Writes/updates a static tag value
+   * Reads a static tag value by tagId or path
+   */
+  public getTagValue(tagIdOrPath: string): string | number | boolean | undefined {
+    return this.findEntry(tagIdOrPath)?.value;
+  }
+
+  /**
+   * Writes/updates a static tag value (local cache + backend SQLite persistence)
    */
   public setTagValue(
     tagId: string,
     path: string,
     value: string | number | boolean,
-    dataType: 'Float' | 'Integer' | 'Boolean' | 'String' = 'Float'
+    dataType: 'Float' | 'Integer' | 'Boolean' | 'String' = 'Float',
+    meta?: { unit?: string; description?: string; syncSqlite?: boolean }
   ): void {
-    let castedVal: string | number | boolean = value;
-
-    if (dataType === 'Float') {
-      castedVal = parseFloat(String(value)) || 0;
-    } else if (dataType === 'Integer') {
-      castedVal = parseInt(String(value), 10) || 0;
-    } else if (dataType === 'Boolean') {
-      castedVal = String(value).toLowerCase() === 'true' || value === 1 || value === true;
-    } else {
-      castedVal = String(value);
-    }
+    const castedVal = this.castValue(value, dataType);
+    const existing = this.memoryCache.get(tagId);
 
     const entry: StaticTagEntry = {
       tagId,
       path,
       value: castedVal,
       dataType,
+      unit: meta?.unit ?? existing?.unit ?? '',
+      description: meta?.description ?? existing?.description ?? '',
       updatedAt: new Date().toISOString()
     };
 
     this.memoryCache.set(tagId, entry);
     this.persist();
+
+    // Persist to backend SQLite (`/api/udm/static-tags`) which also evaluates Triggers & Historian
+    if (typeof fetch !== 'undefined' && meta?.syncSqlite !== false) {
+      fetch('/api/udm/static-tags', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tagId: entry.tagId,
+          path: entry.path,
+          value: String(entry.value),
+          dataType: entry.dataType,
+          unit: entry.unit,
+          description: entry.description
+        })
+      }).catch(() => {});
+    }
 
     // Dispatch global event for reactive HMI canvas and Alarm update
     if (typeof window !== 'undefined') {
@@ -110,6 +182,17 @@ class StaticTagService {
           detail: entry
         })
       );
+    }
+  }
+
+  /**
+   * Deletes a static tag from local cache and SQLite
+   */
+  public deleteTag(tagId: string): void {
+    this.memoryCache.delete(tagId);
+    this.persist();
+    if (typeof fetch !== 'undefined') {
+      fetch(`/api/udm/static-tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' }).catch(() => {});
     }
   }
 

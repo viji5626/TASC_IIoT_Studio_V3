@@ -20,10 +20,31 @@ export class ViewportEngine {
   // Render loop control
   private animationFrameId: number | null = null;
   private isRunning: boolean = false;
-  private clock: THREE.Clock = new THREE.Clock();
+  private isContextLost: boolean = false;
+  private lastFrameTimeMs: number = 0;
 
   // Callbacks for hooks inside render loop
   private onRenderTickCallbacks: Set<(delta: number) => void> = new Set();
+
+  private handleVisibilityChange = (): void => {
+    if (typeof document === 'undefined') return;
+    if (document.hidden) {
+      this.stop();
+    } else if (!this.isContextLost) {
+      this.start();
+    }
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.isContextLost = true;
+    this.stop();
+  };
+
+  private handleContextRestored = (): void => {
+    this.isContextLost = false;
+    this.start();
+  };
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -44,7 +65,7 @@ export class ViewportEngine {
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
@@ -83,7 +104,14 @@ export class ViewportEngine {
       fogFar: 80
     });
 
-    // 5. Start render loop
+    // 5. Lifecycle & context listeners
+    canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+
+    // 6. Start render loop
     this.start();
   }
 
@@ -144,9 +172,11 @@ export class ViewportEngine {
    * Render loop tick running at up to 60/120 FPS.
    */
   private render = (): void => {
-    if (!this.isRunning) return;
+    if (!this.isRunning || this.isContextLost) return;
 
-    const delta = this.clock.getDelta();
+    const now = performance.now();
+    const delta = this.lastFrameTimeMs > 0 ? Math.min((now - this.lastFrameTimeMs) / 1000, 0.1) : 0.016;
+    this.lastFrameTimeMs = now;
 
     // 1. Execute registered tick listeners (Animations, Telemetry transformations)
     this.onRenderTickCallbacks.forEach(cb => {
@@ -168,10 +198,19 @@ export class ViewportEngine {
     this.animationFrameId = requestAnimationFrame(this.render);
   };
 
+  public renderNow(): void {
+    if (this.isContextLost) return;
+    try {
+      this.renderer.render(this.scene, this.cameraManager.activeCamera);
+    } catch {
+      // ignore during teardown
+    }
+  }
+
   public start(): void {
     if (this.isRunning) return;
     this.isRunning = true;
-    this.clock.start();
+    this.lastFrameTimeMs = performance.now();
     this.render();
   }
 
@@ -201,28 +240,48 @@ export class ViewportEngine {
   public dispose(): void {
     this.stop();
     this.onRenderTickCallbacks.clear();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+    const canvas = this.renderer.domElement;
+    if (canvas) {
+      canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+      canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+    }
 
     // Dispose helpers
     if (this.gridHelper) this.gridHelper.dispose();
     if (this.axesHelper) this.axesHelper.dispose();
 
-    // Dispose lighting & materials
-    this.lightingManager.dispose();
-    this.materialManager.dispose();
+    // Traverse scene and dispose geometries, non-cached materials, and textures
+    const textureKeys = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap'] as const;
+    const disposeMaterialAndTextures = (mat: THREE.Material) => {
+      const m = mat as any;
+      textureKeys.forEach(k => {
+        if (m[k] && typeof m[k].dispose === 'function') m[k].dispose();
+      });
+      if (!this.materialManager.isCachedMaterial(mat)) {
+        mat.dispose();
+      }
+    };
 
-    // Traverse scene and dispose meshes
     this.scene.traverse(obj => {
-      if (obj instanceof THREE.Mesh) {
-        if (obj.geometry) obj.geometry.dispose();
-        if (obj.material) {
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach(m => m.dispose());
-          } else {
-            obj.material.dispose();
-          }
+      const anyObj = obj as any;
+      if (anyObj.geometry && !anyObj.geometry.userData?.sharedGeometry && typeof anyObj.geometry.dispose === 'function') {
+        anyObj.geometry.dispose();
+      }
+      if (anyObj.material) {
+        if (Array.isArray(anyObj.material)) {
+          anyObj.material.forEach(disposeMaterialAndTextures);
+        } else {
+          disposeMaterialAndTextures(anyObj.material);
         }
       }
     });
+
+    // Dispose lighting & cached materials
+    this.lightingManager.dispose();
+    this.materialManager.dispose();
 
     // Dispose renderer and detach DOM element
     if (this.renderer.domElement && this.renderer.domElement.parentElement) {

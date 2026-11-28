@@ -2,6 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { AppState, ClientRuntimeFeatures } from '../types';
 import { generateClientPackage } from '../utils/clientSecurity';
 import { operatorAuthClient } from '../services/operatorAuthClientService';
+import { ScenePersistence } from '../3d/persistence/ScenePersistence';
+import { ProjectLibrary } from '../3d/library/ProjectLibrary';
+import { Ai3dAssetService } from '../services/Ai3dAssetService';
+import { CadStorage } from '../3d/cad/CadStorage';
 
 interface ExportClientPackageModalProps {
   isOpen: boolean;
@@ -64,10 +68,21 @@ const ExportClientPackageModal: React.FC<ExportClientPackageModalProps> = ({
     setSuccessMsg(null);
 
     try {
+      const scenes3d = ScenePersistence.loadAllScenes();
+      const assemblies3d = ProjectLibrary.getAll();
+      const ai3dAssets = Ai3dAssetService.loadAssets();
+      const cadModels3d = await CadStorage.exportRecordsBase64();
+
       const packageData = {
         connections: appState.connections,
         dashboards: appState.dashboards,
-        panels: appState.panels
+        panels: appState.panels,
+        driverConnections: appState.driverConnections || [],
+        driverTags: appState.driverTags || [],
+        scenes3d,
+        assemblies3d,
+        ai3dAssets,
+        cadModels3d
       };
 
       // Fetch operator credentials from server to bundle in the package ONLY if operator security is enabled

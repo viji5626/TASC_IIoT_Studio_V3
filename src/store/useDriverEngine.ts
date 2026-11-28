@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, Dispatch, SetStateAction } from 'react';
+import { useState, useEffect, useRef, useCallback, Dispatch, SetStateAction, MutableRefObject } from 'react';
 import { 
   AppState, 
   Panel, 
@@ -15,6 +15,7 @@ export interface UseDriverEngineProps {
   activePanels: Panel[];
   setLatestValues: Dispatch<SetStateAction<Record<string, any>>>;
   setHistoryValues: Dispatch<SetStateAction<Record<string, { value: number; time: string; timestampMs?: number }[]>>>;
+  driverBridgeClientRef?: MutableRefObject<DriverBridgeClient | null>;
 }
 
 export function useDriverEngine({
@@ -22,9 +23,11 @@ export function useDriverEngine({
   setAppState,
   activePanels,
   setLatestValues,
-  setHistoryValues
+  setHistoryValues,
+  driverBridgeClientRef: externalClientRef
 }: UseDriverEngineProps) {
-  const driverBridgeClientRef = useRef<DriverBridgeClient | null>(null);
+  const internalClientRef = useRef<DriverBridgeClient | null>(null);
+  const driverBridgeClientRef = externalClientRef || internalClientRef;
   const lastSubscribedKeyRef = useRef<string>('');
   const [bridgeReconnectCount, setBridgeReconnectCount] = useState(0);
 
@@ -222,21 +225,19 @@ export function useDriverEngine({
     setBridgeReconnectCount(c => c + 1);
   }, []);
 
-  // Driver Bridge Lifecycle
+  // Keep callbacks synchronized without tearing down socket
   useEffect(() => {
-    // Only connect if there are actually driver connections configured and enabled,
-    // or driver tags, or active panels bound to a driver tag.
-    const hasDriverConnections = (appState.driverConnections || []).some(c => c.enabled !== false);
-    const hasDriverTags = (appState.driverTags || []).some(t => t.enabled !== false);
-    const hasDriverPanels = activePanels.some(p => p.dataSourceMode === 'driver');
-
-    if (!hasDriverConnections && !hasDriverTags && !hasDriverPanels) {
-      if (driverBridgeClientRef.current) {
-        driverBridgeClientRef.current.disconnect();
-      }
-      return;
+    if (driverBridgeClientRef.current) {
+      driverBridgeClientRef.current.setCallbacks(
+        processDriverTagValue,
+        handleDriverConnectionHealth,
+        handleDriverBridgeReconnect
+      );
     }
+  }, [processDriverTagValue, handleDriverConnectionHealth, handleDriverBridgeReconnect]);
 
+  // Driver Bridge Lifecycle: connects on mount and disconnects on unmount
+  useEffect(() => {
     if (!driverBridgeClientRef.current) {
       driverBridgeClientRef.current = new DriverBridgeClient(
         processDriverTagValue,
@@ -249,26 +250,22 @@ export function useDriverEngine({
     return () => {
       driverBridgeClientRef.current?.disconnect();
     };
-  }, [
-    processDriverTagValue, 
-    handleDriverConnectionHealth, 
-    handleDriverBridgeReconnect,
-    appState.driverConnections,
-    appState.driverTags,
-    activePanels
-  ]);
+  }, []);
 
   // Sync driver-mode subscriptions to the bridge
   useEffect(() => {
     const bridge = driverBridgeClientRef.current;
     if (!bridge) return;
 
-    const enabledConns = (appState.driverConnections || []).filter(c => c.enabled !== false);
-    
+    const allConns = appState.driverConnections || [];
+    const enabledConns = allConns.filter(c => c.enabled !== false);
+
     const findConnection = (connId: string) => {
-      const match = enabledConns.find(c => c.connectionId === connId || c.connectionName === connId);
-      if (match) return match;
-      if (enabledConns.length > 0) return enabledConns[0];
+      const explicitMatch = allConns.find(c => c.connectionId === connId || c.connectionName === connId);
+      if (explicitMatch) {
+        return explicitMatch.enabled === false ? null : explicitMatch;
+      }
+      if (!connId && enabledConns.length > 0) return enabledConns[0];
       return {
         connectionId: connId || 'conn_default_modbus',
         connectionName: 'Local Modbus TCP',
@@ -285,21 +282,24 @@ export function useDriverEngine({
     const driverPanels = activePanels.filter(p => p.dataSourceMode === 'driver' && p.driverTagId);
     const panelMapByTagId = new Map(driverPanels.map(p => [p.driverTagId, p.panelId]));
 
-    const subscriptions = allTagsToPoll.map(tag => {
-      const connection = findConnection(tag.connectionId);
-      const panelId = panelMapByTagId.get(tag.tagId) || `tag_panel_${tag.tagId}`;
+    const subscriptions = allTagsToPoll
+      .map(tag => {
+        const connection = findConnection(tag.connectionId);
+        if (!connection) return null; // Skip tags belonging to explicitly disabled connections
+        const panelId = panelMapByTagId.get(tag.tagId) || `tag_panel_${tag.tagId}`;
 
-      return {
-        tagId: tag.tagId,
-        panelId,
-        connectionId: tag.connectionId || connection?.connectionId || 'drv_default',
-        pollRate: Number(tag.pollRate) || 100,
-        tag,
-        connection
-      };
-    });
+        return {
+          tagId: tag.tagId,
+          panelId,
+          connectionId: tag.connectionId || connection.connectionId || 'drv_default',
+          pollRate: Number(tag.pollRate) || 100,
+          tag,
+          connection
+        };
+      })
+      .filter((sub): sub is NonNullable<typeof sub> => sub !== null);
 
-    const subKey = JSON.stringify(subscriptions.map(s => `${s.tagId}:${s.panelId}:${s.pollRate}:${s.connection?.host}:${s.connection?.port}:${s.connection?.enabled}:${s.tag?.address}:${s.tag?.registerType}:${s.tag?.enabled}`));
+    const subKey = JSON.stringify(subscriptions.map(s => `${s.tagId}:${s.panelId}:${s.pollRate}:${s.connection?.host}:${s.connection?.port}:${s.connection?.enabled}:${s.tag?.melsecAddress || s.tag?.s7Address || s.tag?.address || s.tag?.tagName}:${s.tag?.registerType}:${s.tag?.enabled}`));
     if (lastSubscribedKeyRef.current === subKey) return;
     lastSubscribedKeyRef.current = subKey;
 

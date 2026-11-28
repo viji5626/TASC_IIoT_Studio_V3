@@ -16,16 +16,15 @@ export const DowntimeReasonModal: React.FC<DowntimeReasonModalProps> = ({
   onClose,
   onSave
 }) => {
-  if (!isOpen || !event) return null;
-
-  const [selectedCategory, setSelectedCategory] = useState<DowntimeCategory>(event.category || DowntimeCategory.MECHANICAL);
-  const [selectedReasonId, setSelectedReasonId] = useState<string>(event.reasonCodeId || '');
-  const [customNotes, setCustomNotes] = useState<string>(event.notes || '');
-  const [operatorName, setOperatorName] = useState<string>(event.operatorName || 'Line Supervisor');
+  const [selectedCategory, setSelectedCategory] = useState<DowntimeCategory>(event?.category || DowntimeCategory.MECHANICAL);
+  const [selectedReasonId, setSelectedReasonId] = useState<string>(event?.reasonCodeId || '');
+  const [customNotes, setCustomNotes] = useState<string>(event?.notes || '');
+  const [operatorName, setOperatorName] = useState<string>(event?.operatorName || 'Line Supervisor');
 
   const filteredReasons = reasonCodes.filter(r => r.category === selectedCategory);
 
   const handleSave = () => {
+    if (!event) return;
     const matchedReason = reasonCodes.find(r => r.id === selectedReasonId);
     const updated: DowntimeEvent = {
       ...event,
@@ -39,6 +38,8 @@ export const DowntimeReasonModal: React.FC<DowntimeReasonModalProps> = ({
     onSave(updated);
     onClose();
   };
+
+  if (!isOpen || !event) return null;
 
   const categories = Object.values(DowntimeCategory);
 

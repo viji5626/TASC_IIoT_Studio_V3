@@ -5,7 +5,6 @@ import { CommunityAiQuotaStatus } from '../utils/aiQuotaManager';
 import { PendingReportRequest, MultiAgentEvent, AppView } from '../types';
 import { useAppStore } from '../store/useAppStore';
 import { Ai3dAssetDefinition, Ai3dAssetService } from '../services/Ai3dAssetService';
-import { verifyAiResponseTruth } from '../services/ai/multiTierFactShield';
 import { Zap, AlertTriangle, CheckCircle2, Clock, X } from 'lucide-react';
 
 interface Props {
@@ -144,10 +143,10 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
             {diagnostic.diagnosticType === 'TRIAGE' ? 'ISA-18.2 Alarm Triage' : 'Instant Root Cause Analysis (RCA)'}
           </span>
           <span className="px-1.5 py-0.2 bg-slate-800 text-[10px] text-slate-300 rounded font-mono">
-            {diagnostic.latencyMs.toFixed(1)} ms
+            {typeof diagnostic.latencyMs === 'number' ? `${diagnostic.latencyMs.toFixed(1)} ms` : 'latency n/a'}
           </span>
           <span className="text-[10px] text-slate-400 font-mono hidden sm:inline">
-            via {diagnostic.backend || 'laya-english'}
+            via {diagnostic.backend || 'unknown backend'}
           </span>
         </div>
         <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${getSeverityBadge(diagnostic.severity)}`}>
@@ -181,7 +180,7 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
         <div className="p-2 bg-slate-900/90 rounded border border-slate-800">
           <span className="text-[10px] text-slate-400 uppercase font-mono block">Calibrated Confidence</span>
           <strong className="text-amber-400 text-xs block font-mono mt-0.5">
-            {(diagnostic.confidence * 100).toFixed(1)}%
+            {typeof diagnostic.confidence === 'number' ? `${(diagnostic.confidence * 100).toFixed(1)}%` : 'Not calibrated'}
           </strong>
         </div>
       </div>
@@ -237,6 +236,11 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
               <span className="px-2.5 py-1 bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 rounded-md text-[11px] font-semibold flex items-center gap-1.5">
                 <CheckCircle2 size={12} className="text-emerald-400" />
                 <span>Interlock Dispatched ({diagnostic.interlockExecuted?.operator})</span>
+              </span>
+            ) : !diagnostic.targetTag ? (
+              <span className="px-2.5 py-1 bg-slate-800/80 text-slate-400 border border-slate-700 rounded-md text-[11px] font-mono flex items-center gap-1.5" title="No registered PLC tag was resolved for this asset, so no command can be dispatched.">
+                <AlertTriangle size={12} />
+                <span>Interlock unavailable (no tag bound)</span>
               </span>
             ) : isExpired ? (
               <span className="px-2.5 py-1 bg-slate-800/80 text-slate-400 border border-slate-700 rounded-md text-[11px] font-mono flex items-center gap-1.5" title="Action expired after 90 seconds. Please re-evaluate live telemetry.">
@@ -791,8 +795,8 @@ export const AiChatPanel: React.FC<Props> = ({
               onClick={() => {
                 const selectedIds = pendingReport.selectedSuggestionIds;
                 const selectionText = selectedIds.length === 0
-                  ? 'none, proceed with base data only'
-                  : `Include suggestion${selectedIds.length > 1 ? 's' : ''} ${selectedIds.join(' and ')}`;
+                  ? `Generate the report "${pendingReport.title}" now with base data only (no extra additions).`
+                  : `Generate the report "${pendingReport.title}" now including suggestion${selectedIds.length > 1 ? 's' : ''} ${selectedIds.join(' and ')}.`;
                 onSendMessage(selectionText);
               }}
               className="text-xs px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold transition-colors flex items-center space-x-1.5"
@@ -1210,7 +1214,7 @@ export const AiChatPanel: React.FC<Props> = ({
               </div>
               <div className="flex justify-between py-1 border-b border-slate-800/60">
                 <span className="text-slate-400">Target PLC Tag:</span>
-                <span className="text-amber-300 font-mono">{safetyModalTarget.diagnostic.targetTag || 'PLC_SAFETY_TRIP'}</span>
+                <span className="text-amber-300 font-mono">{safetyModalTarget.diagnostic.targetTag || 'NO TAG RESOLVED — dispatch blocked'}</span>
               </div>
               <div className="flex justify-between py-1 border-b border-slate-800/60">
                 <span className="text-slate-400">Command Written:</span>
@@ -1236,17 +1240,19 @@ export const AiChatPanel: React.FC<Props> = ({
                   setIsExecutingInterlock(true);
                   try {
                     const action = safetyModalTarget.diagnostic.immediateAction || 'TRIP';
-                    const tag = safetyModalTarget.diagnostic.targetTag || 'PLC_SAFETY_TRIP';
-                    if (onExecuteInterlock) {
-                      await onExecuteInterlock(action, tag, 1);
+                    const tag = safetyModalTarget.diagnostic.targetTag;
+                    const ok = onExecuteInterlock ? Boolean(await onExecuteInterlock(action, tag, 1)) : false;
+                    if (ok) {
+                      // Only mark executed when the driver confirmed the write
+                      safetyModalTarget.diagnostic.interlockExecuted = {
+                        operator: 'Admin',
+                        executedAt: new Date().toISOString(),
+                        tagWritten: tag
+                      };
                     }
-                    // Update diagnostic payload in message
-                    safetyModalTarget.diagnostic.interlockExecuted = {
-                      operator: 'Admin',
-                      executedAt: new Date().toISOString(),
-                      tagWritten: tag
-                    };
-                    setInterlockExecutedNotice(`Interlock dispatched to ${tag}: ${action}`);
+                    setInterlockExecutedNotice(ok
+                      ? `Interlock written to ${tag} and confirmed: ${action}`
+                      : `Interlock NOT sent to ${tag} — see chat for the reason`);
                     setTimeout(() => setInterlockExecutedNotice(null), 5000);
                     setSafetyModalTarget(null);
                   } finally {

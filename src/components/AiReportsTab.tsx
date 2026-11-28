@@ -3,6 +3,8 @@ import { ReportJob, AppView } from '../types';
 import { getStoredReportHtml, storeReportHtml, saveReportJob } from '../utils/reportEngine';
 import { ReportPreviewModal } from './ReportPreviewModal';
 import { generateDeterministicReport } from '../services/ai/offlineDeterministicEngine';
+import { getFddState } from '../utils/fddEngine';
+import { getAlarmHistory } from '../utils/alarmHistorianEngine';
 
 interface AiReportsTabProps {
   history: ReportJob[];
@@ -88,22 +90,59 @@ export const AiReportsTab: React.FC<AiReportsTabProps> = ({
   const handleInstantOfflineReport = async () => {
     const jobId = `offline-rep-${Date.now()}`;
     const reportTitle = customPrompt.trim() || 'Industrial Telemetry & FDD Diagnostic Audit';
-    
-    // Generate deterministic report
+
+    // Gather REAL active faults & alarm logs from local engines + server APIs
+    const fddState = getFddState();
+    const activeFaults = (fddState.activeFaults || []).map(f => ({
+      ruleName: f.ruleName,
+      assetId: f.assetName || f.assetId,
+      severity: f.severity,
+      costPerHour: Number(f.costPerHour || 0),
+      kwWaste: Number(f.energyWasteKw || 0),
+      recommendation: f.rootCauseAnalysis?.probableCauses?.[0]?.cause || 'Inspect equipment operating parameters.'
+    }));
+
+    const localAlarms = getAlarmHistory() || [];
+    let serverAlarms: any[] = [];
+    try {
+      const res = await fetch('/api/alarms/active');
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && Array.isArray(json.alarms)) serverAlarms = json.alarms;
+      }
+    } catch {}
+
+    const alarmTrips = [...serverAlarms, ...localAlarms].slice(0, 50).map((a: any) => ({
+      tag: a.tagName || a.tagId || a.panelName || 'System',
+      message: a.message || 'Threshold crossed',
+      severity: String(a.severity || a.category || 'ALARM').toUpperCase(),
+      timestamp: a.triggerTime ? new Date(a.triggerTime).toLocaleString() : new Date().toLocaleString()
+    }));
+
+    // Query live SQLite static tags summary for real telemetry snapshot
+    const telemetrySummaries: any[] = [];
+    try {
+      const stRes = await fetch('/api/udm/static-tags');
+      if (stRes.ok) {
+        const stJson = await stRes.json();
+        if (stJson.success && Array.isArray(stJson.tags) && stJson.tags.length > 0) {
+          const lines = stJson.tags.map((t: any) => `- **${t.path || t.tagId}** (\`${t.tagId}\`): \`${t.value}${t.unit ? ' ' + t.unit : ''}\` [${t.dataType}]`).join('\n');
+          telemetrySummaries.push({
+            compactMarkdownSummary: `### Live SQLite Static Tags (${stJson.tags.length})\n${lines}`
+          });
+        }
+      }
+    } catch {}
+
     const result = generateDeterministicReport({
       reportTitle,
       reportType: 'FDD',
-      activeFaults: [
-        { ruleName: 'Chiller Overheat with Low Water Flow', assetId: 'Chiller Unit #1', severity: 'CRITICAL', costPerHour: 1450, kwWaste: 38.5, recommendation: 'Check secondary condenser water pump and clean heat exchanger tubes.' },
-        { ruleName: 'AHU Filter Clogging & High Fan Power', assetId: 'AHU-01 Cleanroom Supply', severity: 'WARNING', costPerHour: 620, kwWaste: 14.2, recommendation: 'Replace HEPA/EU9 pre-filters to reduce static differential pressure.' }
-      ],
-      alarmTrips: [
-        { tag: 'Chiller.DischargeTemp', message: 'Discharge temperature exceeded safety limit (88.4°C > 85.0°C)', severity: 'CRITICAL', timestamp: new Date().toLocaleTimeString() }
-      ],
+      activeFaults,
+      alarmTrips,
+      telemetrySummaries,
       currencySymbol: '₹'
     });
 
-    // Store in local storage
     storeReportHtml(jobId, result.htmlReport);
 
     const now = Date.now();
@@ -115,7 +154,8 @@ export const AiReportsTab: React.FC<AiReportsTabProps> = ({
       status: 'ready',
       fromMs: now - 86400000,
       toMs: now,
-      rowCount: 45,
+      rowCount: alarmTrips.length + activeFaults.length,
+      htmlContent: result.htmlReport,
       createdAt: result.generatedAt,
       completedAt: result.generatedAt
     };

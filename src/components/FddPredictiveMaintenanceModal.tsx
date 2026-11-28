@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   FddActiveFault,
   FddAsset,
@@ -93,17 +93,20 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
     description: ''
   });
 
-  // Evaluate rules periodically with live telemetry
+  // Evaluate rules periodically with live telemetry without restarting timer on every tick
+  const latestValuesRef = useRef(latestValues);
+  latestValuesRef.current = latestValues;
+
   useEffect(() => {
     if (!isOpen) return;
 
     const interval = setInterval(() => {
-      const updated = evaluateAllFddRules(latestValues);
+      const updated = evaluateAllFddRules(latestValuesRef.current);
       setFddState({ ...updated });
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [isOpen, latestValues]);
+  }, [isOpen]);
 
   // Sync state on open & trigger FDD tour if not suppressed
   useEffect(() => {
@@ -355,7 +358,10 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
             </button>
             <button
               type="button"
-              onClick={resetFddDefaults}
+              onClick={() => {
+                resetFddDefaults();
+                setFddState(getFddState());
+              }}
               className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-xl border border-slate-700 transition-colors flex items-center space-x-1.5 cursor-pointer"
             >
               <i className="fas fa-rotate-left"></i>
@@ -964,7 +970,10 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
                     </div>
                     <button
                       type="button"
-                      onClick={() => deleteFddRule(rule.ruleId)}
+                      onClick={() => {
+                        deleteFddRule(rule.ruleId);
+                        setFddState(getFddState());
+                      }}
                       className="w-8 h-8 rounded-lg bg-red-950/40 hover:bg-red-900/60 border border-red-500/40 text-red-400 flex items-center justify-center transition-colors cursor-pointer"
                       title="Delete Rule"
                     >

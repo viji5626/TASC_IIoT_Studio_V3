@@ -38,7 +38,7 @@ export const PROTOCOL_ICONS: Record<DriverProtocol, string> = {
 
 export const createEmptyDriverConnection = (): Partial<DriverConnection> => ({
   connectionId: `drv_${Date.now()}`,
-  connectionName: '',
+  connectionName: 'PLC Connection 1',
   protocol: 'modbus_tcp',
   enabled: true,
   // PROFINET IO Defaults

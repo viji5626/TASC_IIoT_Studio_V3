@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import cors from 'cors';
 import winston from 'winston';
+import { getTascLogPath } from '../utils/appPaths';
 
 const aiProxyRouter = Router();
 
@@ -13,17 +14,59 @@ const auditLogger = winston.createLogger({
   ),
   transports: [
     new winston.transports.Console(),
-    new winston.transports.File({ filename: 'audit.log' })
+    new winston.transports.File({ filename: getTascLogPath('audit.log') })
   ]
 });
 
+const ALLOWED_PROXY_ORIGINS = new Set([
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000'
+]);
+
 const proxyCors = cors({
-  origin: ['http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000', 'http://127.0.0.1:3000'],
+  origin: Array.from(ALLOWED_PROXY_ORIGINS),
   methods: ['GET', 'POST', 'OPTIONS', 'PUT', 'DELETE']
 });
 
+function validateAiProxyTargetUrl(rawUrl: string): { ok: true; url: URL } | { ok: false; reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: 'Invalid target URL' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'Only http and https schemes are permitted' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  // Block cloud metadata / link-local IMDS & unspecified addresses
+  if (
+    host === '169.254.169.254' ||
+    host.startsWith('169.254.') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === '100.100.100.200' ||
+    host === '0.0.0.0' ||
+    host === '[::]' ||
+    host.startsWith('fe80:') ||
+    host.startsWith('[fe80:')
+  ) {
+    return { ok: false, reason: 'Blocked cloud metadata or link-local address' };
+  }
+  return { ok: true, url: parsed };
+}
+
 aiProxyRouter.options('/', proxyCors);
-aiProxyRouter.all('/', proxyCors, async (req, res) => {
+aiProxyRouter.all('/', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && !ALLOWED_PROXY_ORIGINS.has(origin)) {
+    res.removeHeader('Access-Control-Allow-Origin');
+    return res.status(403).json({ error: 'Origin not permitted on AI proxy' });
+  }
+  next();
+}, proxyCors, async (req, res) => {
     
     // Audit Logging
     auditLogger.info('AI Proxy Accessed', { 
@@ -39,6 +82,11 @@ aiProxyRouter.all('/', proxyCors, async (req, res) => {
     // Normalize localhost to 127.0.0.1 to avoid Windows Node.js IPv6 resolution errors for local Ollama/LM Studio
     if (targetUrl.includes('//localhost:')) {
       targetUrl = targetUrl.replace('//localhost:', '//127.0.0.1:');
+    }
+
+    const urlCheck = validateAiProxyTargetUrl(targetUrl);
+    if (urlCheck.ok === false) {
+      return res.status(400).json({ error: urlCheck.reason });
     }
 
     try {

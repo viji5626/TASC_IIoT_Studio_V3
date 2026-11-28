@@ -231,6 +231,8 @@ function persistState(): void {
 /**
  * Safe Mathematical & Boolean Expression Evaluator (Zero eval)
  */
+import { escapeRegExp } from './plcValueParser';
+
 export function evaluateFddExpression(
   expression: string,
   tagValues: Record<string, any>
@@ -251,26 +253,31 @@ export function evaluateFddExpression(
     for (const token of matches) {
       if (reservedWords.has(token) || !isNaN(Number(token))) continue;
 
-      // Lookup token in tagValues (exact, case-insensitive, or partial key match)
+      // Lookup token in tagValues (exact, case-insensitive, or clean segment suffix match)
       let val: any = undefined;
       if (tagValues[token] !== undefined) {
         val = typeof tagValues[token] === 'object' && tagValues[token] !== null ? tagValues[token].val : tagValues[token];
       } else {
         const lowerToken = token.toLowerCase();
-        const foundKey = Object.keys(tagValues).find(k => k.toLowerCase() === lowerToken || k.toLowerCase().endsWith(lowerToken));
+        const foundKey = Object.keys(tagValues).find(k => {
+          const lk = k.toLowerCase();
+          return lk === lowerToken || lk.endsWith('/' + lowerToken) || lk.endsWith('.' + lowerToken);
+        });
         if (foundKey) {
           const raw = tagValues[foundKey];
           val = typeof raw === 'object' && raw !== null ? raw.val : raw;
         }
       }
 
+      const tokenPattern = new RegExp(`(?<![A-Za-z0-9_.])${escapeRegExp(token)}(?![A-Za-z0-9_.])`, 'g');
+
       // If value is boolean or numeric
       if (typeof val === 'boolean') {
-        sanitizedExpression = sanitizedExpression.replaceAll(token, val ? 'true' : 'false');
+        sanitizedExpression = sanitizedExpression.replace(tokenPattern, val ? 'true' : 'false');
         triggerValues[token] = val;
-      } else if (val !== undefined && val !== null && !isNaN(Number(val))) {
+      } else if (val !== undefined && val !== null && val !== '' && !isNaN(Number(val))) {
         const numVal = Number(val);
-        sanitizedExpression = sanitizedExpression.replaceAll(token, numVal.toString());
+        sanitizedExpression = sanitizedExpression.replace(tokenPattern, numVal.toString());
         triggerValues[token] = numVal;
       } else {
         // Tag value not found or offline/bad
@@ -286,11 +293,17 @@ export function evaluateFddExpression(
   }
 }
 
+function parseBooleanLiteral(expr: string): boolean | null {
+  const clean = expr.trim().toLowerCase();
+  if (clean === 'true') return true;
+  if (clean === 'false') return false;
+  return null;
+}
+
 /**
  * Safe Recursive Descent / Token Boolean Arithmetic Evaluator (Safe AST without eval)
  */
 function safeComputeBoolean(expr: string): boolean {
-  // Support standard logic operators: &&, ||, ==, !=, >=, <=, >, <
   // Handle OR clauses (lowest precedence)
   const orClauses = splitRespectingParens(expr, '||');
   if (orClauses.length > 1) {
@@ -308,16 +321,33 @@ function safeComputeBoolean(expr: string): boolean {
     return safeComputeBoolean(clean.slice(1, -1).trim());
   }
 
+  if (clean.startsWith('!')) {
+    return !safeComputeBoolean(clean.slice(1).trim());
+  }
+
   // Comparisons
-  const compOps = ['==', '!=', '>=', '<=', '>', '<'];
+  const compOps = ['===', '!==', '==', '!=', '>=', '<=', '>', '<'];
   for (const op of compOps) {
     const parts = splitRespectingParens(clean, op);
     if (parts.length === 2) {
-      const left = evaluateNumericValue(parts[0].trim());
-      const right = evaluateNumericValue(parts[1].trim());
+      const lhsStr = parts[0].trim();
+      const rhsStr = parts[1].trim();
+      const lhsBool = parseBooleanLiteral(lhsStr);
+      const rhsBool = parseBooleanLiteral(rhsStr);
+
+      if ((lhsBool !== null || rhsBool !== null) && (op === '==' || op === '===' || op === '!=' || op === '!==')) {
+        const lVal = lhsBool !== null ? lhsBool : evaluateNumericValue(lhsStr) !== 0;
+        const rVal = rhsBool !== null ? rhsBool : evaluateNumericValue(rhsStr) !== 0;
+        return (op === '==' || op === '===') ? lVal === rVal : lVal !== rVal;
+      }
+
+      const left = evaluateNumericValue(lhsStr);
+      const right = evaluateNumericValue(rhsStr);
 
       switch (op) {
+        case '===':
         case '==': return left === right;
+        case '!==':
         case '!=': return left !== right;
         case '>=': return left >= right;
         case '<=': return left <= right;
@@ -327,27 +357,84 @@ function safeComputeBoolean(expr: string): boolean {
     }
   }
 
-  if (clean === 'true') return true;
-  if (clean === 'false') return false;
+  const litBool = parseBooleanLiteral(clean);
+  if (litBool !== null) return litBool;
   return evaluateNumericValue(clean) !== 0;
 }
 
 function evaluateNumericValue(expr: string): number {
-  const clean = expr.trim();
-  if (!isNaN(Number(clean))) return Number(clean);
-  if (clean.startsWith('abs(') && clean.endsWith(')')) {
-    return Math.abs(evaluateNumericValue(clean.slice(4, -1)));
-  }
-  // Basic math additions/subtractions
-  if (clean.includes('+')) {
-    const parts = clean.split('+');
-    return parts.reduce((acc, p) => acc + evaluateNumericValue(p.trim()), 0);
-  }
-  if (clean.includes('-') && !clean.startsWith('-')) {
-    const parts = clean.split('-');
-    return parts.slice(1).reduce((acc, p) => acc - evaluateNumericValue(p.trim()), evaluateNumericValue(parts[0].trim()));
-  }
-  return Number(clean) || 0;
+  const s = expr.replace(/\s+/g, '');
+  if (!s) return 0;
+  let pos = 0;
+
+  const parseExpr = (): number => {
+    let val = parseTerm();
+    while (pos < s.length && (s[pos] === '+' || s[pos] === '-')) {
+      const op = s[pos++];
+      const rhs = parseTerm();
+      val = op === '+' ? val + rhs : val - rhs;
+    }
+    return val;
+  };
+
+  const parseTerm = (): number => {
+    let val = parseFactor();
+    while (pos < s.length && (s[pos] === '*' || s[pos] === '/' || s[pos] === '%')) {
+      const op = s[pos++];
+      const rhs = parseFactor();
+      if (op === '*') val *= rhs;
+      else if (op === '/') val = rhs !== 0 ? val / rhs : 0;
+      else val = rhs !== 0 ? val % rhs : 0;
+    }
+    return val;
+  };
+
+  const parseFactor = (): number => {
+    if (s[pos] === '+') {
+      pos++;
+      return parseFactor();
+    }
+    if (s[pos] === '-') {
+      pos++;
+      return -parseFactor();
+    }
+    if (s[pos] === '(') {
+      pos++;
+      const val = parseExpr();
+      if (s[pos] === ')') pos++;
+      return val;
+    }
+    // Functions: abs(...), min(...), max(...), round(...)
+    const fnMatch = s.slice(pos).match(/^(?:Math\.)?(abs|min|max|round)\(/i);
+    if (fnMatch) {
+      const fn = fnMatch[1].toLowerCase();
+      pos += fnMatch[0].length;
+      const args: number[] = [];
+      if (s[pos] !== ')') {
+        args.push(parseExpr());
+        while (s[pos] === ',') {
+          pos++;
+          args.push(parseExpr());
+        }
+      }
+      if (s[pos] === ')') pos++;
+      if (fn === 'abs') return Math.abs(args[0] ?? 0);
+      if (fn === 'min') return Math.min(...(args.length ? args : [0]));
+      if (fn === 'max') return Math.max(...(args.length ? args : [0]));
+      if (fn === 'round') return Math.round(args[0] ?? 0);
+    }
+    const numMatch = s.slice(pos).match(/^[0-9]*\.?[0-9]+/);
+    if (numMatch) {
+      pos += numMatch[0].length;
+      return Number(numMatch[0]);
+    }
+    if (s.slice(pos, pos + 4).toLowerCase() === 'true') { pos += 4; return 1; }
+    if (s.slice(pos, pos + 5).toLowerCase() === 'false') { pos += 5; return 0; }
+    return 0;
+  };
+
+  const out = parseExpr();
+  return Number.isFinite(out) ? out : 0;
 }
 
 function splitRespectingParens(str: string, delimiter: string): string[] {

@@ -1,5 +1,8 @@
 import { AiProviderAdapter } from './types';
-import { createOpenAiAdapter } from './openai';
+import { createOpenAiAdapter, fetchWithProxyFallback } from './openai';
+
+/** LM Studio's default load context. Used only when the REST API cannot tell us the real value. */
+export const LMSTUDIO_ASSUMED_CONTEXT = 4096;
 
 export interface LmStudioConfig {
   host?: string;
@@ -49,8 +52,35 @@ export function createLmStudioAdapter(
     extraBody
   });
 
+  const rootUrl = baseUrl.replace(/\/v1$/, '');
+  let cachedCtx: number | undefined;
+
   return {
     ...baseAdapter,
+
+    /**
+     * LM Studio fixes the context length when the model is LOADED (UI or `lms load --context-length`),
+     * and ignores any context size sent per request. Read the real value so the prompt is sized to fit.
+     */
+    async getContextLength(): Promise<number | undefined> {
+      if (cachedCtx) return cachedCtx;
+      try {
+        const res = await fetchWithProxyFallback(`${rootUrl}/api/v0/models`);
+        if (res.ok) {
+          const data = await res.json();
+          const models: any[] = Array.isArray(data?.data) ? data.data : [];
+          const loaded = models.filter(m => m.state === 'loaded' && m.type !== 'embeddings');
+          const match = loaded.find(m => m.id === selectedModel) || loaded[0];
+          const ctx = Number(match?.loaded_context_length || 0);
+          if (ctx > 0) {
+            cachedCtx = ctx;
+            return ctx;
+          }
+        }
+      } catch { /* older LM Studio without /api/v0 */ }
+      cachedCtx = contextLength && contextLength > 0 ? contextLength : LMSTUDIO_ASSUMED_CONTEXT;
+      return cachedCtx;
+    },
 
     async testConnection(): Promise<{ ok: boolean; error?: string }> {
       try {

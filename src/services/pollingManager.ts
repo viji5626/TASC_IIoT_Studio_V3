@@ -26,6 +26,8 @@ class PollingManager extends EventEmitter {
   private pollIntervalMs = 100; 
   private timer: NodeJS.Timeout | null = null;
   private lastPollTimes: Map<string, number> = new Map();
+  private lastEmitTimes: Map<string, number> = new Map();
+  private consecutiveFailures: Map<string, number> = new Map();
   private readHandler: ReadHandler | null = null;
   private batchReadHandler: ((protocol: string, tags: PollingTag[], connection: any) => Promise<Array<{tagId: string, value: any, quality: string, qualityText: string, error?: string}>>) | null = null;
   private pendingTags: Set<string> = new Set(); // Tags currently being read to prevent overlapping reads
@@ -149,12 +151,17 @@ class PollingManager extends EventEmitter {
             const res = await this.readHandler(proto, t.tag, t.connection, t.panelId);
             this.updateCacheAndEmit(t.tagId, res.value, res.quality, res.qualityText, timestampStr);
           } catch (err: any) {
-             // Silently handle top level throws
+            // A failed read is a bad-quality sample (3 strikes → BAD), not silence: otherwise an
+            // offline PLC leaves its last value looking GOOD forever
+            this.updateCacheAndEmit(t.tagId, null, 'bad', `Read failed: ${err?.message || err}`, timestampStr);
           }
         }
       }
     } catch (err: any) {
       console.error(`[PollingManager] Batch read error for protocol ${protocol}:`, err);
+      for (const t of tagsToRead) {
+        this.updateCacheAndEmit(t.tagId, null, 'bad', `Read failed: ${err?.message || err}`, timestampStr);
+      }
     } finally {
       for (const t of tagsToRead) {
         this.pendingTags.delete(t.tagId);
@@ -162,21 +169,63 @@ class PollingManager extends EventEmitter {
     }
   }
 
-  private updateCacheAndEmit(tagId: string, value: any, quality: string, qualityText: string, timestampStr: string) {
+  public updateCacheAndEmit(tagId: string, value: any, quality: string, qualityText: string, timestampStr: string) {
     const oldCache = this.cache.get(tagId);
     const tagObj = this.tags.get(tagId);
     const tagName = tagObj?.tag?.tagName || tagObj?.tag?.name || '';
     const panelId = tagObj?.panelId || tagObj?.tag?.panelId || '';
+    const now = Date.now();
+    const lastEmit = this.lastEmitTimes.get(tagId) || 0;
+
+    // 1. Three-Tier Quality Model (IoT-DriverCore inspired)
+    let finalQuality = quality;
+    let finalQualityText = qualityText;
+    let finalValue = value;
+
+    if (quality === 'bad' || value === null || value === undefined) {
+      const fails = (this.consecutiveFailures.get(tagId) || 0) + 1;
+      this.consecutiveFailures.set(tagId, fails);
+      if (fails < 3 && oldCache && oldCache.value !== null && oldCache.value !== undefined) {
+        // Transient network glitch: degrade to UNCERTAIN and preserve lastGoodValue!
+        finalQuality = 'uncertain';
+        finalQualityText = `Transient retry (${fails}/3)`;
+        finalValue = oldCache.value;
+      } else {
+        finalQuality = 'bad';
+      }
+    } else {
+      this.consecutiveFailures.set(tagId, 0);
+      finalQuality = 'good';
+    }
+
+    // 2. Reactive Change-of-Value (COV) + Deadband Filtering (DistinctUntilChanged)
+    const hasQualityChanged = !oldCache || oldCache.quality !== finalQuality;
+    let hasValueChanged = !oldCache;
+    if (oldCache && !hasQualityChanged) {
+      if (typeof finalValue === 'number' && typeof oldCache.value === 'number') {
+        // Float deadband 0.0001
+        hasValueChanged = Math.abs(finalValue - oldCache.value) > 1e-4;
+      } else {
+        hasValueChanged = finalValue !== oldCache.value;
+      }
+    }
+
+    // Heartbeat: force emission at least once every 5 seconds so client knows connection is alive
+    const heartbeatExpired = (now - lastEmit) >= 5000;
 
     const newValue: TagValue = {
-      value: value,
-      quality: quality as 'good'|'bad'|'uncertain',
-      qualityText: qualityText,
+      value: finalValue,
+      quality: finalQuality as 'good' | 'bad' | 'uncertain',
+      qualityText: finalQualityText,
       timestamp: timestampStr
     };
 
     this.cache.set(tagId, newValue);
-    this.emit('tagChanged', { tagId, tagName, panelId, ...newValue });
+
+    if (hasQualityChanged || hasValueChanged || heartbeatExpired) {
+      this.lastEmitTimes.set(tagId, now);
+      this.emit('tagChanged', { tagId, tagName, panelId, ...newValue });
+    }
   }
 }
 

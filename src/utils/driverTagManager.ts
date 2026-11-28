@@ -1,4 +1,6 @@
 import { AppState, DriverTag, DriverProtocol, DriverTagDataType, DriverAccessType, ModbusRegisterType } from '../types';
+import { parseMelsecAddress } from '../drivers/mitsubishi_melsec/melsecAddressParser';
+import { parseS7Address } from '../drivers/siemens_s7/s7AddressParser';
 
 // ─── CRUD ───────────────────────────────────────────────────────────────────
 
@@ -21,6 +23,73 @@ export function deleteDriverTag(appState: AppState, tagId: string): DriverTag[] 
   return (appState.driverTags || []).filter(t => t.tagId !== tagId);
 }
 
+// ─── FORMAT DRIVER TAG ADDRESS ──────────────────────────────────────────────
+
+export function formatDriverTagAddress(tag: Partial<DriverTag> | null | undefined): string {
+  if (!tag) return '-';
+  const proto = tag.protocol;
+
+  if (proto === 'melsec') {
+    return tag.melsecAddress || (tag.address !== undefined ? `D${tag.address}` : 'D100');
+  }
+  if (proto === 's7') {
+    return tag.s7Address || `DB${tag.dbNumber || 1}.DBD${tag.byteOffset || 0}`;
+  }
+  if (proto === 'profinet') {
+    const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
+    const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
+    return `Slot ${tag.pnSlot ?? 1}.${tag.pnSubslot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
+  }
+  if (proto === 'profibus') {
+    const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
+    const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
+    return `Node ${tag.profibusNodeAddress ?? 3} Slot ${tag.pnSlot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
+  }
+  if (proto === 'ethernet_ip') {
+    if (tag.cipTagName) return tag.cipTagName;
+    if (tag.cipClass === 0x04) {
+      return `Assem ${tag.cipInstance || 100} [B${tag.cipByteOffset || 0}.${tag.cipBitOffset || 0}]`;
+    }
+    if (tag.cipClass !== undefined) {
+      return `0x${tag.cipClass.toString(16).toUpperCase()}:${tag.cipInstance || 1}:${tag.cipAttribute || 1}`;
+    }
+    return tag.address !== undefined ? tag.address.toString() : '-';
+  }
+  if (proto === 'iec61850') {
+    return tag.iecPath || `${tag.logicalDevice || 'LD0'}/${tag.logicalNode || 'MMXU1'}.${tag.dataObject || 'TotW'}.${tag.dataAttribute || 'mag.f'}`;
+  }
+  if (proto === 'opcua') {
+    return tag.nodeId || '-';
+  }
+  if (proto === 'opcda') {
+    return tag.itemId || '-';
+  }
+  if (['modbus_tcp', 'modbus_rtu', 'rs485', 'rs232', 'usb_serial', 'tcp_custom', 'custom'].includes(proto || '')) {
+    const reg = tag.registerType ? tag.registerType.replace(/_/g, ' ') : 'Register';
+    const addr = tag.address !== undefined ? tag.address : 0;
+    const bit = tag.bitOffset !== undefined ? `.${tag.bitOffset}` : '';
+    return `${reg} ${addr}${bit}`;
+  }
+
+  // Fallbacks if protocol is unspecified:
+  if (tag.s7Address) return tag.s7Address;
+  if (tag.melsecAddress) return tag.melsecAddress;
+  if (tag.cipTagName) return tag.cipTagName;
+  if (tag.iecPath) return tag.iecPath;
+  if (tag.nodeId) return tag.nodeId;
+  if (tag.itemId) return tag.itemId;
+  if (tag.pnSlot !== undefined) {
+    const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
+    const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
+    return `Slot ${tag.pnSlot}.${tag.pnSubslot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
+  }
+  if (tag.address !== undefined) {
+    const reg = tag.registerType ? tag.registerType.replace(/_/g, ' ') : 'Register';
+    return `${reg} ${tag.address}`;
+  }
+  return '-';
+}
+
 // ─── VALIDATION ─────────────────────────────────────────────────────────────
 
 export interface ValidationResult {
@@ -39,7 +108,7 @@ export function validateDriverTag(tag: Partial<DriverTag>): ValidationResult {
   if (!tag.pollRate || tag.pollRate < 100) errors.push('Poll rate must be at least 100ms.');
 
   // Modbus-specific
-  if (tag.protocol === 'modbus_tcp' || tag.protocol === 'modbus_rtu') {
+  if (['modbus_tcp', 'modbus_rtu', 'rs485', 'rs232', 'usb_serial'].includes(tag.protocol || '')) {
     if (tag.address === undefined || tag.address < 0 || tag.address > 65535) {
       errors.push('Modbus address must be between 0 and 65535.');
     }
@@ -68,6 +137,11 @@ export function validateDriverTag(tag: Partial<DriverTag>): ValidationResult {
   if (tag.protocol === 's7') {
     if (!tag.s7Address && !tag.s7Area) {
       errors.push('Siemens S7 memory address is required (e.g. "DB1.DBD0", "M0.0", "IW0", "Q0.0").');
+    } else if (tag.s7Address) {
+      const parsed = parseS7Address(tag.s7Address, tag.dataType);
+      if (!parsed.valid) {
+        errors.push(parsed.error || 'Invalid Siemens S7 address format.');
+      }
     }
   }
 
@@ -75,6 +149,11 @@ export function validateDriverTag(tag: Partial<DriverTag>): ValidationResult {
   if (tag.protocol === 'melsec') {
     if (!tag.melsecAddress && !tag.melsecDeviceCode) {
       errors.push('Mitsubishi MELSEC device register address is required (e.g. "D100", "M100", "X0", "Y0", "W100").');
+    } else if (tag.melsecAddress) {
+      const parsed = parseMelsecAddress(tag.melsecAddress, tag.dataType);
+      if (!parsed.valid) {
+        errors.push(parsed.error || 'Invalid Mitsubishi MELSEC address format.');
+      }
     }
   }
 

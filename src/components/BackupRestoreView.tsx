@@ -1,6 +1,10 @@
 import React, { useState, useRef } from 'react';
 import { AppState } from '../types';
 import InspectClientPackageModal from './InspectClientPackageModal';
+import { ScenePersistence } from '../3d/persistence/ScenePersistence';
+import { ProjectLibrary } from '../3d/library/ProjectLibrary';
+import { Ai3dAssetService } from '../services/Ai3dAssetService';
+import { CadStorage } from '../3d/cad/CadStorage';
 
 interface BackupRestoreViewProps {
   onBack: () => void;
@@ -25,7 +29,7 @@ const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
 
   const isCommunity = userRole === 'community';
 
-  const handleExportBackup = (excludeSecrets = false) => {
+  const handleExportBackup = async (excludeSecrets = false) => {
     if (isCommunity) {
       alert('Community Edition: Backup export functionality is revoked. Upgrade to Engineering Studio for backup capabilities.');
       return;
@@ -42,12 +46,30 @@ const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
       }));
     }
 
+    const scenes3d = ScenePersistence.loadAllScenes();
+    const assemblies3d = ProjectLibrary.getAll();
+    const ai3dAssets = Ai3dAssetService.loadAssets();
+    const cadModels3d = await CadStorage.exportRecordsBase64();
+
     const exportData = {
-      version: '2.4.0',
+      version: '2.6.0',
       exportedAt: new Date().toISOString(),
       connections: exportedConnections,
       dashboards: appState.dashboards,
-      panels: appState.panels
+      panels: appState.panels,
+      driverConnections: appState.driverConnections || [],
+      driverTags: appState.driverTags || [],
+      historianConfig: appState.historianConfig,
+      historianTags: appState.historianTags || [],
+      customTags: appState.customTags || [],
+      assetHierarchy: appState.assetHierarchy || [],
+      scenes3d,
+      assemblies3d,
+      ai3dAssets,
+      cadModels3d,
+      appTheme: appState.appTheme,
+      currency: appState.currency,
+      customCurrencySymbol: appState.customCurrencySymbol
     };
 
     const jsonString = JSON.stringify(exportData, null, 2);
@@ -72,17 +94,42 @@ const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
       return;
     }
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const parsed = JSON.parse(event.target?.result as string);
         if (parsed.connections && parsed.dashboards && parsed.panels && onRestoreState) {
+          if (Array.isArray(parsed.scenes3d) && parsed.scenes3d.length > 0) {
+            ScenePersistence.replaceAllScenes(parsed.scenes3d);
+          }
+          if (Array.isArray(parsed.assemblies3d) && parsed.assemblies3d.length > 0) {
+            ProjectLibrary.replaceAll(parsed.assemblies3d);
+          }
+          if (Array.isArray(parsed.ai3dAssets)) {
+            Ai3dAssetService.saveAllAssets(parsed.ai3dAssets);
+            Ai3dAssetService.initializeRegistry();
+          }
+          if (Array.isArray(parsed.cadModels3d) && parsed.cadModels3d.length > 0) {
+            await CadStorage.importRecordsBase64(parsed.cadModels3d);
+          }
+
           onRestoreState({
+            ...appState,
             connections: parsed.connections,
             dashboards: parsed.dashboards,
-            panels: parsed.panels
+            panels: parsed.panels,
+            driverConnections: parsed.driverConnections ?? appState.driverConnections ?? [],
+            driverTags: parsed.driverTags ?? appState.driverTags ?? [],
+            historianConfig: parsed.historianConfig ?? appState.historianConfig,
+            historianTags: parsed.historianTags ?? appState.historianTags ?? [],
+            customTags: parsed.customTags ?? appState.customTags ?? [],
+            assetHierarchy: parsed.assetHierarchy ?? appState.assetHierarchy ?? [],
+            appTheme: parsed.appTheme ?? appState.appTheme,
+            currency: parsed.currency ?? appState.currency,
+            customCurrencySymbol: parsed.customCurrencySymbol ?? appState.customCurrencySymbol
           });
           setRestoreSuccessMsg(`Successfully restored ${parsed.connections.length} connections, ${parsed.dashboards.length} dashboards, and ${parsed.panels.length} panels!`);
           setTimeout(() => setRestoreSuccessMsg(null), 4000);

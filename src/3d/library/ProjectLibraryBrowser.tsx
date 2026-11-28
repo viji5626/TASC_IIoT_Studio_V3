@@ -24,7 +24,11 @@ export const ProjectLibraryBrowser: React.FC<ProjectLibraryBrowserProps> = ({
   const reload = () => setAssemblies(ProjectLibrary.getAll());
 
   useEffect(() => {
-    if (isOpen) reload();
+    if (isOpen) {
+      reload();
+    } else {
+      setConfirmDeleteId(null);
+    }
   }, [isOpen]);
 
   const filtered = useMemo(() => {
@@ -153,7 +157,11 @@ export const ProjectLibraryBrowser: React.FC<ProjectLibraryBrowserProps> = ({
                 <div
                   key={assembly.assemblyId}
                   className="group bg-slate-950/70 border border-slate-800 hover:border-sky-500/60 rounded-xl p-3.5 flex flex-col gap-2.5 transition-all cursor-pointer shadow-md hover:shadow-sky-950/20"
-                  onClick={() => !manageMode && onImport && onImport(assembly)}
+                  onClick={() => {
+                    if (!manageMode && onImport && confirmDeleteId !== assembly.assemblyId) {
+                      onImport(assembly);
+                    }
+                  }}
                 >
                   {/* Header info */}
                   <div className="flex items-start gap-3">

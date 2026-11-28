@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { AppState, ProductEdition, Dashboard, HistorianTag, PanelType } from '../types';
 import { sanitizeAppState } from '../utils/EditionManager';
-import { loadPersistedState, savePersistedState, markClientSetupSaved, clearClientSetupSaved } from '../services/persistenceService';
+import { loadPersistedState, savePersistedState, markClientSetupSaved, clearClientSetupSaved, markCoreConfigSynced } from '../services/persistenceService';
 import { applyThemeToDocument } from '../utils/theme';
 import {
   initTrendHistorianDB,
@@ -19,6 +19,7 @@ import {
   getCommunitySavedPackage,
   getCommercialSavedPackage
 } from '../utils/editionStorage';
+import { CadStorage } from '../3d/cad/CadStorage';
 
 export const INITIAL_STATE: AppState = {
   connections: [
@@ -163,6 +164,59 @@ export function useSessionEngine() {
     savePersistedState(appState);
     applyThemeToDocument(appState.appTheme);
   }, [appState]);
+
+  // Sync core project configuration from server on mount (skip in Client Runtime and don't resurrect explicitly cleared configs)
+  useEffect(() => {
+    const hadLocalStorage = typeof localStorage !== 'undefined' && localStorage.getItem('mqtt_dash_pro_state') !== null;
+    fetch('/api/project/config')
+      .then(res => res.json())
+      .then(data => {
+        if (data?.success && data?.config) {
+          const cfg = data.config;
+          setAppState(prev => {
+            if (prev.userRole === 'client' || prev.productEdition === ProductEdition.CLIENT_RUNTIME || prev.isLockedPackage) {
+              return prev;
+            }
+            // Only hydrate from server if localStorage had no saved state or had no configured driver entities yet
+            const hasLocalDrivers = (prev.driverConnections?.length || 0) > 0 || (prev.driverTags?.length || 0) > 0;
+            if (hadLocalStorage && hasLocalDrivers) {
+              return prev;
+            }
+            let changed = false;
+            const currentConns = [...(prev.driverConnections || [])];
+            if (Array.isArray(cfg.driverConnections)) {
+              for (const c of cfg.driverConnections) {
+                if (!currentConns.some(existing => existing.connectionId === c.connectionId)) {
+                  currentConns.push(c);
+                  changed = true;
+                }
+              }
+            }
+            const currentTags = [...(prev.driverTags || [])];
+            if (Array.isArray(cfg.driverTags)) {
+              for (const t of cfg.driverTags) {
+                if (!currentTags.some(existing => existing.tagId === t.tagId)) {
+                  currentTags.push(t);
+                  changed = true;
+                }
+              }
+            }
+            if (changed) {
+              return {
+                ...prev,
+                driverConnections: currentConns,
+                driverTags: currentTags
+              };
+            }
+            return prev;
+          });
+        }
+      })
+      .catch(err => console.warn('[useSessionEngine] Failed to sync config from core:', err))
+      .finally(() => {
+        markCoreConfigSynced();
+      });
+  }, []);
 
   // Sync role/edition/clientInfo into appState
   useEffect(() => {
@@ -554,6 +608,13 @@ export function useSessionEngine() {
 
     setAppState(newCleanState);
     savePersistedState(newCleanState);
+    try {
+      localStorage.removeItem('tasc_3d_scenes_v1');
+      localStorage.removeItem('tasc_3d_active_scene_id');
+      localStorage.removeItem('tasc_project_library_v1');
+      localStorage.removeItem('tasc_ai_3d_assets_v1');
+    } catch {}
+    CadStorage.clearAll();
     setIsClearAllModalOpen(false);
   };
 

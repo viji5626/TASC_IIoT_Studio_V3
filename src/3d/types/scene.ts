@@ -31,14 +31,14 @@ export interface Scada3dLightConfig {
   castShadow?: boolean;
 }
 
-export type Scada3dAssetType = 'parametric' | 'glb' | 'gltf' | 'billboard_svg';
+export type Scada3dAssetType = 'parametric' | 'glb' | 'gltf' | 'billboard_svg' | 'stl' | 'obj' | 'dae' | 'json';
 
 export interface Scada3dObject {
   id: string; // Stable Application ID (e.g. "PUMP-101")
   name: string; // Human readable label
   assetId: string; // Asset Registry ID (e.g. "pumps.centrifugal.end_suction")
   assetType: Scada3dAssetType;
-  assetUri?: string; // URL or relative path to .glb file
+  assetUri?: string; // URL, idb:// key, or relative path to CAD/.glb file
   symbolId?: string; // Linked Industrial Graphics Library Symbol ID
   
   // Hierarchy

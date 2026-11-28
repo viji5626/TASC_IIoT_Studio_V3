@@ -1,11 +1,33 @@
 import React from 'react';
 import { Scada3dObject } from '../types/scene';
+import { getJsonValue } from '../../utils/mqttHelper';
 
 interface InspectionModal3dProps {
   object: Scada3dObject | null;
   onClose: () => void;
   onJumpTo2dScreen?: (dashboardId: string) => void;
-  latestValues?: Record<string, { val: any; time?: string }>;
+  latestValues?: Record<string, { val: any; time?: string; quality?: string; timestampMs?: number }>;
+}
+
+function extractDisplayValue(raw: any, jsonPath?: string): any {
+  if (raw === undefined || raw === null) return raw;
+  let obj = raw;
+  if (jsonPath) {
+    if (typeof obj === 'string') {
+      const trimmed = obj.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          obj = JSON.parse(trimmed);
+        } catch {
+          return raw;
+        }
+      }
+    }
+    if (typeof obj === 'object' && obj !== null) {
+      return getJsonValue(obj, jsonPath);
+    }
+  }
+  return raw;
 }
 
 export const InspectionModal3d: React.FC<InspectionModal3dProps> = ({
@@ -16,20 +38,40 @@ export const InspectionModal3d: React.FC<InspectionModal3dProps> = ({
 }) => {
   if (!object) return null;
 
+  const bindings = object.bindings || [];
+  let hasLiveSignal = false;
+  let hasBadQuality = false;
+
+  bindings.forEach(b => {
+    const key = b.dataSourceMode === 'driver' ? b.driverTagId : b.topic;
+    const entry = key ? latestValues[key] : undefined;
+    if (entry !== undefined) {
+      hasLiveSignal = true;
+      if (entry.quality === 'bad') hasBadQuality = true;
+    }
+  });
+
+  const statusBadge = hasBadQuality
+    ? { dot: 'bg-rose-400', text: 'text-rose-400', label: 'FAULT / BAD' }
+    : hasLiveSignal
+    ? { dot: 'bg-emerald-400 animate-pulse', text: 'text-emerald-400', label: 'LIVE' }
+    : bindings.length > 0
+    ? { dot: 'bg-amber-400', text: 'text-amber-400', label: 'NO DATA' }
+    : { dot: 'bg-slate-400', text: 'text-slate-400', label: 'STATIC' };
+
   return (
-    <div 
+    <div
       className="absolute bottom-6 right-6 w-84 bg-slate-900/98 border border-sky-500/40 rounded-xl shadow-2xl p-4 text-xs select-none z-30 backdrop-blur-md animate-in fade-in zoom-in-95 duration-200"
       onPointerDown={e => e.stopPropagation()}
     >
-      {/* Header */}
       <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-2.5 mb-3">
         <div>
           <div className="flex items-center gap-2">
             <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-950 text-sky-400 border border-sky-800">
               {object.id}
             </span>
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-            <span className="text-[10px] font-bold text-emerald-400 uppercase tracking-wider">ONLINE</span>
+            <span className={`w-2 h-2 rounded-full ${statusBadge.dot}`}></span>
+            <span className={`text-[10px] font-bold uppercase tracking-wider ${statusBadge.text}`}>{statusBadge.label}</span>
           </div>
           <h3 className="font-bold text-slate-100 text-sm mt-1">{object.name}</h3>
         </div>
@@ -43,27 +85,34 @@ export const InspectionModal3d: React.FC<InspectionModal3dProps> = ({
         </button>
       </div>
 
-      {/* Telemetry Metrics */}
       <div className="space-y-2 mb-3.5">
-        {object.bindings && object.bindings.length > 0 ? (
-          object.bindings.map((b, idx) => {
+        {bindings.length > 0 ? (
+          bindings.map((b, idx) => {
             const key = b.dataSourceMode === 'driver' ? b.driverTagId : b.topic;
             const entry = key ? latestValues[key] : undefined;
-            const val = entry !== undefined ? entry.val : '--';
+            const resolved = entry !== undefined ? extractDisplayValue(entry.val, b.jsonPath) : '--';
+            const display =
+              resolved === undefined || resolved === null
+                ? '--'
+                : typeof resolved === 'number'
+                ? Number.isInteger(resolved) ? String(resolved) : resolved.toFixed(2)
+                : typeof resolved === 'object'
+                ? JSON.stringify(resolved)
+                : String(resolved);
 
             return (
               <div key={b.id || idx} className="flex items-center justify-between p-2 bg-slate-950/80 rounded-lg border border-slate-800/80">
-                <div>
-                  <span className="font-bold text-slate-300 capitalize text-xs block">
-                    {b.property.replace('_', ' ')}
+                <div className="min-w-0 pr-2">
+                  <span className="font-bold text-slate-300 capitalize text-xs block truncate">
+                    {b.name || b.property.replace('_', ' ')}
                   </span>
-                  <span className="text-[10px] font-mono text-slate-500 truncate max-w-[140px] block">
-                    {key || 'No Tag'}
+                  <span className="text-[10px] font-mono text-slate-500 truncate max-w-[160px] block">
+                    {key || 'No Tag'}{b.jsonPath ? ` -> ${b.jsonPath}` : ''}
                   </span>
                 </div>
-                <div className="text-right font-mono font-bold text-sky-300 text-sm">
-                  {typeof val === 'object' ? JSON.stringify(val) : String(val)}
-                  {b.unit ? <span className="text-xs text-slate-400 ml-1">{b.unit}</span> : ''}
+                <div className="text-right font-mono font-bold text-sky-300 text-sm shrink-0">
+                  {display}
+                  {b.unit && resolved !== '--' ? <span className="text-xs text-slate-400 ml-1">{b.unit}</span> : ''}
                 </div>
               </div>
             );
@@ -75,14 +124,12 @@ export const InspectionModal3d: React.FC<InspectionModal3dProps> = ({
         )}
       </div>
 
-      {/* Description */}
       {object.equipmentDescription && (
         <p className="text-[11px] text-slate-400 mb-3 bg-slate-950/40 p-2 rounded border border-slate-800/50 leading-relaxed">
           {object.equipmentDescription}
         </p>
       )}
 
-      {/* Jump to 2D Screen */}
       {object.linkedDashboardId && onJumpTo2dScreen && (
         <button
           type="button"

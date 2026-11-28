@@ -1,5 +1,6 @@
 import { DriverConnection, DriverTag, DriverTagValue, DriverTagQuality } from '../../types/driver';
 import { ProfinetDcpDevice } from '../../types/gsd';
+import { parsePlcBool } from '../../utils/plcValueParser';
 
 export interface ProfinetDeviceState {
   connectionId: string;
@@ -215,7 +216,7 @@ export class ProfinetDriver {
       if (tag.dataType === 'boolean') {
         const bitOffset = tag.pnBitOffset ?? 0;
         let currentByte = view.getUint8(byteOffset);
-        if (Boolean(value)) {
+        if (parsePlcBool(value)) {
           currentByte |= (1 << bitOffset);
         } else {
           currentByte &= ~(1 << bitOffset);

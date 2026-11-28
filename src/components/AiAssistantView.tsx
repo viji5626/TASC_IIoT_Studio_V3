@@ -1,13 +1,13 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { AppState, ActiveAlarm, ProductEdition, PendingReportRequest, ReportSuggestion, ReportJob } from '../types';
 import { saveApiKey, loadApiKey, deleteApiKey } from '../utils/aiKeyVault';
 import { createGeminiAdapter } from '../utils/aiProviders/googleGemini';
-import { createOpenAiAdapter } from '../utils/aiProviders/openai';
+import { createOpenAiAdapter, toOpenAiMessages } from '../utils/aiProviders/openai';
 import { createGroqAdapter } from '../utils/aiProviders/groq';
 import { createOllamaAdapter } from '../utils/aiProviders/ollama';
 import { createLmStudioAdapter } from '../utils/aiProviders/lmstudio';
 import { createCustomAdapter } from '../utils/aiProviders/customEndpoint';
-import { AiProviderAdapter, JevDiagnosticPayload, JevProbItem } from '../utils/aiProviders/types';
+import { AiProviderAdapter, JevDiagnosticPayload, JevProbItem, TOOLS_UNSUPPORTED_MARKER } from '../utils/aiProviders/types';
 import { setAiToolsContext } from '../utils/aiTools';
 import { chatSession, clearChatSession, runAiTurn } from '../utils/aiOrchestrator';
 import { getCommunityAiQuotaStatus, recordCommunityPromptUsed, COMMUNITY_AI_QUOTA_EVENT, CommunityAiQuotaStatus } from '../utils/aiQuotaManager';
@@ -40,6 +40,7 @@ interface Props {
   latestValues?: Record<string, { val: any; time: string; timestampMs?: number; quality?: string }>;
   appState?: AppState;
   activeAlarms?: ActiveAlarm[];
+  activeDashboardId?: string;
   initialTab?: 'chat' | 'memory' | 'settings';
   isDrawer?: boolean;
   onClose?: () => void;
@@ -259,6 +260,7 @@ export const AiAssistantView: React.FC<Props> = ({
   latestValues: latestValuesProp,
   appState: appStateProp,
   activeAlarms: activeAlarmsProp,
+  activeDashboardId: activeDashboardIdProp,
   initialTab = 'chat',
   isDrawer = false,
   onClose,
@@ -268,7 +270,20 @@ export const AiAssistantView: React.FC<Props> = ({
   const appState = appStateProp ?? store.appState;
   const latestValues = latestValuesProp ?? store.latestValues;
   const activeAlarms = (typeof window !== 'undefined' && (window as any).__TASC_ACTIVE_ALARMS__) || activeAlarmsProp || store.activeAlarms;
+  const activeDashboardId = activeDashboardIdProp || store.activeDashboardId || (appState as any)?.activeDashboardId;
   const onBack = onBackProp ?? (() => store.setCurrentView(AppView.DASHBOARD));
+
+  // Write access for project-changing AI tools (screen builder). Stable identity across renders.
+  const { setAppState: storeSetAppState, setActiveDashboardId: storeSetActiveDashboardId, setCurrentView: storeSetCurrentView } = store;
+  const aiToolActions = useMemo(() => ({
+    updateAppState: (updater: (prev: AppState) => AppState) => storeSetAppState(prev => updater(prev)),
+    openDashboard: (dashboardId: string) => {
+      storeSetActiveDashboardId(dashboardId);
+      // The floating drawer survives a view change, so show the screen behind it. The full-page
+      // assistant would be unmounted mid-answer (losing the reply), so it stays put.
+      if (isDrawer) storeSetCurrentView(AppView.DASHBOARD);
+    }
+  }), [storeSetAppState, storeSetActiveDashboardId, storeSetCurrentView, isDrawer]);
   const [activeTab, setActiveTab] = useState<'chat' | 'memory' | 'settings'>(initialTab);
 
   // Settings State - loaded per provider
@@ -280,7 +295,7 @@ export const AiAssistantView: React.FC<Props> = ({
   const [apiKey, setApiKey] = useState<string>('');
   const [model, setModel] = useState<string>(initialConfig.model);
   const [baseUrl, setBaseUrl] = useState<string>(initialConfig.baseUrl);
-  const [temperature, setTemperature] = useState<number>(initialConfig.temperature ?? 0.3);
+  const [temperature, setTemperature] = useState<number>(initialConfig.temperature ?? 0.2);
   const [contextLength, setContextLength] = useState<number>(initialConfig.contextLength ?? 4096);
   const [gpuOffload, setGpuOffload] = useState<string | number>(initialConfig.gpuOffload ?? 'max');
   const [cpuThreads, setCpuThreads] = useState<number>(initialConfig.cpuThreads ?? 8);
@@ -404,14 +419,33 @@ export const AiAssistantView: React.FC<Props> = ({
   }, [activeAlarms, latestValues, appState]);
 
   const handleExecuteInterlock = useCallback(async (action: string, targetTag?: string, commandVal?: any) => {
+    const commandValue = commandVal ?? 1;
+    const key = String(targetTag || '').trim().toLowerCase();
+    const tag = key
+      ? (appState?.driverTags || []).find(t => t.tagId?.toLowerCase() === key || t.tagName?.toLowerCase() === key)
+      : undefined;
+    const conn = tag ? (appState?.driverConnections || []).find(c => c.connectionId === tag.connectionId) : undefined;
+    const bridge = store.driverBridgeClientRef?.current;
+
+    // Real write, confirmed by the server's driver write result. Nothing is reported as sent unless it was.
+    let result: { success: boolean; error?: string };
+    if (!tag) {
+      result = { success: false, error: `"${targetTag || '(none)'}" is not a registered driver tag` };
+    } else if (!bridge || typeof bridge.writeTagConfirmed !== 'function') {
+      result = { success: false, error: 'Driver bridge is not available' };
+    } else {
+      result = await bridge.writeTagConfirmed(tag.tagId, tag.connectionId, commandValue, tag, conn);
+    }
+
     const auditRecord = {
       id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       timestamp: new Date().toISOString(),
       action: action || 'TRIP',
-      targetPlcTag: targetTag || 'PLC_SAFETY_TRIP',
-      commandValue: commandVal ?? 1,
+      targetPlcTag: tag?.tagName || targetTag || '(none)',
+      commandValue,
       operator: 'Operator (Authenticated)',
-      status: 'DISPATCHED_TO_PLC'
+      status: result.success ? 'CONFIRMED_BY_DRIVER' : 'WRITE_FAILED',
+      error: result.success ? undefined : result.error
     };
 
     // Save to persistent audit log in localStorage (up to 500 records)
@@ -424,24 +458,28 @@ export const AiAssistantView: React.FC<Props> = ({
       console.error('[Interlock Safety] Failed to save audit record:', e);
     }
 
-    // Dispatch custom window event for external telemetry listeners / SCADA drivers
     window.dispatchEvent(new CustomEvent('tasc_interlock_dispatched', { detail: auditRecord }));
 
-    // Append confirmation notice to chatSession
     chatSession.push({
       role: 'assistant',
-      content: `**[INTERLOCK DISPATCHED]** Safety interlock action \`${auditRecord.action}\` (Command: \`${auditRecord.commandValue}\`) successfully dispatched to PLC coil \`${auditRecord.targetPlcTag}\`.\n\n*Audit record \`${auditRecord.id}\` logged at ${new Date().toLocaleTimeString()} by Operator.*`
+      content: result.success
+        ? `**[INTERLOCK WRITTEN]** \`${auditRecord.action}\`: value \`${commandValue}\` written to \`${auditRecord.targetPlcTag}\` and confirmed by the driver.\n\n*Audit record \`${auditRecord.id}\` logged at ${new Date().toLocaleTimeString()}.*`
+        : `**[INTERLOCK NOT SENT]** \`${auditRecord.action}\` to \`${auditRecord.targetPlcTag}\` failed: ${result.error}. **No command reached the PLC.** Take manual action if the condition requires it.\n\n*Audit record \`${auditRecord.id}\` logged at ${new Date().toLocaleTimeString()}.*`
     });
     setSessionRevision(r => r + 1);
-    return true;
-  }, []);
+    return result.success;
+  }, [appState, store.driverBridgeClientRef]);
 
   // ─── Report Generation State ─────────────────────────────────────────────────
   // pendingReport tracks the current in-progress report request (suggestion stage or generating)
   const [pendingReport, setPendingReport] = useState<PendingReportRequest | null>(null);
   const [reportDownloads, setReportDownloads] = useState<Array<{ jobId: string; title: string; html: string; excelWb?: any }>>([]);
+  const seenSuggestionIdsRef = useRef<Set<string>>(new Set());
 
   const handleSetReportSuggestion = useCallback((obj: any) => {
+    const reqId = obj.requestId || '';
+    if (reqId && seenSuggestionIdsRef.current.has(reqId)) return;
+    if (reqId) seenSuggestionIdsRef.current.add(reqId);
     setPendingReport(prev => {
       if (prev && prev.requestId === obj.requestId && prev.status === 'suggesting') return prev;
       const now = Date.now();
@@ -463,16 +501,33 @@ export const AiAssistantView: React.FC<Props> = ({
     });
   }, []);
 
+  // Track processed report job/request IDs so the chatSession scanner never triggers duplicates
+  const processedReportIdsRef = useRef<Set<string>>(new Set());
+
   const handleGenerateAiReport = useCallback(async (params: any) => {
     const jobId = params.requestId || `job_${Date.now()}`;
+    if (processedReportIdsRef.current.has(jobId)) return;
+    processedReportIdsRef.current.add(jobId);
+
     const title = String(params.title || 'Industrial Report');
     const now = Date.now();
     const toMs = Number(params.toMs) && !isNaN(Number(params.toMs)) ? Number(params.toMs) : now;
     const fromMs = Number(params.fromMs) && !isNaN(Number(params.fromMs)) ? Number(params.fromMs) : (toMs - 86400000);
     
+    const histTags = (appState?.historianTags || []).map(t => t.id).filter(Boolean);
+    const panelTags = (appState?.panels || []).map(p => p.panelId).filter(Boolean);
     let tags: string[] = Array.isArray(params.tags) && params.tags.length > 0
       ? params.tags
-      : (appState?.historianTags?.map(t => t.id) || appState?.panels?.map(p => p.panelId) || []);
+      : (histTags.length > 0 ? histTags : panelTags);
+    if (tags.length === 0) {
+      try {
+        const res = await fetch('/api/udm/static-tags');
+        const json = await res.json();
+        if (json.success && Array.isArray(json.tags) && json.tags.length > 0) {
+          tags = json.tags.map((t: any) => t.tagId);
+        }
+      } catch {}
+    }
     if (tags.length === 0) tags = ['plant_telemetry'];
 
     const resolution = String(params.resolution || '1hour') as any;
@@ -593,7 +648,7 @@ export const AiAssistantView: React.FC<Props> = ({
   }, [sessionRevision, handleSetReportSuggestion, handleGenerateAiReport]);
 
   const handleReportSuggestionSelected = useCallback((selectedIds: number[]) => {
-    setPendingReport(prev => prev ? { ...prev, selectedSuggestionIds: selectedIds, status: 'generating' } : null);
+    setPendingReport(prev => prev ? { ...prev, selectedSuggestionIds: selectedIds } : null);
   }, []);
 
   const handleDownloadExcel = useCallback((jobId: string, title: string) => {
@@ -612,8 +667,8 @@ export const AiAssistantView: React.FC<Props> = ({
 
   // Always keep tools context updated with live telemetry
   useEffect(() => {
-    setAiToolsContext({ latestValues, appState, activeAlarms });
-  }, [latestValues, appState, activeAlarms]);
+    setAiToolsContext({ latestValues, appState, activeAlarms, activeDashboardId, actions: aiToolActions });
+  }, [latestValues, appState, activeAlarms, activeDashboardId, aiToolActions]);
 
   // Load API key from encrypted vault whenever provider changes
   useEffect(() => {
@@ -718,7 +773,7 @@ export const AiAssistantView: React.FC<Props> = ({
           id: 'embedded_gguf',
           label: `Local GGUF (${ggufModelPath.split('\\').pop() || 'llama-cpp'})`,
           // sendStream is the required method — yield chunks as an AsyncGenerator
-          async * sendStream(msgs, _tools, _signal) {
+          async * sendStream(msgs, tools, _signal) {
             // Ensure daemon is running before attempting inference (with on-demand auto-start)
             let health = await pythonBridge.checkHealth().catch(() => ({ isAvailable: false, latencyMs: 0, daemon: null as any }));
             if (!health.isAvailable) {
@@ -771,26 +826,43 @@ export const AiAssistantView: React.FC<Props> = ({
               }
             }
 
-            // Pass the messages array to chat_completion in the daemon / llama-server.exe.
-            // Safety: compact any oversized system prompt so it fits local SLM context cleanly
-            const chatMessages = msgs
-              .filter(m => m.role === 'system' || m.role === 'user' || m.role === 'assistant')
-              .map(m => {
-                let content = String(m.content || '');
-                if (m.role === 'system' && content.length > 1200) {
-                  content = content.slice(0, 1000) + '\n... [Context summarized for local SLM]';
-                }
-                return { role: m.role as 'system' | 'user' | 'assistant', content };
-              });
+            // Send the full, already-budgeted conversation (the orchestrator sizes the prompt to n_ctx),
+            // including tool calls and tool results. The old 1,000-character cut is gone.
+            const chatMessages = toOpenAiMessages(msgs);
+            const toolSchemas = (tools || []).map(t => ({
+              type: 'function',
+              function: { name: t.name, description: t.description, parameters: t.parameters }
+            }));
 
-            const result = await pythonBridge.runSlmChatInference(chatMessages, ggufMaxTokens, ggufTemp);
+            const result = await pythonBridge.runSlmChatInference(chatMessages, ggufMaxTokens, ggufTemp, toolSchemas);
 
+            if (result.toolsUnsupported) {
+              throw new Error(`${TOOLS_UNSUPPORTED_MARKER} llama-server rejected tools (start it with --jinja): ${result.text || ''}`);
+            }
             if (result.status === 'ERROR') {
-              throw new Error(result.text || 'Local GGUF inference failed.');
+              const errText = result.text || 'Local GGUF inference failed.';
+              if (/exceed|context/i.test(errText)) throw new Error(`[CONTEXT_OVERFLOW] ${errText}`);
+              throw new Error(errText);
             }
 
-            // Yield the full text as one terminal chunk (daemon returns complete response, not streamed)
+            if (result.toolCalls && result.toolCalls.length > 0) {
+              if (result.text) yield { delta: result.text, done: false };
+              yield { toolCalls: result.toolCalls, done: true };
+              return;
+            }
+
+            // The daemon returns the complete response (not streamed)
             yield { delta: result.text || 'No response from local model.', done: true };
+          },
+          // Real context window of the loaded model (llama-server n_ctx), so the prompt is sized to fit
+          getContextLength: async () => {
+            try {
+              const h: any = await pythonBridge.checkHealth();
+              const n = Number(h?.daemon?.nCtx || 0);
+              return n > 0 ? n : 4096;
+            } catch {
+              return 4096;
+            }
           },
           // EmbeddedGgufControl handles model discovery — not needed here
           listModels: async () => [],
@@ -1079,12 +1151,16 @@ export const AiAssistantView: React.FC<Props> = ({
     // SCADA Diagnostic Disambiguation & Jev Parallel Constrained Execution
     if ((aiMode === 'AUTO' || aiMode === 'JEV_DECISION') && text.trim()) {
       const intent = classifyUserIntent(text);
+      const liveAlarms = (typeof window !== 'undefined' && (window as any).__TASC_ACTIVE_ALARMS__) || activeAlarms;
+      const hasAlarms = (liveAlarms?.length ?? 0) > 0;
+      const routeToJev = !intent.isEducational && intent.isDiagnostic &&
+        (aiMode === 'JEV_DECISION' || hasAlarms);
 
-      // If purely educational / conceptual, pass directly through to standard LLM reasoning turn
-      if (!intent.isEducational && (aiMode === 'JEV_DECISION' || intent.isDiagnostic)) {
+      // Only route to Jev when there is an actual operational diagnostic intent
+      if (routeToJev) {
         setIsLoading(true);
         setErrorMessage(null);
-        setStreamingText('[AUTO] SCADA diagnostic requested. Resolving topology and evaluating telemetry (<30ms)...');
+        setStreamingText('[JEV] SCADA diagnostic requested. Resolving topology and evaluating telemetry (<30ms)...');
 
         chatSession.push({
           role: 'user',
@@ -1093,7 +1169,6 @@ export const AiAssistantView: React.FC<Props> = ({
         setSessionRevision(r => r + 1);
 
         try {
-          const liveAlarms = (typeof window !== 'undefined' && (window as any).__TASC_ACTIVE_ALARMS__) || activeAlarms;
           const resolution = resolveTargetAsset(text, appState, liveAlarms);
 
           // 1. Ambiguous match: multiple assets found for query
@@ -1108,44 +1183,34 @@ export const AiAssistantView: React.FC<Props> = ({
             return;
           }
 
-          // 2. Unbound asset: no telemetry or asset configuration matches query
-          if (resolution.status === 'UNBOUND' && (!liveAlarms || liveAlarms.length === 0)) {
-            chatSession.push({
-              role: 'assistant',
-              content: `[CONFIGURATION REQUIRED]\nNo asset or active telemetry bound matching "${text}" in current SCADA database.\n\nTo evaluate ISA-18.2 alarm triage or Root Cause Analysis:\n1. Verify the asset is configured on the SCADA canvas or Alarm Manager.\n2. Ensure live PLC driver tags are bound.\n3. Verify whether an alarm condition or trip cascade has occurred.`,
-              statusType: 'UNBOUND'
-            });
-            setSessionRevision(r => r + 1);
-            return;
-          }
-
-          // 3. Healthy / Nominal State: Asset is bound or plant monitored, but ZERO active alarms exist
+          // 2/3. Nothing for Jev to evaluate (no bound asset, or no active alarms):
+          // do NOT answer with canned text — let the LLM answer from the project context instead.
           const targetAlarms = resolution.assetName
             ? (liveAlarms || []).filter(a => (a.panelName || a.panelId || '').toLowerCase().includes((resolution.assetName || '').toLowerCase()))
             : (liveAlarms || []);
+          const nothingToEvaluate =
+            (resolution.status === 'UNBOUND' && (!liveAlarms || liveAlarms.length === 0)) ||
+            (targetAlarms.length === 0 && (!liveAlarms || liveAlarms.length === 0));
 
-          if (targetAlarms.length === 0 && (!liveAlarms || liveAlarms.length === 0)) {
-            chatSession.push({
-              role: 'assistant',
-              content: `[STATUS: NOMINAL OPERATION]\nAsset **"${resolution.assetName || 'Plant Equipment'}"** is currently operating within normal design boundaries. Zero active alarms or trip cascades asserted in SCADA system.\n\nRoot Cause Analysis is inactive during nominal operation. No safety interlock action is required.`,
-              statusType: 'NOMINAL'
-            });
-            setSessionRevision(r => r + 1);
-            return;
-          }
+          // A Jev result counts only if a real decision backend produced it (not the offline fallback)
+          const isRealJevBackend = (b?: string) => Boolean(b) && !/fallback|unknown|none/i.test(String(b));
+          // Resolve the PLC/MQTT tag bound to the alarmed panel; never invent a placeholder tag
+          const resolveBoundTag = (): string | undefined =>
+            appState?.panels?.find(p => p.panelId === targetAlarms[0]?.panelId)?.topic || undefined;
 
           // 4. Fault / Active Alarm Detected -> Run Jev Deterministic Inference!
+          if (!nothingToEvaluate) {
           setIsJevEvaluating(true);
           const telemetry = buildDynamicTelemetryContext(resolution.assetName);
 
           if (intent.isTriage && !intent.isRca) {
             const triage = await pythonBridge.runAlarmTriage(telemetry);
-            if (triage) {
+            if (triage && isRealJevBackend(triage.backend)) {
               const probItems: JevProbItem[] = triage.probabilities?.severity
                 ? Object.entries(triage.probabilities.severity).map(([k, v]) => ({ name: k, prob: Number(v) }))
                 : [];
 
-              const resolvedTag = appState?.panels?.find(p => p.panelId === targetAlarms[0]?.panelId)?.topic || targetAlarms[0]?.panelName || 'PLC_SAFETY_TRIP';
+              const resolvedTag = resolveBoundTag();
 
               const diagnosticPayload: JevDiagnosticPayload = {
                 diagnosticType: 'TRIAGE',
@@ -1153,19 +1218,19 @@ export const AiAssistantView: React.FC<Props> = ({
                 initiatingEvent: triage.operator_notification || 'Alarm Cascade Evaluation',
                 primaryResult: triage.severity || 'ALARM PRIORITY ASSIGNED',
                 severity: (triage.severity === 'CRITICAL' ? 'CRITICAL' : triage.severity === 'HIGH' ? 'HIGH' : triage.severity === 'MEDIUM' ? 'MEDIUM' : 'NORMAL'),
-                confidence: triage.confidence || 0.95,
-                latencyMs: triage.latencyMs || 28.4,
-                backend: triage.backend || 'laya-english',
+                confidence: triage.confidence,
+                latencyMs: triage.latencyMs,
+                backend: triage.backend || 'unknown',
                 immediateAction: triage.immediate_action ? triage.immediate_action.replace(/_/g, ' ') : undefined,
                 targetTag: resolvedTag,
-                actionCommand: 1,
+                actionCommand: resolvedTag ? 1 : undefined,
                 probabilities: probItems,
                 timestamp: new Date().toISOString()
               };
 
               chatSession.push({
                 role: 'assistant',
-                content: `### [Jev ISA-18.2 Alarm Triage: ${triage.severity}]\nEvaluated alarm cascade in **${triage.latencyMs.toFixed(1)}ms** via \`${triage.backend || 'laya-english'}\`. Deterministic action recommended in the diagnostic card below.`,
+                content: `### [Jev ISA-18.2 Alarm Triage: ${triage.severity}]\nEvaluated alarm cascade${typeof triage.latencyMs === 'number' ? ` in **${triage.latencyMs.toFixed(1)}ms**` : ''} via \`${triage.backend}\`. Deterministic action recommended in the diagnostic card below.`,
                 jevDiagnostic: diagnosticPayload,
                 statusType: 'FAULT_DETECTED'
               });
@@ -1175,7 +1240,7 @@ export const AiAssistantView: React.FC<Props> = ({
           } else {
             // Default to Root Cause Analysis (RCA)
             const rca = await pythonBridge.runRootCauseAnalysis(telemetry);
-            if (rca) {
+            if (rca && isRealJevBackend(rca.backend)) {
               const probItems: JevProbItem[] = rca.probabilities?.primary_root_cause
                 ? Object.entries(rca.probabilities.primary_root_cause)
                     .map(([k, v]) => ({ name: k, prob: Number(v) }))
@@ -1183,7 +1248,7 @@ export const AiAssistantView: React.FC<Props> = ({
                     .slice(0, 5)
                 : [];
 
-              const resolvedTag = appState?.panels?.find(p => p.panelId === targetAlarms[0]?.panelId)?.topic || targetAlarms[0]?.panelName || 'PLC_SAFETY_TRIP';
+              const resolvedTag = resolveBoundTag();
 
               const diagnosticPayload: JevDiagnosticPayload = {
                 diagnosticType: 'RCA',
@@ -1191,20 +1256,20 @@ export const AiAssistantView: React.FC<Props> = ({
                 initiatingEvent: rca.initiating_event.replace(/_/g, ' '),
                 primaryResult: rca.primary_root_cause.replace(/_/g, ' '),
                 severity: (rca.severity_badge === 'CRITICAL' ? 'CRITICAL' : rca.severity_badge === 'HIGH' ? 'HIGH' : rca.severity_badge === 'MEDIUM' ? 'MEDIUM' : 'NORMAL'),
-                confidence: rca.confidence || 0.94,
-                latencyMs: rca.latencyMs || 29.1,
-                backend: rca.backend || 'laya-english',
+                confidence: rca.confidence,
+                latencyMs: rca.latencyMs,
+                backend: rca.backend || 'unknown',
                 secondaryRisk: rca.secondary_damage_risk?.replace(/_/g, ' '),
                 immediateAction: rca.immediate_rec_safety_action.replace(/_/g, ' '),
                 targetTag: resolvedTag,
-                actionCommand: 1,
+                actionCommand: resolvedTag ? 1 : undefined,
                 probabilities: probItems,
                 timestamp: new Date().toISOString()
               };
 
               chatSession.push({
                 role: 'assistant',
-                content: `### [Jev Root Cause Analysis: ${diagnosticPayload.primaryResult}]\nEvaluated discrete hypothesis space in **${rca.latencyMs.toFixed(1)}ms** via \`${rca.backend || 'laya-english'}\`. Recommended safety interlock action available below.`,
+                content: `### [Jev Root Cause Analysis: ${diagnosticPayload.primaryResult}]\nEvaluated discrete hypothesis space${typeof rca.latencyMs === 'number' ? ` in **${rca.latencyMs.toFixed(1)}ms**` : ''} via \`${rca.backend}\`. ${resolvedTag ? 'Recommended safety interlock action available below.' : 'No PLC tag is bound to this asset, so no interlock action is offered.'}`,
                 jevDiagnostic: diagnosticPayload,
                 statusType: 'FAULT_DETECTED'
               });
@@ -1212,12 +1277,20 @@ export const AiAssistantView: React.FC<Props> = ({
               return;
             }
           }
+          } // end if (!nothingToEvaluate)
         } catch (err) {
           console.error('[AiAssistantView] Jev operational diagnostic error, falling back to standard LLM:', err);
         } finally {
           setIsLoading(false);
           setIsJevEvaluating(false);
           setStreamingText('');
+        }
+
+        // Jev did not answer (offline, fallback backend, or nothing to evaluate):
+        // remove the user message pushed above — runAiTurn() adds it again for the LLM turn.
+        const lastPushed = chatSession[chatSession.length - 1];
+        if (lastPushed && lastPushed.role === 'user' && lastPushed.content === text) {
+          chatSession.pop();
         }
       }
     }
@@ -1241,7 +1314,9 @@ export const AiAssistantView: React.FC<Props> = ({
       setAiToolsContext({
         latestValues: latestValues || store.latestValues || {},
         appState: appState || store.appState,
-        activeAlarms: activeAlarms || store.activeAlarms || []
+        activeAlarms: activeAlarms || store.activeAlarms || [],
+        activeDashboardId: activeDashboardId || store.activeDashboardId,
+        actions: aiToolActions
       });
 
       const adapter = getAdapter();
@@ -1283,7 +1358,6 @@ export const AiAssistantView: React.FC<Props> = ({
       setIsLoading(false);
       setActiveToolName(null);
       setStreamingText('');
-      setSessionRevision(r => r + 1);
       abortControllerRef.current = null;
     }
   };

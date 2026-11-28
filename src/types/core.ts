@@ -28,7 +28,8 @@ export enum PanelType {
   SHAPE = 'shape',
   ALARM_LOG = 'alarm_log',
   CANVAS_3D = 'canvas_3d',
-  TASC_GRID = 'tasc_grid'
+  TASC_GRID = 'tasc_grid',
+  FLEET_CLIENT_CARD = 'fleet_client_card'
 }
 
 export enum AppView {
@@ -93,6 +94,12 @@ export interface Dashboard {
   canvasHeight?: number;
   canvasFitMode?: CanvasFitMode;
   canvasAlign?: CanvasAlignMode;
+  zoomLevel?: number;
+  isAutoFit?: boolean;
+  isFleetSubScreen?: boolean;
+  subCustomerPackageId?: string;
+  subCustomerName?: string;
+  masterDashboardId?: string;
 }
 
 export interface OptionItem {
@@ -271,6 +278,7 @@ export interface Panel {
   canvas3dBgAlpha?: number;              // 0 = fully transparent (default for runtime)
   canvas3dShowGrid?: boolean;            // Editor only; hidden in runtime automatically
   canvas3dShowAxes?: boolean;            // Editor only; hidden in runtime automatically
+  canvas3dAllowRuntimeOrbit?: boolean;   // Allow interactive orbit/zoom in runtime mode
 
   // --- SQL Server & TASCGrid Properties (TASC_GRID panel type) ---
   sqlTabs?: any[];                       // Multi-tab data source configurations
@@ -336,6 +344,16 @@ export interface Panel {
   rootTagSource?: 'asset' | 'driver_tag' | 'mqtt';
   rootTagPath?: string;
   relativeTagBinding?: string; // e.g. "Start", "_Start", "Speed_PV", "Fault_Trip"
+
+  // --- Master Fleet Multi-Client Monitoring (FLEET_CLIENT_CARD) ---
+  subCustomerName?: string;
+  subCustomerPackageId?: string;
+  heartbeatTopic?: string;
+  heartbeatTimeoutSec?: number; // Watchdog timeout in seconds (default 15)
+  brokerConnectionId?: string; // Bound MQTT connection ID for this sub-customer
+  targetDashboardId?: string; // Sub-customer primary screen for 1-click drilldown
+  plantLocation?: string;
+  clientNotes?: string;
 }
 
 // ─── TASC ISA-95 Asset Hierarchy & Master Tag Engine Types ───────────────────
@@ -363,14 +381,61 @@ export interface SqlTagConfig {
   writable?: boolean; // If true, HMI writes execute parameterized UPDATE query
 }
 
+export interface AssetEquipmentLevel {
+  id: string;
+  name: string;
+  description?: string;
+  enableNested?: boolean;
+  icon?: string;
+  sortOrder?: number;
+}
+
+export interface AssetPollingGroup {
+  id: string;
+  name: string;
+  description?: string;
+  scanRateMs: number;
+  timeoutMs?: number;
+  groupSize?: number;
+}
+
+export type AssetCommandType = 'open_display' | 'write_value' | 'ack_alarms' | 'load_trend' | 'execute_script';
+
+export interface AssetCommandDefinition {
+  id: string;
+  name: string;
+  displayName?: string;
+  description?: string;
+  type: AssetCommandType;
+  target?: string; // e.g. dashboardId, tag address, or script
+  value?: string;  // e.g. value to write or command argument
+  inherit?: boolean;
+  executionFlags?: 'all' | 'client_only' | 'server_only';
+}
+
+export interface EquipmentClassParameter {
+  name: string;         // Used as <<ParamName>> substitution token
+  defaultValue?: string;
+  description?: string;
+}
+
 export interface AssetTagDefinition {
   tagId: string;
   tagName: string;
-  path: string; // e.g. "Enterprise/Site/Area/Pump_01/Flow_Rate"
+  displayName?: string;
+  path: string; // e.g. "Enterprise/Site/Area/Pump_01/Flow_Rate" (ac: canonical path)
   description?: string;
+  enabled?: boolean;
   dataType: 'Float' | 'Integer' | 'Boolean' | 'String';
   unit?: string;
   scanRateMs?: number;
+  pollingGroupId?: string;
+  rangeMin?: number;
+  rangeMax?: number;
+  readExpression?: string;
+  writeExpressionEnabled?: boolean;
+  writeExpression?: string;
+  qualityFilter?: 'all' | 'good_only' | 'non_bad';
   sourceType?: AssetTagSourceType;
 
   // 1. Static / Memory Configuration
@@ -391,18 +456,20 @@ export interface AssetTagDefinition {
   // 4. Trend Historian Tab
   historian?: {
     enabled: boolean;
-    logMode: 'on_change' | 'periodic';
+    logMode: 'on_change' | 'periodic' | 'triggered';
     intervalMs?: number;
     deadband?: number;
     compression?: boolean;
     retentionDays?: number;
+    scheduleId?: string; // Linked Scheduler ID for periodic logging
+    triggerId?: string;  // Linked Trigger ID for triggered/conditional logging
     triggerTag?: string; // Condition-based logging (e.g. only record while Motor_Running == 1)
   };
 
   // 5. Alarm Engine Tab
   alarms?: {
     enabled: boolean;
-    alarmType: 'analog_4_limit' | 'digital_state' | 'deviation';
+    alarmType: 'hi_only' | 'hi_hihi' | 'lo_only' | 'lo_lolo' | 'analog_4_limit' | 'digital_state' | 'deviation';
     highHigh?: { setpoint: number; priority: 'CRITICAL'; message: string };
     high?: { setpoint: number; priority: 'HIGH'; message: string; tagReference?: string };
     low?: { setpoint: number; priority: 'MID'; message: string; tagReference?: string };
@@ -422,19 +489,33 @@ export interface AssetTagDefinition {
 export interface AssetNode {
   id: string;
   name: string;
+  displayName?: string;
   type: AssetNodeType;
+  levelId?: string;
   description?: string;
+  enabled?: boolean;
+  sortOrder?: number;
+  customIdentifier?: string;
+  pollingGroupId?: string;
+  externalLinkType?: 'display' | 'trend' | 'alarm' | 'url';
+  externalLink?: string;
   parentId?: string | null;
   children?: AssetNode[];
   tags?: AssetTagDefinition[];
+  commands?: AssetCommandDefinition[];
+  parameters?: Record<string, string>;
   equipmentClassId?: string;
 }
 
 export interface EquipmentClass {
   id: string;
   name: string;
+  folder?: string;
   description?: string;
   category?: string;
+  defaultPollingGroupId?: string;
+  parameters?: EquipmentClassParameter[];
+  commands?: AssetCommandDefinition[];
   tags: Omit<AssetTagDefinition, 'path'>[];
 }
 
@@ -551,9 +632,11 @@ export interface AppState {
   driverConnections?: DriverConnection[];
   driverTags?: DriverTag[];
 
-  // ISA-95 Asset Hierarchy & Equipment Classes
+  // ISA-95 Asset Hierarchy & Equipment Classes (TASC Asset Engine)
   assetHierarchy?: AssetNode[];
   equipmentClasses?: EquipmentClass[];
+  assetPollingGroups?: AssetPollingGroup[];
+  assetEquipmentLevels?: AssetEquipmentLevel[];
 
   // Smart Object & Parameterized Faceplate Templates
   smartObjectTemplates?: SmartObjectTemplate[];

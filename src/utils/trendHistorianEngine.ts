@@ -468,13 +468,14 @@ function flushBatchToIndexedDB(): void {
   if (!db || batchBuffer.length === 0 || !isLeaderTab) return;
 
   const toFlush = [...batchBuffer];
-  batchBuffer = [];
 
   const doFlush = async () => {
     if (!db) return;
 
     const ok = await checkAndEnforceQuota();
     if (!ok) return;
+
+    batchBuffer = batchBuffer.filter(pt => !toFlush.includes(pt));
 
     try {
       // 1. Flush raw records

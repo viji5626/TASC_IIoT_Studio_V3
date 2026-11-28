@@ -10,7 +10,8 @@ import { InspectionModal3d } from './InspectionModal3d';
 import { ScenePersistence } from '../persistence/ScenePersistence';
 import { SaveAssemblyModal } from '../library/SaveAssemblyModal';
 import { ProjectLibraryBrowser } from '../library/ProjectLibraryBrowser';
-import { CadImportModal } from '../cad/CadImportModal';
+import { ProjectLibrary } from '../library/ProjectLibrary';
+import { CadImportModal, CadPlaceMetadata } from '../cad/CadImportModal';
 import { Scada3dObject, Scada3dScene, CameraPresetView, CameraProjection } from '../types/scene';
 import { Scada3dBinding } from '../types/bindings';
 import { TransformMode, CoordinateSpace, TransformSnapConfig, ObjectTransformData } from '../types/transform';
@@ -62,12 +63,13 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
   });
 
   // Camera & Environment
-  const [projection, setProjection] = useState<CameraProjection>('perspective');
-  const [gridVisible, setGridVisible] = useState(true);
-  const [axisVisible, setAxisVisible] = useState(true);
+  const isClientReadOnly = userRole === 'client';
+  const [projection, setProjection] = useState<CameraProjection>(() => currentScene.camera?.projection || 'perspective');
+  const [gridVisible, setGridVisible] = useState(() => currentScene.environment?.gridVisible !== false);
+  const [axisVisible, setAxisVisible] = useState(() => currentScene.environment?.axisHelperVisible !== false);
 
   // Runtime Mode & Left Dock Tab
-  const [isRuntimeMode, setIsRuntimeMode] = useState(false);
+  const [isRuntimeMode, setIsRuntimeMode] = useState(isClientReadOnly);
   const [leftDockTab, setLeftDockTab] = useState<'assets' | 'hierarchy'>('assets');
   const [isInspectionOpen, setIsInspectionOpen] = useState(false);
 
@@ -87,8 +89,10 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
     objectName: ''
   });
 
-  // Simulated Telemetry for demo when real PLC tags are offline
-  const [simulatedValues, setSimulatedValues] = useState<Record<string, { val: any }>>({});
+  // Mutable simulation + telemetry ref (0 React re-renders in 3D RAF loop)
+  const simulatedValuesRef = useRef<Record<string, { val: any }>>({});
+  const effectiveTelemetryRef = useRef<Record<string, { val: any; time?: string }>>(latestValues);
+  const [inspectionSnapshot, setInspectionSnapshot] = useState<Record<string, { val: any; time?: string }>>(latestValues);
 
   // Dynamic preview callback for in-editor testing
   const handlePreviewDynamic = useCallback((equipmentId: string, binding: Scada3dBinding, testVal: any) => {
@@ -105,22 +109,29 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
     );
   }, []);
 
-  // Simulation loop when in runtime mode
+  // Keep effectiveTelemetryRef merged whenever live telemetry changes
+  useEffect(() => {
+    effectiveTelemetryRef.current = { ...simulatedValuesRef.current, ...latestValues };
+    if (isInspectionOpen) {
+      setInspectionSnapshot(effectiveTelemetryRef.current);
+    }
+  }, [latestValues, isInspectionOpen]);
+
+  // Simulation loop when in runtime mode — updates mutable ref without 20Hz React tree re-renders
   useEffect(() => {
     if (!isRuntimeMode) return;
 
     let angle = 0;
+    let frameTick = 0;
     const interval = setInterval(() => {
       angle += 0.08;
+      frameTick++;
       const level = Math.round(50 + 35 * Math.sin(angle));
-      // Dynamic Speed modulated by continuous sinewave (ranges between 400 RPM and 2600 RPM)
-      const sinewaveVal = Math.round(1500 + 1100 * Math.sin(angle * 1.5));
-      const speed = sinewaveVal;
+      const speed = Math.round(1500 + 1100 * Math.sin(angle * 1.5));
       const pos = Math.round(45 + 40 * Math.sin(angle * 0.8));
-      // 0 - 100% Sinewave for Fan RPM & Damper Opening
       const fanSpeedPct = Math.max(0, Math.min(100, Math.round(50 + 50 * Math.sin(angle * 1.0))));
 
-      setSimulatedValues({
+      simulatedValuesRef.current = {
         'plant/pumps/pump101': { val: { running: true, speed } },
         'plant/tanks/tank101': { val: { level } },
         'plant/valves/valve101': { val: { position: pos } },
@@ -133,14 +144,17 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
         'speed': { val: fanSpeedPct },
         'fan_speed': { val: fanSpeedPct },
         'dampers': { val: fanSpeedPct }
-      });
+      };
+      effectiveTelemetryRef.current = { ...simulatedValuesRef.current, ...latestValues };
+
+      // Update Inspection card UI at ~4Hz only while open
+      if (isInspectionOpen && frameTick % 5 === 0) {
+        setInspectionSnapshot(effectiveTelemetryRef.current);
+      }
     }, 50);
 
     return () => clearInterval(interval);
-  }, [isRuntimeMode]);
-
-  // Merge real latestValues with simulation fallback
-  const effectiveTelemetry = { ...simulatedValues, ...latestValues };
+  }, [isRuntimeMode, isInspectionOpen, latestValues]);
 
   // Sync selectedObjectData when selection changes
   useEffect(() => {
@@ -157,6 +171,58 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
   // Initialize and pre-compile custom AI 3D assets on mount
   useEffect(() => {
     Ai3dAssetService.initializeRegistry();
+  }, []);
+
+  // Place AI-generated assets the chat asked to add ("add it to the 3D scene").
+  // Requests made while this editor was closed are queued and placed on open.
+  const handleAddEquipmentRef = useRef<((asset: AssetCatalogItem3D, position?: { x: number; y: number; z: number }) => void) | null>(null);
+  const handleSaveSceneRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    Ai3dAssetService.sceneEditorMounted = true;
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    // Free spot to the right of everything already in the scene (never on top of existing equipment)
+    const freeSpotFor = (widthM: number) => {
+      const mgr = viewportRef.current?.object3DManager;
+      const bounds = new THREE.Box3();
+      mgr?.getAllObjectsData().forEach(o => {
+        const obj = mgr.getObject(o.id);
+        if (obj) bounds.union(new THREE.Box3().setFromObject(obj));
+      });
+      if (bounds.isEmpty()) return { x: 0, y: 0, z: 0 };
+      return { x: +(bounds.max.x + widthM / 2 + 1.5).toFixed(2), y: 0, z: +((bounds.min.z + bounds.max.z) / 2).toFixed(2) };
+    };
+
+    const placePending = () => {
+      if (!viewportRef.current || !handleAddEquipmentRef.current) {
+        // Viewport not ready yet: retry briefly instead of dropping the request
+        if (attempts++ < 20) timer = setTimeout(placePending, 150);
+        return;
+      }
+      attempts = 0;
+      const pending = Ai3dAssetService.drainSceneAdds();
+      pending.forEach(a =>
+        handleAddEquipmentRef.current!(Ai3dAssetService.toCatalogItem(a), freeSpotFor(a.dimensions.width)));
+      if (pending.length) {
+        requestAnimationFrame(() => {
+          // Bring the new (selected) equipment into view
+          viewportRef.current?.frameSelected?.();
+          // The user asked for it to be in the scene: persist it, or leaving the view / a reload loses it
+          handleSaveSceneRef.current?.();
+        });
+      }
+    };
+    // Let the viewport finish loading its scene first (and survive React StrictMode's
+    // dev double-mount: the first mount's timer is cancelled, so nothing is drained into
+    // a viewport that is about to be torn down).
+    timer = setTimeout(placePending, 600);
+    window.addEventListener('tasc_ai_3d_add_to_scene', placePending);
+    return () => {
+      Ai3dAssetService.sceneEditorMounted = false;
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('tasc_ai_3d_add_to_scene', placePending);
+    };
   }, []);
 
   // Warn user on browser refresh/close if unsaved changes exist
@@ -240,22 +306,41 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
     }
   }, [selectedObjectId]);
 
+  const makeUniqueObjectId = useCallback((prefix: string): string => {
+    const existing = new Set((viewportRef.current?.getSceneData() || sceneObjects).map(o => o.id));
+    let n = 101;
+    while (existing.has(`${prefix}-${n}`)) n++;
+    return `${prefix}-${n}`;
+  }, [sceneObjects]);
+
   // Save Scene
   const handleSaveScene = useCallback(() => {
-    if (!viewportRef.current) return;
+    if (!viewportRef.current || isClientReadOnly) return;
     const updatedObjects = viewportRef.current.getSceneData();
+    const camConfig = viewportRef.current.engine?.cameraManager.getConfig() || currentScene.camera;
     const updatedScene: Scada3dScene = {
       ...currentScene,
+      camera: camConfig,
+      environment: {
+        ...currentScene.environment,
+        gridVisible,
+        axisHelperVisible: axisVisible
+      },
       objects: updatedObjects,
       updatedAt: Date.now()
     };
-    ScenePersistence.saveScene(updatedScene);
+    const ok = ScenePersistence.saveScene(updatedScene);
+    if (!ok) {
+      alert('Failed to save 3D scene: browser localStorage quota exceeded.');
+      return;
+    }
     setCurrentScene(updatedScene);
     setSceneObjects(updatedObjects);
     setHasUnsavedChanges(false);
     setSaveSuccessToast(true);
     setTimeout(() => setSaveSuccessToast(false), 2500);
-  }, [currentScene]);
+  }, [currentScene, gridVisible, axisVisible, isClientReadOnly]);
+  handleSaveSceneRef.current = handleSaveScene;
 
   // Back Navigation & Unsaved Exit Logic
   const handleBackRequest = useCallback(() => {
@@ -295,9 +380,10 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
   }, []);
 
   // Add Equipment from Library
-  const handleAddEquipment = (asset: AssetCatalogItem3D) => {
-    if (!viewportRef.current) return;
-    const newId = `${asset.category.split(' ')[0].toUpperCase()}-${Math.floor(100 + Math.random() * 900)}`;
+  const handleAddEquipment = (asset: AssetCatalogItem3D, position?: { x: number; y: number; z: number }) => {
+    if (!viewportRef.current || isClientReadOnly) return;
+    const prefix = asset.category.split(' ')[0].replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'EQUIP';
+    const newId = makeUniqueObjectId(prefix);
 
     const newObj: Partial<Scada3dObject> = {
       id: newId,
@@ -306,7 +392,7 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
       assetType: asset.assetType,
       symbolId: asset.symbolId,
       transform: {
-        position: { x: 0, y: 0, z: 0 },
+        position: position || { x: 0, y: 0, z: 0 },
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 1, y: 1, z: 1 }
       },
@@ -322,6 +408,7 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
     const addedObj = updated.find(o => o.id === newId) || null;
     setSelectedObjectData(addedObj);
   };
+  handleAddEquipmentRef.current = handleAddEquipment;
 
   // Delete Object
   const handleDeleteObject = useCallback((id: string) => {
@@ -338,11 +425,12 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
 
   // Duplicate Object (Ctrl+D)
   const handleDuplicateObject = useCallback((id: string) => {
-    if (!viewportRef.current?.object3DManager) return;
+    if (!viewportRef.current?.object3DManager || isClientReadOnly) return;
     const source = sceneObjects.find(o => o.id === id);
     if (!source) return;
 
-    const newId = `${source.assetId.split('.').pop()?.toUpperCase() || 'EQUIP'}-${Math.floor(100 + Math.random() * 900)}`;
+    const prefix = source.assetId.split('.').pop()?.replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'EQUIP';
+    const newId = makeUniqueObjectId(prefix);
     const cloned: Scada3dObject = {
       ...JSON.parse(JSON.stringify(source)),
       id: newId,
@@ -518,16 +606,17 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
     name: d.dashboardName
   }));
 
-  // Add CAD Object to Scene from Importer
-  const handlePlaceCadOnCanvas = (importedGroup: THREE.Group, metadata: { name: string; assetId: string; scale: number }) => {
-    if (!viewportRef.current?.object3DManager) return;
-    const newId = `CAD-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
+  // Add CAD Object to Scene from Importer (persisted in CadStorage IndexedDB)
+  const handlePlaceCadOnCanvas = (importedGroup: THREE.Group, metadata: CadPlaceMetadata) => {
+    if (!viewportRef.current?.object3DManager || isClientReadOnly) return;
+    const newId = makeUniqueObjectId('CAD');
 
     const newObj: Scada3dObject = {
       id: newId,
       name: metadata.name,
       assetId: metadata.assetId,
-      assetType: 'parametric',
+      assetType: metadata.assetType,
+      assetUri: metadata.assetUri,
       symbolId: metadata.assetId,
       parentId: null,
       childrenIds: [],
@@ -539,7 +628,7 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: metadata.scale, y: metadata.scale, z: metadata.scale }
       },
-      materialPreset: 'painted_steel_blue',
+      materialPreset: metadata.materialPreset || 'painted_steel_blue',
       bindings: [],
       equipmentDescription: `Imported 3D CAD Model: ${metadata.name}`
     };
@@ -551,7 +640,46 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
       viewportRef.current.selectionManager.select(threeObj);
     }
     setSelectedObjectId(newId);
-    setSelectedObjectData(newObj);
+    setSelectedObjectData(updated.find(o => o.id === newId) || newObj);
+  };
+
+  const handleSaveCadToLibrary = (_importedGroup: THREE.Group, metadata: CadPlaceMetadata) => {
+    const newObj: Scada3dObject = {
+      id: 'CAD-101',
+      name: metadata.name,
+      assetId: metadata.assetId,
+      assetType: metadata.assetType,
+      assetUri: metadata.assetUri,
+      symbolId: metadata.assetId,
+      parentId: null,
+      childrenIds: [],
+      isGroup: false,
+      locked: false,
+      visible: true,
+      transform: {
+        position: { x: 0, y: 0, z: 0 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: metadata.scale, y: metadata.scale, z: metadata.scale }
+      },
+      materialPreset: metadata.materialPreset || 'painted_steel_blue',
+      bindings: [],
+      equipmentDescription: `Imported 3D CAD Model: ${metadata.name}`
+    };
+    ProjectLibrary.save({
+      assemblyId: `asm_cad_${Date.now()}`,
+      name: metadata.name,
+      category: 'CAD Import',
+      description: `Imported ${metadata.assetType.toUpperCase()} equipment model`,
+      tagCount: 0,
+      objectCount: 1,
+      sceneDescriptor: {
+        objects: [newObj],
+        environment: { backgroundColor: currentScene.environment?.backgroundColor || '#0f172a' },
+        camera: currentScene.camera
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
   };
 
   return (
@@ -576,30 +704,31 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
         onFrameSelected={() => viewportRef.current?.frameSelected()}
         onFrameAll={() => viewportRef.current?.frameAll()}
         isRuntimeMode={isRuntimeMode}
-        onToggleRuntimeMode={() => setIsRuntimeMode(!isRuntimeMode)}
+        isClientReadOnly={isClientReadOnly}
+        onToggleRuntimeMode={() => {
+          if (!isClientReadOnly) setIsRuntimeMode(!isRuntimeMode);
+        }}
         onSaveScene={handleSaveScene}
         onSaveToLibrary={() => setIsSaveToLibraryOpen(true)}
         onOpenLibrary={() => setIsLibraryBrowserOpen(true)}
         onImportCad={() => setIsCadImportOpen(true)}
         gridVisible={gridVisible}
         onToggleGrid={() => {
-          setGridVisible(!gridVisible);
-          if (viewportRef.current?.engine) {
-            viewportRef.current.engine.setupEnvironment({
-              ...currentScene.environment,
-              gridVisible: !gridVisible
-            });
-          }
+          const next = !gridVisible;
+          setGridVisible(next);
+          setHasUnsavedChanges(true);
+          const nextEnv = { ...currentScene.environment, gridVisible: next, axisHelperVisible: axisVisible };
+          setCurrentScene(prev => ({ ...prev, environment: nextEnv }));
+          viewportRef.current?.engine?.setupEnvironment(nextEnv);
         }}
         axisVisible={axisVisible}
         onToggleAxis={() => {
-          setAxisVisible(!axisVisible);
-          if (viewportRef.current?.engine) {
-            viewportRef.current.engine.setupEnvironment({
-              ...currentScene.environment,
-              axisHelperVisible: !axisVisible
-            });
-          }
+          const next = !axisVisible;
+          setAxisVisible(next);
+          setHasUnsavedChanges(true);
+          const nextEnv = { ...currentScene.environment, gridVisible, axisHelperVisible: next };
+          setCurrentScene(prev => ({ ...prev, environment: nextEnv }));
+          viewportRef.current?.engine?.setupEnvironment(nextEnv);
         }}
         hasSelectedObject={!!selectedObjectId}
       />
@@ -668,7 +797,8 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
           <ThreeViewport
             ref={viewportRef}
             initialScene={currentScene}
-            latestValues={effectiveTelemetry}
+            latestValues={latestValues}
+            latestValuesRefOverride={effectiveTelemetryRef}
             isRuntimeMode={isRuntimeMode}
             onSelectObject={data => {
               setSelectedObjectId(data ? data.id : null);
@@ -676,12 +806,12 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
               setSelectedObjectData(data);
             }}
             onTransformChange={data => {
-              const updated = sceneObjects.map(o => (o.id === data.id ? data : o));
+              const updated = viewportRef.current ? viewportRef.current.getSceneData() : sceneObjects.map(o => (o.id === data.id ? data : o));
               setSceneObjects(updated);
               setSelectedObjectData(data);
               setHasUnsavedChanges(true);
             }}
-            onTransformEnd={data => {
+            onTransformEnd={_data => {
               if (viewportRef.current) {
                 const updated = viewportRef.current.getSceneData();
                 pushHistoryState(updated);
@@ -700,7 +830,7 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
                 viewportRef.current?.selectionManager?.select(null);
               }}
               onJumpTo2dScreen={onNavigateTo2dDashboard}
-              latestValues={effectiveTelemetry}
+              latestValues={inspectionSnapshot}
             />
           )}
         </div>
@@ -723,9 +853,11 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
       <SaveAssemblyModal
         isOpen={isSaveToLibraryOpen}
         onClose={() => setIsSaveToLibraryOpen(false)}
-        sceneObjects={viewportRef.current ? viewportRef.current.getSceneData() : sceneObjects}
+        sceneObjects={isSaveToLibraryOpen && viewportRef.current ? viewportRef.current.getSceneData() : sceneObjects}
         cameraConfig={viewportRef.current?.engine ? viewportRef.current.engine.cameraManager.getConfig() : currentScene.camera}
+        backgroundColor={currentScene.environment?.backgroundColor || '#0f172a'}
         canvasRef={viewportRef.current?.engine ? { current: viewportRef.current.engine.renderer.domElement } : undefined}
+        onBeforeCapture={() => viewportRef.current?.engine?.renderNow()}
       />
 
       {/* Project Library Browser modal */}
@@ -733,10 +865,25 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
         isOpen={isLibraryBrowserOpen}
         onClose={() => setIsLibraryBrowserOpen(false)}
         onImport={(assembly) => {
-          if (viewportRef.current?.engine) {
-            viewportRef.current.engine.loadScene(assembly.sceneDescriptor);
-            setSceneObjects(assembly.sceneDescriptor.objects || []);
-            setHasUnsavedChanges(true);
+          if (viewportRef.current) {
+            const fullScene: Scada3dScene = {
+              ...currentScene,
+              objects: assembly.sceneDescriptor.objects || [],
+              camera: assembly.sceneDescriptor.camera || currentScene.camera,
+              environment: {
+                ...currentScene.environment,
+                ...(assembly.sceneDescriptor.environment || {})
+              }
+            };
+            viewportRef.current.loadScene(fullScene);
+            setSelectedObjectId(null);
+            setSelectedObjectData(null);
+            setSelectedSubPartId(null);
+            const updated = viewportRef.current.getSceneData();
+            pushHistoryState(updated);
+            if (assembly.sceneDescriptor.camera?.projection) {
+              setProjection(assembly.sceneDescriptor.camera.projection);
+            }
           }
           setIsLibraryBrowserOpen(false);
         }}
@@ -748,6 +895,7 @@ export const Scada3dEditorView: React.FC<Scada3dEditorViewProps> = ({
           isOpen={isCadImportOpen}
           onClose={() => setIsCadImportOpen(false)}
           onPlaceOnCanvas={handlePlaceCadOnCanvas}
+          onSaveToLibrary={handleSaveCadToLibrary}
           materialManager={viewportRef.current.engine.materialManager}
         />
       )}

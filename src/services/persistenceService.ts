@@ -26,16 +26,31 @@ export function loadPersistedState(): AppState | null {
 
 let deployTimeout: any = null;
 let lastDeployedJson: string = '';
+let coreConfigSynced = false;
+
+export function markCoreConfigSynced(): void {
+  coreConfigSynced = true;
+}
 
 function deployToCore(state: AppState) {
+  // Never let an unhydrated fresh tab or a Client Runtime (.tasc) session overwrite server driver config
+  const isClientRuntime = state.userRole === 'client' || state.isLockedPackage;
+  if (isClientRuntime && !(state.driverConnections?.length || state.driverTags?.length)) {
+    return;
+  }
+  if (!coreConfigSynced && !(state.driverConnections?.length || state.driverTags?.length)) {
+    return;
+  }
   if (deployTimeout) {
     clearTimeout(deployTimeout);
   }
   deployTimeout = setTimeout(() => {
-    // Only send tags and connections to save bandwidth
+    // Send full tags, connections, driverConnections, and driverTags to core engine
     const payload = {
-      tags: (state as any).tags || (state as any).driverTags || {},
-      connections: (state as any).connections || (state as any).driverConnections || {}
+      tags: (state as any).tags || {},
+      connections: (state as any).connections || [],
+      driverTags: state.driverTags || [],
+      driverConnections: state.driverConnections || []
     };
     
     const payloadJson = JSON.stringify(payload);
@@ -60,7 +75,7 @@ function deployToCore(state: AppState) {
     .catch(err => {
       console.warn('[PersistenceService] Network error syncing config to core:', err.message);
     });
-  }, 5000); // 5 seconds debounce
+  }, 2000); // 2 seconds debounce
 }
 
 /**

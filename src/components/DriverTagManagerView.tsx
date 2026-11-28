@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { AppState, AppView, DriverTag, DriverProtocol, DriverTagDataType, DriverAccessType, ModbusRegisterType } from '../types';
-import { validateDriverTag, exportDriverTagsCsv, parseDriverTagsCsv, parseDriverTagsJson } from '../utils/driverTagManager';
+import { validateDriverTag, exportDriverTagsCsv, parseDriverTagsCsv, parseDriverTagsJson, formatDriverTagAddress } from '../utils/driverTagManager';
 import { parseS7Address } from '../drivers/siemens_s7/s7AddressParser';
 import { parseMelsecAddress } from '../drivers/mitsubishi_melsec/melsecAddressParser';
 import { CoachMarkOverlay } from './CoachMarkOverlay';
@@ -37,54 +37,60 @@ const PROTOCOL_BADGES: Record<DriverProtocol, { label: string; color: string }> 
   custom: { label: 'Custom', color: 'bg-slate-500/15 text-slate-300 border-slate-500/25' }
 };
 
-const emptyTag = (defaultConnId: string = ''): Partial<DriverTag> => ({
-  tagId: `tag_${Date.now()}`,
-  tagName: '',
-  protocol: 'modbus_tcp',
-  sourceType: 'manual',
-  connectionId: defaultConnId,
-  dataType: 'float',
-  accessType: 'read',
-  pollRate: 100,
-  enabled: true,
-  registerType: 'holding_register',
-  address: 0,
-  // PROFINET Defaults
-  pnSlot: 1,
-  pnSubslot: 1,
-  pnIoDirection: 'input',
-  pnByteOffset: 0,
-  // PROFIBUS Defaults
-  profibusNodeAddress: 3,
-  // EtherNet/IP Defaults
-  cipTagName: 'Motor_Speed',
-  cipClass: undefined,
-  // S7 Defaults
-  s7Area: 'DB',
-  dbNumber: 1,
-  byteOffset: 0,
-  bitOffset: 0,
-  s7Address: 'DB1.DBD0',
-  // MELSEC Defaults
-  melsecDeviceCode: 'D',
-  melsecHeadDeviceNumber: 100,
-  melsecAddress: 'D100',
-  // IEC 61850 Defaults
-  logicalDevice: 'LD0',
-  logicalNode: 'MMXU1',
-  functionalConstraint: 'MX',
-  dataObject: 'TotW',
-  dataAttribute: 'mag.f',
-  unit: '',
-  description: '',
-  scaling: {
-    enabled: false,
-    rawMin: 0,
-    rawMax: 100,
-    engMin: 0,
-    engMax: 100
-  }
-});
+const emptyTag = (defaultConnId: string = '', conns: any[] = []): Partial<DriverTag> => {
+  const conn = conns.find((c: any) => c.connectionId === defaultConnId) || (conns.length > 0 ? conns[0] : null);
+  const protocol: DriverProtocol = conn ? conn.protocol : 'modbus_tcp';
+  const connId = conn ? conn.connectionId : defaultConnId;
+
+  return {
+    tagId: `tag_${Date.now()}`,
+    tagName: '',
+    protocol,
+    sourceType: 'manual',
+    connectionId: connId,
+    dataType: protocol === 'melsec' ? 'float' : 'float',
+    accessType: 'read',
+    pollRate: 100,
+    enabled: true,
+    // Modbus Defaults (only for modbus / serial protocols)
+    registerType: ['modbus_tcp', 'modbus_rtu', 'rs485', 'rs232', 'usb_serial'].includes(protocol) ? 'holding_register' : undefined,
+    address: ['modbus_tcp', 'modbus_rtu', 'rs485', 'rs232', 'usb_serial'].includes(protocol) ? 0 : undefined,
+    // PROFINET Defaults
+    pnSlot: protocol === 'profinet' ? 1 : undefined,
+    pnSubslot: protocol === 'profinet' ? 1 : undefined,
+    pnIoDirection: protocol === 'profinet' ? 'input' : undefined,
+    pnByteOffset: protocol === 'profinet' ? 0 : undefined,
+    // PROFIBUS Defaults
+    profibusNodeAddress: protocol === 'profibus' ? 3 : undefined,
+    // EtherNet/IP Defaults
+    cipTagName: protocol === 'ethernet_ip' ? 'Motor_Speed' : undefined,
+    // S7 Defaults
+    s7Area: protocol === 's7' ? 'DB' : undefined,
+    dbNumber: protocol === 's7' ? 1 : undefined,
+    byteOffset: protocol === 's7' ? 0 : undefined,
+    bitOffset: protocol === 's7' ? 0 : undefined,
+    s7Address: protocol === 's7' ? 'DB1.DBD0' : undefined,
+    // MELSEC Defaults
+    melsecDeviceCode: protocol === 'melsec' ? 'D' : undefined,
+    melsecHeadDeviceNumber: protocol === 'melsec' ? 100 : undefined,
+    melsecAddress: protocol === 'melsec' ? 'D100' : undefined,
+    // IEC 61850 Defaults
+    logicalDevice: protocol === 'iec61850' ? 'LD0' : undefined,
+    logicalNode: protocol === 'iec61850' ? 'MMXU1' : undefined,
+    functionalConstraint: protocol === 'iec61850' ? 'MX' : undefined,
+    dataObject: protocol === 'iec61850' ? 'TotW' : undefined,
+    dataAttribute: protocol === 'iec61850' ? 'mag.f' : undefined,
+    unit: '',
+    description: '',
+    scaling: {
+      enabled: false,
+      rawMin: 0,
+      rawMax: 100,
+      engMin: 0,
+      engMax: 100
+    }
+  };
+};
 
 const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
   onBack: onBackProp,
@@ -131,7 +137,7 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
   // Form Modal
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
-  const [editingTag, setEditingTag] = useState<Partial<DriverTag>>(emptyTag(connections[0]?.connectionId || ''));
+  const [editingTag, setEditingTag] = useState<Partial<DriverTag>>(() => emptyTag(connections[0]?.connectionId || '', connections));
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
   const [validationWarnings, setValidationWarnings] = useState<string[]>([]);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
@@ -146,44 +152,7 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
     return conn ? conn.connectionName : connId || 'Unassigned';
   };
 
-  const getAddressDisplay = (tag: DriverTag): string => {
-    if (tag.protocol === 'profinet' || (tag.pnSlot !== undefined && tag.protocol !== 'profibus')) {
-      const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
-      const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
-      return `Slot ${tag.pnSlot ?? 1}.${tag.pnSubslot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
-    }
-    if (tag.protocol === 'profibus' || tag.profibusNodeAddress !== undefined) {
-      const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
-      const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
-      return `Node ${tag.profibusNodeAddress ?? 3} Slot ${tag.pnSlot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
-    }
-    if (tag.protocol === 'ethernet_ip' || tag.cipTagName || tag.cipClass !== undefined) {
-      if (tag.cipTagName) return tag.cipTagName;
-      if (tag.cipClass === 0x04) {
-        return `Assem ${tag.cipInstance || 100} [B${tag.cipByteOffset || 0}.${tag.cipBitOffset || 0}]`;
-      }
-      if (tag.cipClass !== undefined) {
-        return `0x${tag.cipClass.toString(16).toUpperCase()}:${tag.cipInstance || 1}:${tag.cipAttribute || 1}`;
-      }
-      return tag.address?.toString() || '-';
-    }
-    if (tag.protocol === 'iec61850' || tag.iecPath) {
-      return tag.iecPath || `${tag.logicalDevice || 'LD0'}/${tag.logicalNode || 'MMXU1'}.${tag.dataObject || 'TotW'}.${tag.dataAttribute || 'mag.f'}`;
-    }
-    if (tag.protocol === 's7' || tag.s7Address) {
-      return tag.s7Address || `DB${tag.dbNumber || 1}.DBD${tag.byteOffset || 0}`;
-    }
-    if (tag.protocol === 'melsec' || tag.melsecAddress) {
-      return tag.melsecAddress || `D${tag.address ?? 100}`;
-    }
-    if (tag.nodeId) return tag.nodeId;
-    if (tag.itemId) return tag.itemId;
-    if (tag.address !== undefined) {
-      const reg = tag.registerType ? tag.registerType.replace('_', ' ') : '';
-      return `${reg} ${tag.address}`;
-    }
-    return '-';
-  };
+  const getAddressDisplay = (tag: DriverTag): string => formatDriverTagAddress(tag);
 
   // Filtered tags list
   const filteredTags = tags.filter(t => {
@@ -200,7 +169,7 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
       alert(`Community Edition Limit: Maximum 10 Driver Tags allowed for Community Edition. Upgrade to Engineering Studio for unlimited tags.`);
       return;
     }
-    setEditingTag(emptyTag(connections[0]?.connectionId || ''));
+    setEditingTag(emptyTag(connections[0]?.connectionId || '', connections));
     setIsEditing(false);
     setValidationErrors([]);
     setValidationWarnings([]);
@@ -223,7 +192,76 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
       return;
     }
 
-    const tag = editingTag as DriverTag;
+    const tag = { ...editingTag } as DriverTag;
+
+    // Automatically synchronize parsed protocol addresses
+    if (tag.protocol === 'melsec' && tag.melsecAddress) {
+      const parsed = parseMelsecAddress(tag.melsecAddress, tag.dataType);
+      if (parsed.valid) {
+        tag.melsecDeviceCode = parsed.deviceCode;
+        tag.melsecHeadDeviceNumber = parsed.headDeviceNumber;
+      }
+    } else if (tag.protocol === 's7' && tag.s7Address) {
+      const parsed = parseS7Address(tag.s7Address);
+      if (parsed.valid) {
+        tag.s7Area = parsed.area;
+        tag.dbNumber = parsed.dbNumber;
+        tag.byteOffset = parsed.byteOffset;
+        tag.bitOffset = parsed.bitOffset;
+      }
+    }
+
+    // Strip irrelevant fields from other protocols
+    if (tag.protocol !== 'melsec') {
+      delete tag.melsecAddress;
+      delete tag.melsecDeviceCode;
+      delete tag.melsecHeadDeviceNumber;
+    }
+    if (tag.protocol !== 's7') {
+      delete tag.s7Address;
+      delete tag.s7Area;
+      delete tag.dbNumber;
+      delete tag.byteOffset;
+      delete tag.bitOffset;
+    }
+    if (tag.protocol !== 'ethernet_ip') {
+      delete tag.cipTagName;
+      delete tag.cipClass;
+      delete tag.cipInstance;
+      delete tag.cipAttribute;
+      delete tag.cipByteOffset;
+      delete tag.cipBitOffset;
+      delete tag.cipBitLength;
+      delete tag.cipBitMask;
+    }
+    if (tag.protocol !== 'profinet' && tag.protocol !== 'profibus') {
+      delete tag.pnSlot;
+      delete tag.pnSubslot;
+      delete tag.pnIoDirection;
+      delete tag.pnByteOffset;
+      delete tag.pnBitOffset;
+      delete tag.profibusNodeAddress;
+    }
+    if (tag.protocol !== 'iec61850') {
+      delete tag.logicalDevice;
+      delete tag.logicalNode;
+      delete tag.functionalConstraint;
+      delete tag.dataObject;
+      delete tag.dataAttribute;
+      delete tag.iecPath;
+    }
+    if (tag.protocol !== 'opcua') {
+      delete tag.nodeId;
+      delete tag.browsePath;
+    }
+    if (tag.protocol !== 'opcda') {
+      delete tag.itemId;
+    }
+    if (!['modbus_tcp', 'modbus_rtu', 'rs485', 'rs232', 'usb_serial', 'tcp_custom', 'custom'].includes(tag.protocol)) {
+      delete tag.registerType;
+      delete tag.address;
+    }
+
     if (isEditing) {
       onUpdate(tag);
     } else {
@@ -235,7 +273,7 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
     }
 
     setIsFormOpen(false);
-    setEditingTag(emptyTag());
+    setEditingTag(emptyTag(connections[0]?.connectionId || '', connections));
   };
 
   const handleDelete = (tagId: string) => {
@@ -288,7 +326,79 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
       if (key === 'connectionId') {
         const conn = connections.find(c => c.connectionId === value);
         if (conn) {
+          const isProtoChange = updated.protocol !== conn.protocol;
           updated.protocol = conn.protocol;
+          if (isProtoChange) {
+            delete updated.melsecAddress;
+            delete updated.melsecDeviceCode;
+            delete updated.melsecHeadDeviceNumber;
+            delete updated.s7Address;
+            delete updated.s7Area;
+            delete updated.dbNumber;
+            delete updated.byteOffset;
+            delete updated.bitOffset;
+            delete updated.cipTagName;
+            delete updated.cipClass;
+            delete updated.cipInstance;
+            delete updated.cipAttribute;
+            delete updated.cipByteOffset;
+            delete updated.cipBitOffset;
+            delete updated.cipBitLength;
+            delete updated.cipBitMask;
+            delete updated.pnSlot;
+            delete updated.pnSubslot;
+            delete updated.pnIoDirection;
+            delete updated.pnByteOffset;
+            delete updated.pnBitOffset;
+            delete updated.profibusNodeAddress;
+            delete updated.logicalDevice;
+            delete updated.logicalNode;
+            delete updated.functionalConstraint;
+            delete updated.dataObject;
+            delete updated.dataAttribute;
+            delete updated.iecPath;
+            delete updated.nodeId;
+            delete updated.browsePath;
+            delete updated.itemId;
+            delete updated.registerType;
+            delete updated.address;
+          }
+          if (conn.protocol === 'melsec') {
+            if (!updated.melsecAddress) updated.melsecAddress = 'D100';
+            if (!updated.melsecDeviceCode) updated.melsecDeviceCode = 'D';
+            if (updated.melsecHeadDeviceNumber === undefined) updated.melsecHeadDeviceNumber = 100;
+          } else if (conn.protocol === 's7') {
+            if (!updated.s7Address) updated.s7Address = 'DB1.DBD0';
+            if (!updated.s7Area) updated.s7Area = 'DB';
+            if (updated.dbNumber === undefined) updated.dbNumber = 1;
+            if (updated.byteOffset === undefined) updated.byteOffset = 0;
+            if (updated.bitOffset === undefined) updated.bitOffset = 0;
+          } else if (conn.protocol === 'ethernet_ip') {
+            if (!updated.cipTagName) updated.cipTagName = 'Motor_Speed';
+          } else if (conn.protocol === 'profinet') {
+            if (updated.pnSlot === undefined) updated.pnSlot = 1;
+            if (updated.pnSubslot === undefined) updated.pnSubslot = 1;
+            if (!updated.pnIoDirection) updated.pnIoDirection = 'input';
+            if (updated.pnByteOffset === undefined) updated.pnByteOffset = 0;
+          } else if (conn.protocol === 'profibus') {
+            if (updated.profibusNodeAddress === undefined) updated.profibusNodeAddress = 3;
+            if (updated.pnSlot === undefined) updated.pnSlot = 1;
+            if (!updated.pnIoDirection) updated.pnIoDirection = 'input';
+            if (updated.pnByteOffset === undefined) updated.pnByteOffset = 0;
+          } else if (conn.protocol === 'iec61850') {
+            if (!updated.logicalDevice) updated.logicalDevice = 'LD0';
+            if (!updated.logicalNode) updated.logicalNode = 'MMXU1';
+            if (!updated.functionalConstraint) updated.functionalConstraint = 'MX';
+            if (!updated.dataObject) updated.dataObject = 'TotW';
+            if (!updated.dataAttribute) updated.dataAttribute = 'mag.f';
+          } else if (conn.protocol === 'opcua') {
+            if (!updated.nodeId) updated.nodeId = 'ns=2;s=';
+          } else if (conn.protocol === 'opcda') {
+            if (!updated.itemId) updated.itemId = '';
+          } else if (['modbus_tcp', 'modbus_rtu', 'rs485', 'rs232', 'usb_serial', 'tcp_custom', 'custom'].includes(conn.protocol)) {
+            if (!updated.registerType) updated.registerType = 'holding_register';
+            if (updated.address === undefined) updated.address = 0;
+          }
         }
       }
       return updated;
@@ -1276,6 +1386,27 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
                       className="w-full bg-slate-900 border border-slate-600 text-white text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-cyan-500 font-mono"
                     />
                   </div>
+
+                  {/* S7 Live Validation Info */}
+                  {editingTag.s7Address && (() => {
+                    const parsed = parseS7Address(editingTag.s7Address, editingTag.dataType);
+                    return (
+                      <div className={`mt-2 p-2 rounded-lg text-xs flex items-center justify-between border ${parsed.valid ? 'bg-cyan-950/30 border-cyan-800/50 text-cyan-300' : 'bg-rose-950/30 border-rose-800/50 text-rose-300'}`}>
+                        <div className="flex items-center space-x-2">
+                          <i className={`fas ${parsed.valid ? 'fa-check-circle text-cyan-400' : 'fa-exclamation-circle text-rose-400'}`}></i>
+                          <span className="font-mono font-semibold">{parsed.valid ? `Valid: ${parsed.formattedAddress}` : (parsed.error || 'Invalid S7 address')}</span>
+                        </div>
+                        {parsed.valid && (
+                          <div className="flex items-center space-x-2 text-[10px] font-mono text-slate-400">
+                            <span>Area: {parsed.area}{parsed.area === 'DB' ? ` (DB${parsed.dbNumber})` : ''}</span>
+                            <span>•</span>
+                            <span>Byte: {parsed.byteOffset}</span>
+                            {parsed.bitOffset !== undefined && <span>Bit: {parsed.bitOffset}</span>}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -1311,6 +1442,9 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
                             const parsed = parseMelsecAddress(preset.addr, preset.dt as any);
                             setField('melsecAddress', parsed.formattedAddress);
                             setField('melsecDeviceCode', parsed.deviceCode);
+                            if (parsed.valid) {
+                              setField('melsecHeadDeviceNumber', parsed.headDeviceNumber);
+                            }
                             setField('dataType', preset.dt as any);
                             if (!editingTag.tagName) setField('tagName', preset.name);
                           }}
@@ -1327,13 +1461,20 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-300 mb-1">Device Type *</label>
                       <select
-                        value={editingTag.melsecAddress ? editingTag.melsecAddress.charAt(0) : 'D'}
+                        value={(() => {
+                          const match = (editingTag.melsecAddress || '').match(/^(ZR|SM|SD|TN|CN|[DWMXYR])/i);
+                          return match ? match[1].toUpperCase() : (editingTag.melsecDeviceCode ? String(editingTag.melsecDeviceCode).toUpperCase() : 'D');
+                        })()}
                         onChange={e => {
                           const dev = e.target.value;
-                          setField('melsecAddress', `${dev}100`);
-                          const parsed = parseMelsecAddress(`${dev}100`, editingTag.dataType);
+                          const numPart = (editingTag.melsecAddress || '').replace(/^[A-Za-z]+/, '');
+                          const num = numPart || (['X', 'Y'].includes(dev) ? '0' : '100');
+                          const newAddr = `${dev}${num}`;
+                          setField('melsecAddress', newAddr);
+                          const parsed = parseMelsecAddress(newAddr, editingTag.dataType);
                           if (parsed.valid) {
                             setField('melsecDeviceCode', parsed.deviceCode);
+                            setField('melsecHeadDeviceNumber', parsed.headDeviceNumber);
                           }
                         }}
                         className="w-full bg-slate-900 border border-slate-600 text-white text-xs rounded-xl px-3 py-2 focus:outline-none focus:border-rose-500"
@@ -1347,6 +1488,8 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
                         <option value="ZR">ZR — Extension File Register (0xB0, Decimal Word)</option>
                         <option value="SM">SM — Special Relay (0x91, Decimal Bit)</option>
                         <option value="SD">SD — Special Register (0xA2, Decimal Word)</option>
+                        <option value="TN">TN — Timer Current Value (0xC2, Decimal Word)</option>
+                        <option value="CN">CN — Counter Current Value (0xC5, Decimal Word)</option>
                       </select>
                     </div>
                     <div>
@@ -1355,11 +1498,12 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
                         type="text"
                         value={editingTag.melsecAddress || ''}
                         onChange={e => {
-                          const addr = e.target.value;
+                          const addr = e.target.value.toUpperCase();
                           setField('melsecAddress', addr);
                           const parsed = parseMelsecAddress(addr, editingTag.dataType);
                           if (parsed.valid) {
                             setField('melsecDeviceCode', parsed.deviceCode);
+                            setField('melsecHeadDeviceNumber', parsed.headDeviceNumber);
                           }
                         }}
                         placeholder="e.g. D100, M100, X0, Y0, W100, ZR1000"
@@ -1367,6 +1511,28 @@ const DriverTagManagerView: React.FC<DriverTagManagerViewProps> = ({
                       />
                     </div>
                   </div>
+
+                  {/* Live Validation Info */}
+                  {editingTag.melsecAddress && (() => {
+                    const parsed = parseMelsecAddress(editingTag.melsecAddress, editingTag.dataType);
+                    return (
+                      <div className={`mt-2 p-2 rounded-lg text-xs flex items-center justify-between border ${parsed.valid ? 'bg-emerald-950/30 border-emerald-800/50 text-emerald-300' : 'bg-rose-950/30 border-rose-800/50 text-rose-300'}`}>
+                        <div className="flex items-center space-x-2">
+                          <i className={`fas ${parsed.valid ? 'fa-check-circle text-emerald-400' : 'fa-exclamation-circle text-rose-400'}`}></i>
+                          <span className="font-mono font-semibold">{parsed.valid ? `Valid: ${parsed.formattedAddress}` : (parsed.error || 'Invalid address')}</span>
+                        </div>
+                        {parsed.valid && (
+                          <div className="flex items-center space-x-2 text-[10px] font-mono text-slate-400">
+                            <span>Code: 0x{parsed.deviceCode.toString(16).toUpperCase()}</span>
+                            <span>•</span>
+                            <span>{parsed.isBitDevice ? 'Bit Device' : 'Word Register'}</span>
+                            <span>•</span>
+                            <span>{['W', 'X', 'Y'].includes(parsed.deviceType) ? 'Hex Index' : 'Dec Index'}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 

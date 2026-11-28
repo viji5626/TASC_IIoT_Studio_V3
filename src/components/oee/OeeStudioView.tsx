@@ -118,32 +118,38 @@ export const OeeStudioView: React.FC<OeeStudioViewProps> = ({
     ? MachineState.RUNNING
     : MachineState.UNPLANNED_BREAKDOWN;
 
-  // Debounce State Transition
+  // Debounce State Transition (with periodic 1s tick so 3s debounce completes even if rawTargetState stays constant)
   useEffect(() => {
-    const nextState = debounceFilter.current.process(rawTargetState);
-    if (nextState !== currentState) {
-      // Complete previous state event if it was downtime
-      if (currentState !== MachineState.RUNNING) {
-        const now = Date.now();
-        const durationSec = Math.max(1, Math.round((now - stateStartTime) / 1000));
-        const newEvt: DowntimeEvent = {
-          id: `evt_${Date.now()}_${activeLineId}`,
-          lineId: activeLineId,
-          state: currentState,
-          startTime: stateStartTime,
-          endTime: now,
-          durationSec,
-          category: currentState === MachineState.CHANGEOVER ? DowntimeCategory.CHANGEOVER_SETUP : DowntimeCategory.MECHANICAL,
-          reasonText: currentState === MachineState.CHANGEOVER ? 'Tooling Changeover' : 'Unplanned Stoppage',
-          shiftId: activeShiftCode,
-          isPlanned: currentState === MachineState.PLANNED_MAINTENANCE || currentState === MachineState.CHANGEOVER
-        };
-        OeePersistence.saveEvent(newEvt);
-        setEvents(prev => [...prev, newEvt]);
+    const evaluateTransition = () => {
+      const nextState = debounceFilter.current.process(rawTargetState);
+      if (nextState !== currentState) {
+        // Complete previous state event if it was downtime
+        if (currentState !== MachineState.RUNNING) {
+          const now = Date.now();
+          const durationSec = Math.max(1, Math.round((now - stateStartTime) / 1000));
+          const newEvt: DowntimeEvent = {
+            id: `evt_${Date.now()}_${activeLineId}`,
+            lineId: activeLineId,
+            state: currentState,
+            startTime: stateStartTime,
+            endTime: now,
+            durationSec,
+            category: currentState === MachineState.CHANGEOVER ? DowntimeCategory.CHANGEOVER_SETUP : DowntimeCategory.MECHANICAL,
+            reasonText: currentState === MachineState.CHANGEOVER ? 'Tooling Changeover' : 'Unplanned Stoppage',
+            shiftId: activeShiftCode,
+            isPlanned: currentState === MachineState.PLANNED_MAINTENANCE || currentState === MachineState.CHANGEOVER
+          };
+          OeePersistence.saveEvent(newEvt);
+          setEvents(prev => [...prev, newEvt]);
+        }
+        setCurrentState(nextState);
+        setStateStartTime(Date.now());
       }
-      setCurrentState(nextState);
-      setStateStartTime(Date.now());
-    }
+    };
+
+    evaluateTransition();
+    const timer = setInterval(evaluateTransition, 1000);
+    return () => clearInterval(timer);
   }, [rawTargetState, currentState, stateStartTime, activeLineId, activeShiftCode]);
 
   // Compute Active Shift OEE Metrics

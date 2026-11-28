@@ -33,6 +33,8 @@ const AddPanelModal: React.FC<AddPanelModalProps> = ({ isOpen, onClose, onSelect
     { id: PanelType.IMAGE, label: 'Media / Animated Graphic', desc: 'Import JPG, transparent PNG, animated GIF, or SVG' },
     { id: PanelType.ALARM_LOG, label: 'Alarm Historian Log', desc: 'Live & historical industrial alarm log viewer' },
     { id: PanelType.TASC_GRID, label: 'TASCGrid Table', desc: 'Live SQL Server Data Source grid & Data Manipulator' },
+    { id: PanelType.CANVAS_3D, label: '3D SCADA Viewport', desc: 'Embed interactive 3D equipment assemblies from your Project Library with live tag animation' },
+    { id: PanelType.FLEET_CLIENT_CARD, label: 'Customer Fleet Card / Button', desc: 'Multi-customer monitoring tile with live broker status, pulsing green heartbeat dot, and sub-customer .tasc drilldown' },
   ];
 
   return (

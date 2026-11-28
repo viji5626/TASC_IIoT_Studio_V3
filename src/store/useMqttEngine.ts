@@ -13,6 +13,8 @@ import { routeTelemetryToHistorian } from '../services/telemetryRouter';
 import { formatBrokerWebSocketUrl, getJsonValue, mqttWildcardMatch } from '../utils/mqttHelper';
 import { DriverBridgeClient } from '../utils/driverBridgeClient';
 import { getDriverTagById } from '../utils/driverTagManager';
+import { staticTagService } from '../services/assets/staticTagService';
+import { parsePlcBool } from '../utils/plcValueParser';
 
 export interface UseMqttEngineProps {
   appState: AppState;
@@ -36,10 +38,12 @@ export function useMqttEngine({
   const [historyValues, setHistoryValues] = useState<Record<string, { value: number; time: string; timestampMs?: number }[]>>({});
   const [mqttLogs, setMqttLogs] = useState<MqttMessageLog[]>([]);
   const [mqttConnected, setMqttConnected] = useState(false);
+  const [brokerStatusMap, setBrokerStatusMap] = useState<Record<string, 'connected' | 'connecting' | 'disconnected'>>({});
   const [isSimulated, setIsSimulated] = useState(false);
   const [nowMs, setNowMs] = useState<number>(Date.now());
 
   const clientRef = useRef<MqttClient | null>(null);
+  const fleetClientsRef = useRef<Map<string, MqttClient>>(new Map());
 
   // Internal refs for closure safety in event listeners
   const appStateRef = useRef<AppState>(appState);
@@ -276,6 +280,9 @@ export function useMqttEngine({
 
       client.on('connect', () => {
         setMqttConnected(true);
+        if (activeConnection.connectionId) {
+          setBrokerStatusMap(prev => ({ ...prev, [activeConnection.connectionId]: 'connected' }));
+        }
         console.log('MQTT Connected successfully to', activeConnection.connectionName);
       });
 
@@ -286,10 +293,16 @@ export function useMqttEngine({
       client.on('error', (err) => {
         console.warn('MQTT connection error:', err);
         setMqttConnected(false);
+        if (activeConnection.connectionId) {
+          setBrokerStatusMap(prev => ({ ...prev, [activeConnection.connectionId]: 'disconnected' }));
+        }
       });
 
       client.on('close', () => {
         setMqttConnected(false);
+        if (activeConnection.connectionId) {
+          setBrokerStatusMap(prev => ({ ...prev, [activeConnection.connectionId]: 'disconnected' }));
+        }
       });
 
       return () => {
@@ -309,6 +322,117 @@ export function useMqttEngine({
     isSimulated, 
     processIncomingMessage
   ]);
+
+  // Concurrent Multi-Broker Fleet Monitoring Manager
+  // Connects to each unique sub-customer broker present on fleet cards and listens for watchdog heartbeats
+  useEffect(() => {
+    if (isSimulated) return;
+
+    const fleetCards = appState.panels.filter(p => p.type === PanelType.FLEET_CLIENT_CARD);
+    const neededBrokerConnIds = new Set<string>();
+
+    fleetCards.forEach(card => {
+      const bConnId = card.brokerConnectionId || card.connectionId;
+      if (bConnId && bConnId !== activeConnection?.connectionId) {
+        neededBrokerConnIds.add(bConnId);
+      }
+    });
+
+    // Close and remove any background fleet clients no longer needed
+    fleetClientsRef.current.forEach((client, connId) => {
+      if (!neededBrokerConnIds.has(connId)) {
+        try {
+          client.end(true);
+        } catch {}
+        fleetClientsRef.current.delete(connId);
+        setBrokerStatusMap(prev => {
+          const next = { ...prev };
+          delete next[connId];
+          return next;
+        });
+      }
+    });
+
+    // Establish connections to newly required sub-customer brokers
+    neededBrokerConnIds.forEach(connId => {
+      if (fleetClientsRef.current.has(connId)) return;
+
+      const brokerConn = appState.connections.find(c => c.connectionId === connId);
+      if (!brokerConn) return;
+
+      try {
+        const brokerUrl = formatBrokerWebSocketUrl(brokerConn);
+        setBrokerStatusMap(prev => ({ ...prev, [connId]: 'connecting' }));
+
+        const client = mqtt.connect(brokerUrl, {
+          clientId: `fleet_${connId.substring(0, 8)}_${Math.random().toString(16).substring(2, 6)}`,
+          username: brokerConn.username || undefined,
+          password: brokerConn.password || undefined,
+          clean: true,
+          keepalive: 60,
+          reconnectPeriod: 5000,
+          connectTimeout: 8000
+        });
+
+        fleetClientsRef.current.set(connId, client);
+
+        client.on('connect', () => {
+          setBrokerStatusMap(prev => ({ ...prev, [connId]: 'connected' }));
+
+          // Subscribe to heartbeat topics for all fleet cards linked to this broker
+          const relevantCards = fleetCards.filter(c => (c.brokerConnectionId || c.connectionId) === connId);
+          relevantCards.forEach(c => {
+            const topic = (c.heartbeatTopic || c.topic || '').trim();
+            if (topic) {
+              client.subscribe(topic, { qos: 0 });
+            }
+          });
+        });
+
+        client.on('message', (topic, message) => {
+          const payloadStr = message.toString();
+          const timeStr = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          const newEntry = {
+            val: payloadStr,
+            rawPayload: payloadStr,
+            time: timeStr,
+            timestampMs: Date.now(),
+            quality: 'good'
+          };
+
+          const matchedCards = fleetCards.filter(c => {
+            const bId = c.brokerConnectionId || c.connectionId;
+            const hTopic = (c.heartbeatTopic || c.topic || '').trim();
+            return bId === connId && (hTopic === topic || mqttWildcardMatch(hTopic, topic));
+          });
+
+          if (matchedCards.length > 0) {
+            setLatestValues(prev => {
+              const updates: Record<string, any> = { [topic]: newEntry };
+              matchedCards.forEach(c => {
+                updates[c.panelId] = newEntry;
+              });
+              return { ...prev, ...updates };
+            });
+          }
+        });
+
+        client.on('error', () => {
+          setBrokerStatusMap(prev => ({ ...prev, [connId]: 'disconnected' }));
+        });
+
+        client.on('close', () => {
+          setBrokerStatusMap(prev => ({ ...prev, [connId]: 'disconnected' }));
+        });
+      } catch (err) {
+        setBrokerStatusMap(prev => ({ ...prev, [connId]: 'disconnected' }));
+      }
+    });
+
+    return () => {
+      // Keep persistent background connections active during screen transitions
+    };
+  }, [appState.panels, appState.connections, activeConnection?.connectionId, isSimulated]);
 
   // MQTT Dynamic Topic Subscriptions Manager
   useEffect(() => {
@@ -448,6 +572,41 @@ export function useMqttEngine({
     return () => clearInterval(interval);
   }, [isSimulated, activePanels, latestValues]);
 
+  // Sync SQLite static tags into latestValues on mount and on update events
+  useEffect(() => {
+    const syncStaticToLatest = () => {
+      const allStatic = staticTagService.getAllStaticTags();
+      if (allStatic.length === 0) return;
+      const nowMsVal = Date.now();
+      const timeStr = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      setLatestValues(prev => {
+        const next = { ...prev };
+        for (const t of allStatic) {
+          const entry = { val: t.value, time: timeStr, timestampMs: nowMsVal, quality: 'good' as const };
+          next[t.tagId] = entry;
+          next[t.path] = entry;
+          next[`ac:${t.path}`] = entry;
+        }
+        return next;
+      });
+    };
+    staticTagService.syncFromServer().then(syncStaticToLatest);
+    const onStaticEvt = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (!detail) return;
+      const timeStr = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const entry = { val: detail.value, time: timeStr, timestampMs: Date.now(), quality: 'good' as const };
+      setLatestValues(prev => ({
+        ...prev,
+        [detail.tagId]: entry,
+        [detail.path]: entry,
+        [`ac:${detail.path}`]: entry
+      }));
+    };
+    window.addEventListener('tasc_static_tag_updated', onStaticEvt);
+    return () => window.removeEventListener('tasc_static_tag_updated', onStaticEvt);
+  }, []);
+
   // Core MQTT Publish Execution
   const executePublish = (topic: string, payload: string | number) => {
     if (onResetRuntimeTimeout) {
@@ -456,19 +615,81 @@ export function useMqttEngine({
     const timeStr = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const payloadStr = String(payload);
 
-    // Driver Tag write path
-    const driverPanel = appState.panels.find(p =>
-      p.dataSourceMode === 'driver' &&
-      (p.driverWriteTagId || p.driverTagId) &&
-      (p.topic === topic || p.publishTopic === topic || !p.topic)
+    // 0. Static / Asset / SQLite Tag write path (checked before driver/MQTT)
+    const staticEntry = staticTagService.findEntry(topic);
+    if (staticEntry) {
+      staticTagService.setTagValue(staticEntry.tagId, staticEntry.path, payload, staticEntry.dataType);
+      const updatedVal = staticTagService.getTagValue(staticEntry.tagId) ?? payload;
+      setLatestValues(prev => ({
+        ...prev,
+        [staticEntry.tagId]: { val: updatedVal, time: timeStr, timestampMs: Date.now(), quality: 'good' },
+        [staticEntry.path]: { val: updatedVal, time: timeStr, timestampMs: Date.now(), quality: 'good' },
+        [`ac:${staticEntry.path}`]: { val: updatedVal, time: timeStr, timestampMs: Date.now(), quality: 'good' }
+      }));
+      return;
+    }
+
+    // Direct Driver Tag write path (by tagId, tagName, or PLC address)
+    const cleanTopic = (topic || '').trim().toLowerCase();
+    const directTag = (appState.driverTags || []).find(t =>
+      t.tagId?.toLowerCase() === cleanTopic ||
+      t.tagName?.toLowerCase() === cleanTopic ||
+      t.melsecAddress?.toLowerCase() === cleanTopic ||
+      t.s7Address?.toLowerCase() === cleanTopic ||
+      t.cipTagName?.toLowerCase() === cleanTopic
     );
+    if (directTag && driverBridgeClientRef?.current) {
+      const conn = (appState.driverConnections || []).find(c => c.connectionId === directTag.connectionId);
+      console.log(`[useMqttEngine] Routing write directly to Driver Bridge: Tag ${directTag.tagName} (${directTag.tagId}) = ${payload}`);
+      driverBridgeClientRef.current.writeTag(directTag.tagId, directTag.connectionId, payload, directTag, conn);
+
+      const boolVal = parsePlcBool(payload);
+      const isBoolTag = directTag.dataType === 'boolean' ||
+        directTag.melsecAddress?.startsWith('M') || directTag.melsecAddress?.startsWith('Y') ||
+        directTag.s7Address?.includes('DBX') || directTag.s7Address?.startsWith('M') || directTag.s7Address?.startsWith('I') || directTag.s7Address?.startsWith('Q');
+      const val = isBoolTag ? boolVal : payload;
+      setLatestValues(prev => ({
+        ...prev,
+        [directTag.tagId]: { val, time: timeStr, timestampMs: Date.now(), quality: 'good' },
+        ...(directTag.tagName ? { [directTag.tagName]: { val, time: timeStr, timestampMs: Date.now(), quality: 'good' } } : {})
+      }));
+      return;
+    }
+
+    // Driver Tag write path via Panel (strict match; never hijack unrelated MQTT writes via !p.topic)
+    const driverPanel = appState.panels.find(p => {
+      if (!(p.driverWriteTagId || p.driverTagId)) return false;
+      if (p.panelId === topic || p.driverWriteTagId === topic || p.driverTagId === topic) {
+        return true;
+      }
+      const isDriverMode = p.dataSourceMode === 'driver' || (!p.topic?.trim() && !p.publishTopic?.trim());
+      if (!isDriverMode) return false;
+      return Boolean(
+        (p.topic && p.topic.trim() === topic) ||
+        (p.publishTopic && p.publishTopic.trim() === topic)
+      );
+    });
 
     if (driverPanel) {
       const tagId = driverPanel.driverWriteTagId || driverPanel.driverTagId;
       if (tagId) {
         const tag = getDriverTagById(appState, tagId);
         if (tag && driverBridgeClientRef?.current) {
-          driverBridgeClientRef.current.writeTag(tag.tagId, tag.connectionId, payload);
+          const conn = (appState.driverConnections || []).find(c => c.connectionId === tag.connectionId);
+          console.log(`[useMqttEngine] Routing write from panel ${driverPanel.panelName} (${driverPanel.panelId}) to Driver Bridge: Tag ${tag.tagName} = ${payload}`);
+          driverBridgeClientRef.current.writeTag(tag.tagId, tag.connectionId, payload, tag, conn);
+
+          const boolVal = parsePlcBool(payload);
+          const isPanelBool = tag.dataType === 'boolean' ||
+            tag.melsecAddress?.startsWith('M') || tag.melsecAddress?.startsWith('Y') ||
+            tag.s7Address?.includes('DBX') || tag.s7Address?.startsWith('M') || tag.s7Address?.startsWith('I') || tag.s7Address?.startsWith('Q');
+          const val = isPanelBool ? boolVal : payload;
+          setLatestValues(prev => ({
+            ...prev,
+            [driverPanel.panelId]: { val, time: timeStr, timestampMs: Date.now(), quality: 'good' },
+            [tag.tagId]: { val, time: timeStr, timestampMs: Date.now(), quality: 'good' },
+            ...(tag.tagName ? { [tag.tagName]: { val, time: timeStr, timestampMs: Date.now(), quality: 'good' } } : {})
+          }));
           return;
         }
       }
@@ -554,6 +775,7 @@ export function useMqttEngine({
     setHistoryValues,
     mqttLogs,
     mqttConnected,
+    brokerStatusMap,
     isSimulated,
     setIsSimulated,
     nowMs,

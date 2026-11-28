@@ -55,10 +55,26 @@ export function createGeminiAdapter(apiKey: string, model = 'gemini-2.0-flash'):
             parts
           });
         } else if (msg.role === 'assistant') {
-          contents.push({
-            role: 'model',
-            parts: [{ text: msg.content }]
-          });
+          const modelParts: any[] = [];
+          if (msg.content) {
+            modelParts.push({ text: msg.content });
+          }
+          if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+            for (const tc of msg.toolCalls) {
+              modelParts.push({
+                functionCall: {
+                  name: tc.name,
+                  args: tc.arguments || {}
+                }
+              });
+            }
+          }
+          if (modelParts.length > 0) {
+            contents.push({
+              role: 'model',
+              parts: modelParts
+            });
+          }
         } else if (msg.role === 'tool') {
           contents.push({
             role: 'user',

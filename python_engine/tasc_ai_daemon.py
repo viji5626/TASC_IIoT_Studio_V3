@@ -22,7 +22,14 @@ if _root_dir not in sys.path:
     sys.path.insert(0, _root_dir)
 
 # Configure audit logging with fallback if root dir is write-protected (e.g. Program Files)
-_log_file = os.path.join(_root_dir, 'tasc_ai_daemon_audit.log')
+_log_dir = os.environ.get('TASC_LOG_DIR') or (
+    os.path.join(os.environ['TASC_DATA_DIR'], 'logs') if os.environ.get('TASC_DATA_DIR') else _root_dir
+)
+try:
+    os.makedirs(_log_dir, exist_ok=True)
+except Exception:
+    pass
+_log_file = os.path.join(_log_dir, 'tasc_ai_daemon_audit.log')
 try:
     with open(_log_file, 'a') as _f:
         pass
@@ -57,9 +64,14 @@ except ImportError:
 if r"D:\MY APPS\jevtest" not in sys.path and os.path.exists(r"D:\MY APPS\jevtest"):
     sys.path.insert(0, r"D:\MY APPS\jevtest")
 
-# If local laya cache exists, use offline mode to prevent slow/blocking network checks
-_laya_cache = os.path.expanduser(r"~/.cache/huggingface/hub/models--convaiinnovations--laya")
-if os.path.exists(_laya_cache):
+# If bundled offline hf_cache exists next to install root, prioritize it over user home cache
+_bundled_hf_home = os.path.join(_root_dir, 'hf_cache')
+_bundled_laya = os.path.join(_bundled_hf_home, 'hub', 'models--convaiinnovations--laya')
+_user_laya = os.path.expanduser(r"~/.cache/huggingface/hub/models--convaiinnovations--laya")
+if os.path.exists(_bundled_laya):
+    os.environ["HF_HOME"] = _bundled_hf_home
+    os.environ["HF_HUB_OFFLINE"] = "1"
+elif os.path.exists(_user_laya):
     os.environ["HF_HUB_OFFLINE"] = "1"
 
 try:
@@ -146,6 +158,8 @@ def handle_client(conn, addr):
                             "dspyOrchestratorReady": bool(dspy_orchestrator),
                             "slmEngineReady": slm_ready,
                             "loadedModel": loaded_model,
+                            "nCtx": getattr(local_slm_engine, "n_ctx", 0) if slm_ready else 0,
+                            "pythonExe": sys.executable,
                             "jevEngineReady": JEV_ENABLED,
                             "jevBackend": getattr(_jev_client, "backend", "none") if _jev_client else "none",
                             "executionTimeMs": round((time.time() - start_time) * 1000, 2)
@@ -163,7 +177,7 @@ def handle_client(conn, addr):
                         }
                     elif cmd == "LOAD_GGUF_MODEL":
                         model_path = payload.get("modelPath", "")
-                        n_ctx = payload.get("nCtx", 2048)
+                        n_ctx = payload.get("nCtx", 4096)
                         n_threads = payload.get("nThreads", 4)
                         gpu_layers = payload.get("gpuLayers", 0)
                         
@@ -197,7 +211,9 @@ def handle_client(conn, addr):
                         prompt = payload.get("prompt", "")
                         tools = payload.get("tools", [])
                         max_tokens = payload.get("maxTokens", 512)  # cap at 512 to limit inference time
-                        temperature = payload.get("temperature", 0.7)
+                        # Low temperature: factual SCADA answers should not be creative
+                        temperature = payload.get("temperature", 0.2)
+                        chat_tools = payload.get("tools") or []
                         # Inference timeout: 280s (slightly below the 300s Express timeout)
                         INFERENCE_TIMEOUT_S = 280
 
@@ -208,7 +224,8 @@ def handle_client(conn, addr):
                                     return local_slm_engine.chat_completion(
                                         messages=messages,
                                         max_tokens=max_tokens,
-                                        temperature=temperature
+                                        temperature=temperature,
+                                        tools=chat_tools
                                     )
                                 _run_fn = _run_chat
                             else:

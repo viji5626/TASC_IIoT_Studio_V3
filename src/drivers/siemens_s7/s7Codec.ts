@@ -13,6 +13,7 @@
  */
 
 import { DriverTagDataType } from '../../types';
+import { parsePlcBool } from '../../utils/plcValueParser';
 
 export class S7Codec {
   /**
@@ -68,7 +69,7 @@ export class S7Codec {
   public static encodeValue(value: any, dataType: DriverTagDataType, bitOffset: number = 0, existingByte: number = 0): Buffer {
     switch (dataType) {
       case 'boolean': {
-        const boolVal = Boolean(value);
+        const boolVal = parsePlcBool(value);
         const bit = (bitOffset >= 0 && bitOffset <= 7) ? bitOffset : 0;
         let b = existingByte;
         if (boolVal) {

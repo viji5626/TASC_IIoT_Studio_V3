@@ -18,8 +18,6 @@ export const OeeLineConfigModal: React.FC<OeeLineConfigModalProps> = ({
   onSave,
   onDelete
 }) => {
-  if (!isOpen) return null;
-
   const [name, setName] = useState(line?.name || '');
   const [code, setCode] = useState(line?.code || '');
   const [department, setDepartment] = useState(line?.department || 'Packaging & Assembly');
@@ -67,6 +65,8 @@ export const OeeLineConfigModal: React.FC<OeeLineConfigModalProps> = ({
       onClose();
     }
   };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">

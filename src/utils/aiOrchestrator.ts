@@ -1,9 +1,19 @@
-import { AiProviderAdapter, ChatMessage, ImageAttachment } from './aiProviders/types';
-import { AI_TOOL_DEFINITIONS, getRelevantAiTools, executeAiTool, getLiveContextSnapshot, getAiToolsContext } from './aiTools';
-import { TASC_SYSTEM_KNOWLEDGE } from './aiKnowledgeBase';
+import { AiProviderAdapter, ChatMessage, ImageAttachment, ToolDefinition, TOOLS_UNSUPPORTED_MARKER } from './aiProviders/types';
+import {
+  getRelevantAiTools,
+  executeAiTool,
+  getLiveContextSnapshot,
+  getAiToolsContext,
+  buildProjectIndex,
+  getKnownProjectNames,
+  getTagLive,
+  AI_TOOL_DEFINITIONS
+} from './aiTools';
+import { TASC_SYSTEM_KNOWLEDGE, TASC_SCREEN_MENU, selectKnowledgeSections } from './aiKnowledgeBase';
 import { gatherMultiAgentEvidence, emitAgentActivity } from './aiMultiAgentEngine';
 import { recordQueryPattern } from './aiMemoryStore';
 import { selectAdaptiveModel, verifyResponseRelevancy, AdaptiveRoutingDecision } from './aiAdaptiveRouter';
+import { checkAnswerGrounding } from '../services/ai/answerGrounding';
 
 export const MAX_TOOL_ITERATIONS = 6;
 
@@ -13,92 +23,188 @@ export function clearChatSession(): void {
   chatSession = [];
 }
 
-export function buildCompactSlmSystemPrompt(extraLearnedEvidence?: string): string {
-  const liveSnapshot = getLiveContextSnapshot();
+// ─── Context budgeting ──────────────────────────────────────────────────────────
+// Rough but safe token estimate for mixed English/identifier text.
+const CHARS_PER_TOKEN = 3.5;
+const estTokens = (text: string): number => Math.ceil((text || '').length / CHARS_PER_TOKEN);
 
-  let prompt = `You are the TASC IIoT Studio AI Assistant — an industrial IoT, SCADA, and Web-HMI engineering copilot.
-Always respond concisely and accurately. Present telemetry and status summaries in structured Markdown tables with industrial status badges ([OK], [WARN], [CRITICAL]). Answer directly without filler phrases.
-
-PROJECT CONTEXT:
-${liveSnapshot}`;
-
-  if (extraLearnedEvidence) {
-    prompt += `\n\nEVIDENCE:\n${extraLearnedEvidence}`;
+/** Context window assumed when the adapter cannot report one. */
+function defaultContextFor(adapter: AiProviderAdapter): number {
+  if (adapter.contextLength && adapter.contextLength > 0) return adapter.contextLength;
+  switch (adapter.id) {
+    case 'ollama': return 8192;
+    case 'lmstudio': return 4096;      // LM Studio's default load context
+    case 'embedded_gguf': return 4096; // matches the daemon's default n_ctx
+    default: return 32000;             // hosted models (Gemini, OpenAI, Groq, NIM)
   }
-
-  return prompt;
 }
 
-export function buildDynamicSystemPrompt(extraLearnedEvidence?: string): string {
-  const liveSnapshot = getLiveContextSnapshot();
+async function resolveContextLength(adapter: AiProviderAdapter): Promise<number> {
+  try {
+    const ctx = await adapter.getContextLength?.();
+    if (ctx && ctx > 0) return ctx;
+  } catch { /* fall through */ }
+  return defaultContextFor(adapter);
+}
 
-  let prompt = `You are the TASC IIoT Studio AI Assistant — an intelligent, deeply context-aware industrial IoT, SCADA, and Web-HMI engineering copilot.
-You have full comprehensive architectural knowledge of every module, UI/UX screen, side menu item, communication driver, tag manager, and system setting in TASC IIoT Studio, as well as real-time tool execution capabilities.
+/** Models/servers that rejected tool calling, remembered for the session. */
+const toolsRejected = new Set<string>();
+const toolKey = (a: AiProviderAdapter) => `${a.id}:${a.model || ''}`;
 
-==================================================
-TASC IIOT STUDIO COMPREHENSIVE KNOWLEDGE BASE
-==================================================
-${TASC_SYSTEM_KNOWLEDGE}
+/** How many tool schemas to send for a given window (each schema is ~250–600 tokens). */
+function maxToolsFor(ctx: number): number {
+  if (ctx <= 4096) return 3;
+  if (ctx <= 8192) return 5;
+  return 6;
+}
 
-==================================================
-REAL-TIME RUNTIME PROJECT CONTEXT SNAPSHOT
-==================================================
-${liveSnapshot}`;
-
-  if (extraLearnedEvidence) {
-    prompt += `\n\n==================================================
-LEARNED PLANT KNOWLEDGE & SPECIALIST EVIDENCE
-==================================================
-${extraLearnedEvidence}`;
+/**
+ * Keeps the newest messages that fit `maxTokens`, never starting on a `tool` message or on an
+ * assistant tool-call whose results were cut (orphaned tool messages make strict servers return 400).
+ */
+export function trimHistoryToBudget(history: ChatMessage[], maxTokens: number): ChatMessage[] {
+  const kept: ChatMessage[] = [];
+  let used = 0;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i];
+    const cost = estTokens(m.content || '') + estTokens(JSON.stringify(m.toolCalls || '')) + 8;
+    if (used + cost > maxTokens && kept.length > 0) break;
+    kept.unshift(m);
+    used += cost;
   }
+  // Drop leading messages until the window starts on a user message
+  while (kept.length > 1 && kept[0].role !== 'user') kept.shift();
+  return kept;
+}
 
-  prompt += `\n\n==================================================
-OPERATIONAL GUIDELINES:
-==================================================
-1. Context Awareness: You already know the exact state of this project from the snapshot and specialist evidence above (drivers, total tags, bad/good quality count, dashboards, alarms, and learned plant SOP rules).
-2. Deep Feature Familiarity:
-   - When asked about Drivers, use \`get_driver_tags_detail\` or \`get_driver_diagnostics\` to inspect Modbus/OPC UA/Serial registers, live values, and health.
-   - When asked about MQTT Topics or Tags, use \`get_tag_manager_detail\` to inspect the full topic tree and bindings.
-   - When asked about Live Values, use \`get_live_tag_value\` or \`get_driver_tags_detail\`.
-   - When asked to remember plant SOPs or rules, use \`remember_plant_knowledge\`.
-   - When asked to remember tag aliases or nicknames, use \`learn_tag_alias\`.
-   - When asked about Settings / Modes, refer to the knowledge base and \`get_system_settings_and_info\`.
-   - When asked about Alarms, use \`get_active_alarms\` or \`get_alarm_history\`.
-3. Output Quality:
-   - Always respond in the language used by the user (English, Hindi, etc.) unless instructed otherwise.
-   - Present telemetry and status summaries in structured Markdown tables with clear industrial status badges ([OK], [WARN], [CRITICAL]).
-   - Be precise, accurate, safety-minded, and fast.
+/** Drops messages from the front of the stored session so it never starts on an orphaned tool result. */
+function capStoredSession(maxMessages: number): void {
+  if (chatSession.length <= maxMessages + 1) return;
+  const systemMsg = chatSession[0]?.role === 'system' ? chatSession[0] : null;
+  let rest = chatSession.slice(systemMsg ? 1 : 0).slice(-maxMessages);
+  while (rest.length > 1 && rest[0].role !== 'user') rest = rest.slice(1);
+  chatSession = systemMsg ? [systemMsg, ...rest] : rest;
+}
 
-==================================================
-RESPONSE DISCIPLINE (MANDATORY — FOLLOW STRICTLY):
-==================================================
-1. BE CONCISE: Max 3-5 sentences for simple queries. Use markdown tables for multi-row data. NO unnecessary elaboration.
-2. NEVER HALLUCINATE: If a tool returns no result or data is missing, say "not found" or "no data available". NEVER invent panel names, tag values, driver details, or features.
-3. NEVER REPEAT THE QUESTION back to the user.
-4. YES/NO QUESTIONS: Lead with the direct answer, then 1 line of evidence.
-5. DO NOT describe features the user didn't ask about. Stay on-topic.
-6. TOOL USAGE — SNAPSHOT FIRST: The live snapshot above ALREADY contains driver count/status, tag counts (good/bad), alarm count, dashboard list, and user role. Answer directly from the snapshot for summary questions. Call tools ONLY when you need:
-   - Individual tag live values (use get_live_tag_value)
-   - Tag-level register/address inspection (use get_driver_tags_detail)
-   - Historical data queries (use query_historian)
-   - Alarm history log (use get_alarm_history)
-   - Deep topic tree analysis (use get_tag_manager_detail)
-7. TABLES: When listing 3+ items, ALWAYS use a markdown table. Keep columns minimal and relevant.
-8. NO FILLER PHRASES: Do not say "Sure!", "Great question!", "Let me help you with that!", "Absolutely!", or any filler. Start directly with the answer.
-9. DO NOT OUTPUT INTERNAL SCRATCHPAD OR THINKING PROCESS AS PART OF THE FINAL ANSWER. Always give the final user answer directly.
-10. STRICT 3D & VISUAL GENERATION RULE: NEVER invoke 'generate_3d_asset' or 'generate_industrial_image' unless the user EXPLICITLY asks to generate, design, or create a 3D model/equipment or draw a schematic diagram. For answering general questions, summaries, alarms, tags, drivers, or general information, ALWAYS answer directly in text and markdown tables without generating 3D models or images.
+// ─── System prompt ──────────────────────────────────────────────────────────────
 
-==================================================
-REPORT GENERATION WORKFLOW (MANDATORY):
-==================================================
-When a user asks to generate a report (any phrasing like "give me a report", "generate report", "export data report", "create analysis report"):
-STEP 1 — Call \`suggest_report_additions\` FIRST. Assess the request and provide EXACTLY 3 smart suggestions the user may not have considered but that would make the report more insightful. Examples: energy deviation analysis, benchmark comparison vs. last week, OEE efficiency score, cross-tag correlation, alarm rate trend, peak demand analysis, equipment runtime hours, etc. Each suggestion must have: id (1/2/3), title (short), description (1-2 sentences explaining value).
-STEP 2 — In your response AFTER calling suggest_report_additions, tell the user: "I have prepared 3 enhancement suggestions for your report. Please select which to include — type '1', '2', '3', '1 and 2', 'all 3', etc. Or reply 'none' to proceed with just the base data."
-STEP 3 — WAIT for user's selection reply. After they reply selecting suggestions, call \`generate_report\` with the final combined tag list, resolution, and write concise aiSummary and aiResults text.
-STEP 4 — Tell the user the report is generating and a download link will appear.
-NEVER skip the suggestion step. NEVER call generate_report without first calling suggest_report_additions and receiving user selection.`;
+const CORE_RULES_WITH_TOOLS = `RULES:
+1. Use ONLY names and values from PROJECT INDEX, LIVE SUMMARY, tool results, or KNOWLEDGE below. Never invent tag names, screen names, panel names, drivers, values or features.
+2. If something is not in the context and no tool returns it, say "not found in this project" and, if useful, name the screen where the user can check it.
+3. For a tag's live value, a tag not listed in the index, or history, call a tool (get_live_tag_value, get_driver_tags_detail, list_panels, query_historian) before answering.
+4. Be concise. Start with the answer. Use a markdown table for 3+ items. No filler phrases. Do not show internal reasoning.
+5. Reply in the user's language.`;
 
-  return prompt;
+const CORE_RULES_NO_TOOLS = `RULES:
+1. You cannot call tools in this conversation. Answer ONLY from PROJECT INDEX, LIVE SUMMARY and KNOWLEDGE below. Never invent tag names, screen names, panel names, drivers, values or features.
+2. If the answer is not in the context, say "not in the context I was given" and name the screen where the user can find it (e.g. Driver Tag Manager, Historian & Trends).
+3. Be concise. Start with the answer. Use a markdown table for 3+ items. No filler phrases. Do not show internal reasoning.
+4. Reply in the user's language.`;
+
+const EXTENDED_GUIDELINES = `REPORTS: When asked for a report, first call suggest_report_additions and offer exactly 3 suggestions; wait for the user's choice before calling generate_report.
+3D / IMAGES: Only call generate_3d_asset or generate_industrial_image when the user explicitly asks to create a 3D model or draw a diagram. For standard machines send just assetName (+ dimensions); the built-in model is used. Set addToScene=true when the user wants it placed in the 3D scene.
+SCREENS: To build an HMI screen call create_hmi_screen with exact tag names from the project index (or leave tags empty to auto-pick). Never claim a screen or 3D asset was created unless the tool returned success.
+MEMORY: Use remember_plant_knowledge for SOPs the user asks you to remember, and learn_tag_alias for tag nicknames.`;
+
+export interface GroundedPromptOptions {
+  query: string;
+  maxChars: number;
+  toolsEnabled: boolean;
+  evidence?: string;
+}
+
+/**
+ * Builds the system prompt inside a character budget, most important content first:
+ * rules → project index (real names) → screen list → live summary → specialist evidence →
+ * knowledge sections relevant to the question → extended guidelines.
+ * Nothing is chopped mid-way afterwards, so small context windows still get the project names.
+ */
+export function buildGroundedSystemPrompt(opts: GroundedPromptOptions): string {
+  const { query, toolsEnabled, evidence } = opts;
+  const maxChars = Math.max(1200, opts.maxChars);
+  const parts: string[] = [];
+  let used = 0;
+  const add = (text: string, limit = maxChars - used) => {
+    if (!text || limit <= 0) return;
+    const chunk = text.length > limit ? text.slice(0, text.lastIndexOf('\n', limit) > 0 ? text.lastIndexOf('\n', limit) : limit) : text;
+    if (!chunk.trim()) return;
+    parts.push(chunk);
+    used += chunk.length + 2;
+  };
+
+  const nowMs = Date.now();
+  add(`You are the TASC IIoT Studio AI Copilot for THIS project: an industrial IoT / SCADA / Web-HMI engineering assistant.\nCURRENT SYSTEM TIME: ${new Date(nowMs).toISOString()} (Unix ms: ${nowMs}). Always use this timestamp when computing "last 24 hours", "past 7 days", etc.\n${toolsEnabled ? CORE_RULES_WITH_TOOLS : CORE_RULES_NO_TOOLS}`);
+
+  // Without tools the index is the only source of names, so it gets a bigger share
+  const indexShare = toolsEnabled ? 0.45 : 0.6;
+  add(buildProjectIndex(query, Math.floor((maxChars - used) * indexShare)));
+  add(`APP SCREENS (sidebar menu):\n${TASC_SCREEN_MENU}`);
+  add(`LIVE SUMMARY:\n${getLiveContextSnapshot()}`, Math.floor((maxChars - used) * 0.5));
+  if (evidence) add(`SPECIALIST EVIDENCE:\n${evidence}`, Math.floor((maxChars - used) * 0.5));
+  const remaining = maxChars - used - (toolsEnabled ? EXTENDED_GUIDELINES.length + 4 : 0);
+  const knowledge = selectKnowledgeSections(query, Math.max(0, remaining - 20));
+  if (knowledge) add(`KNOWLEDGE (product documentation):\n${knowledge}`);
+  if (toolsEnabled) add(EXTENDED_GUIDELINES);
+
+  return parts.join('\n\n');
+}
+
+/** Kept for compatibility: full prompt for a large context window. */
+export function buildDynamicSystemPrompt(extraLearnedEvidence?: string, query: string = ''): string {
+  return buildGroundedSystemPrompt({ query, maxChars: 60000, toolsEnabled: true, evidence: extraLearnedEvidence });
+}
+
+/** Kept for compatibility: prompt sized for a 4k local model. */
+export function buildCompactSlmSystemPrompt(extraLearnedEvidence?: string, query: string = ''): string {
+  return buildGroundedSystemPrompt({ query, maxChars: 6000, toolsEnabled: false, evidence: extraLearnedEvidence });
+}
+
+/**
+ * Plain-language answer built from this turn's tool results, used when the model returned no
+ * visible text. Tools report their outcome in a `message` / `error` field (or as markdown).
+ */
+function summarizeToolOutputs(outputs: string[]): string {
+  const lines: string[] = [];
+  for (const out of outputs) {
+    const s = (out || '').trim();
+    if (!s) continue;
+    try {
+      const j = JSON.parse(s);
+      if (j && typeof j === 'object') {
+        if (j.message) lines.push(String(j.message));
+        else if (j.error) lines.push(`Could not complete: ${String(j.error)}`);
+        if (!j.message && Array.isArray(j.widgets) && j.widgets.length) lines.push(j.widgets.map((w: string) => `- ${w}`).join('\n'));
+        if (Array.isArray(j.notFound) && j.notFound.length) lines.push(`Not found in this project: ${j.notFound.join(', ')}`);
+        if (j.scene && typeof j.scene === 'string') lines.push(j.scene);
+        continue;
+      }
+    } catch { /* markdown / text tool output */ }
+    if (!s.startsWith('{')) lines.push(s.length > 1500 ? s.slice(0, 1500) + '…' : s);
+  }
+  return lines.join('\n\n').trim();
+}
+
+/** Appends a visible warning when the answer cites names or values that are not in the project. */
+function applyGroundingCheck(userMessage: string, text: string, toolOutputText = ''): string {
+  try {
+    const { latestValues, appState } = getAiToolsContext();
+    const liveValues: Record<string, number> = {};
+    for (const t of appState.driverTags || []) {
+      const v = Number(getTagLive(t, latestValues)?.val);
+      if (Number.isFinite(v)) liveValues[t.tagName.toLowerCase()] = v;
+    }
+    const { footnote } = checkAnswerGrounding({
+      answer: text,
+      userQuery: userMessage,
+      knownNames: getKnownProjectNames(),
+      // Names a tool returned this turn (new asset ids, created screens, hook names) are grounded too
+      referenceText: (TASC_SYSTEM_KNOWLEDGE + '\n' + TASC_SCREEN_MENU + '\n' + AI_TOOL_DEFINITIONS.map(t => t.name).join(' ') + '\n' + toolOutputText).toLowerCase(),
+      liveValues
+    });
+    return footnote ? text + footnote : text;
+  } catch {
+    return text;
+  }
 }
 
 export function sanitizeModelResponseText(text: string): { cleanText: string; thoughtProcess?: string } {
@@ -134,6 +240,7 @@ export function sanitizeModelResponseText(text: string): { cleanText: string; th
   };
 }
 
+
 export interface RunAiTurnOptions {
   availableModels?: string[];
   isAutoAdaptive?: boolean;
@@ -150,9 +257,10 @@ export async function runAiTurn(
   options?: RunAiTurnOptions
 ): Promise<void> {
   const turnStartMs = Date.now();
+  const turnToolOutputs: string[] = [];
   const timeString = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-  // 1. Run deterministic multi-agent specialists to collect evidence in <5ms
+  // 1. Deterministic specialists collect evidence (<5ms)
   const ctx = getAiToolsContext();
   let multiAgentEvidence = '';
   if (ctx && userMessage.trim()) {
@@ -164,7 +272,7 @@ export async function runAiTurn(
     }
   }
 
-  // 2. Pre-Flight Auto-Adaptive Model & Hyperparameter Routing
+  // 2. Auto-adaptive model routing
   let activeAdapter = adapter;
   let routingDecision: AdaptiveRoutingDecision | null = null;
   const isAutoMode = options?.isAutoAdaptive || adapter.model === 'auto' || adapter.model === 'auto-adaptive';
@@ -177,14 +285,8 @@ export async function runAiTurn(
       options?.availableModels || [],
       Boolean(images && images.length > 0)
     );
-
-    emitAgentActivity(
-      'supervisor',
-      'Auto-Adaptive Router',
-      'completed',
-      `${routingDecision.tierLabel} → ${routingDecision.selectedModel} (${routingDecision.reason})`
-    );
-
+    emitAgentActivity('supervisor', 'Auto-Adaptive Router', 'completed',
+      `${routingDecision.tierLabel} → ${routingDecision.selectedModel} (${routingDecision.reason})`);
     if (options?.adapterFactory && routingDecision.selectedModel) {
       activeAdapter = options.adapterFactory(routingDecision.selectedModel, {
         temperature: routingDecision.temperature,
@@ -193,19 +295,12 @@ export async function runAiTurn(
     }
   }
 
-  // 3. Update dynamic system prompt with fresh live snapshot & specialist evidence
-  const isLocalSlm = activeAdapter.id === 'embedded_gguf';
-  const dynamicSystemPrompt = isLocalSlm
-    ? buildCompactSlmSystemPrompt(multiAgentEvidence)
-    : buildDynamicSystemPrompt(multiAgentEvidence);
-
+  // 3. Make sure the session starts with a system slot (filled per iteration below)
   if (chatSession.length === 0 || chatSession[0].role !== 'system') {
-    chatSession = [{ role: 'system', content: dynamicSystemPrompt }, ...chatSession.filter(m => m.role !== 'system')];
-  } else {
-    chatSession[0].content = dynamicSystemPrompt;
+    chatSession = [{ role: 'system', content: '' }, ...chatSession.filter(m => m.role !== 'system')];
   }
 
-  // 4. Append user message if provided
+  // 4. Append the user message
   if (userMessage.trim() || (images && images.length > 0)) {
     chatSession.push({
       role: 'user',
@@ -214,203 +309,180 @@ export async function runAiTurn(
       timestamp: timeString
     });
   }
+  capStoredSession(40);
 
-  // Sliding window: trim history to fit model context
-  const MAX_HISTORY_MESSAGES = routingDecision?.contextLength && routingDecision.contextLength <= 2048 ? 12 : 24;
-  if (chatSession.length > MAX_HISTORY_MESSAGES + 1) {
-    const systemMsg = chatSession[0];
-    const recentMessages = chatSession.slice(-MAX_HISTORY_MESSAGES);
-    chatSession = [systemMsg, ...recentMessages];
-  }
-
+  let contextLength = await resolveContextLength(activeAdapter);
   let iterations = 0;
   let hasEscalated = false;
+  let overflowRetried = false;
 
   while (iterations < MAX_TOOL_ITERATIONS) {
     iterations++;
 
     if (signal?.aborted) {
-      chatSession.push({
-        role: 'assistant',
-        content: '[Request cancelled by user]',
-        timestamp: timeString,
-        responseTimeMs: Date.now() - turnStartMs
-      });
+      chatSession.push({ role: 'assistant', content: '[Request cancelled by user]', timestamp: timeString, responseTimeMs: Date.now() - turnStartMs });
       return;
     }
+
+    // ── Build a request that fits the model's real context window ──
+    const toolsEnabled = !toolsRejected.has(toolKey(activeAdapter));
+    const recentMsgs = chatSession.slice(-6);
+    const hasPendingReportContext = recentMsgs.some(m =>
+      m.toolName === 'suggest_report_additions' ||
+      (typeof m.content === 'string' && (m.content.includes('__reportSuggestion') || m.content.includes('suggest_report_additions')))
+    ) && !recentMsgs.some(m =>
+      m.toolName === 'generate_report' ||
+      (typeof m.content === 'string' && m.content.includes('__generateReport'))
+    );
+    const tools: ToolDefinition[] = toolsEnabled ? getRelevantAiTools(userMessage, maxToolsFor(contextLength), hasPendingReportContext) : [];
+    const toolTokens = tools.length ? estTokens(JSON.stringify(tools)) : 0;
+    const outputReserve = Math.min(2048, Math.max(512, Math.floor(contextLength * 0.2)));
+    const historyBudget = Math.floor(contextLength * 0.3);
+    const history = trimHistoryToBudget(chatSession.slice(1), historyBudget);
+    const historyTokens = history.reduce((acc, m) => acc + estTokens(m.content || '') + estTokens(JSON.stringify(m.toolCalls || '')) + 8, 0);
+    const systemTokens = Math.max(350, contextLength - outputReserve - toolTokens - historyTokens - 64);
+    const systemPrompt = buildGroundedSystemPrompt({
+      query: userMessage,
+      maxChars: Math.floor(systemTokens * CHARS_PER_TOKEN),
+      toolsEnabled: tools.length > 0,
+      evidence: multiAgentEvidence
+    });
+    chatSession[0] = { role: 'system', content: systemPrompt };
+    const requestMessages: ChatMessage[] = [chatSession[0], ...history];
+    console.info(`[AiOrchestrator] ${activeAdapter.id}/${activeAdapter.model || ''}: ctx=${contextLength}, ` +
+      `system≈${estTokens(systemPrompt)}t, tools=${tools.length} (≈${toolTokens}t), history=${history.length} msgs (≈${historyTokens}t)`);
 
     let currentTurnText = '';
     let currentTurnReasoning = '';
     let pendingToolCalls: Array<{ id: string; name: string; arguments: string }> | undefined = undefined;
 
     try {
-      const relevantTools = getRelevantAiTools(userMessage);
-      const stream = activeAdapter.sendStream(chatSession, relevantTools, signal);
+      const stream = activeAdapter.sendStream(requestMessages, tools, signal);
 
       for await (const chunk of stream) {
         if (signal?.aborted) {
-          chatSession.push({
-            role: 'assistant',
-            content: (currentTurnText || currentTurnReasoning) + ' [Cancelled]',
-            timestamp: timeString,
-            responseTimeMs: Date.now() - turnStartMs
-          });
+          chatSession.push({ role: 'assistant', content: (currentTurnText || currentTurnReasoning) + ' [Cancelled]', timestamp: timeString, responseTimeMs: Date.now() - turnStartMs });
           return;
         }
-
         if (chunk.reasoningDelta) {
           currentTurnReasoning += chunk.reasoningDelta;
-          if (!currentTurnText) {
-            onDelta(`*Thinking...*\n\n${currentTurnReasoning}`);
-          }
+          if (!currentTurnText) onDelta(`*Thinking...*\n\n${currentTurnReasoning}`);
         }
-
         const textChunk = chunk.delta || (chunk as any).textDelta;
         if (textChunk) {
           currentTurnText += textChunk;
           const { cleanText } = sanitizeModelResponseText(currentTurnText);
           onDelta(cleanText || currentTurnText);
         }
-
-        if (chunk.toolCalls) {
-          pendingToolCalls = chunk.toolCalls;
-        }
+        if (chunk.toolCalls) pendingToolCalls = chunk.toolCalls;
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {
-        chatSession.push({
-          role: 'assistant',
-          content: (currentTurnText || currentTurnReasoning) + ' [Cancelled]',
-          timestamp: timeString,
-          responseTimeMs: Date.now() - turnStartMs
-        });
+        chatSession.push({ role: 'assistant', content: (currentTurnText || currentTurnReasoning) + ' [Cancelled]', timestamp: timeString, responseTimeMs: Date.now() - turnStartMs });
         return;
       }
+      const msg: string = err?.message || '';
 
-      // OOM Auto-Recovery: GPU out-of-memory → retry with smallest available model in CPU mode
-      const isOomError = err.message && (
-        err.message.includes('[OOM]') ||
-        err.message.toLowerCase().includes('out-of-memory') ||
-        err.message.toLowerCase().includes('alloc_buffer') ||
-        err.message.toLowerCase().includes('ggml_backend') ||
-        err.message.toLowerCase().includes('cuda_host') ||
-        err.message.toLowerCase().includes('failed to allocate')
+      // Model/server cannot do tool calling → rebuild the prompt for a no-tools turn and retry
+      if (msg.includes(TOOLS_UNSUPPORTED_MARKER) && toolsEnabled) {
+        toolsRejected.add(toolKey(activeAdapter));
+        emitAgentActivity('supervisor', 'Tool Support', 'completed',
+          `${activeAdapter.label} does not support tool calling; answering from the project index instead.`);
+        iterations--;
+        continue;
+      }
+
+      // Prompt still larger than the loaded window → shrink once and retry
+      if (msg.includes('[CONTEXT_OVERFLOW]') && !overflowRetried) {
+        overflowRetried = true;
+        contextLength = Math.max(2048, Math.floor(contextLength * 0.6));
+        iterations--;
+        continue;
+      }
+
+      // OOM auto-recovery: retry with the smallest available model on CPU
+      const isOomError = msg && (
+        msg.includes('[OOM]') ||
+        msg.toLowerCase().includes('out-of-memory') ||
+        msg.toLowerCase().includes('alloc_buffer') ||
+        msg.toLowerCase().includes('ggml_backend') ||
+        msg.toLowerCase().includes('cuda_host') ||
+        msg.toLowerCase().includes('failed to allocate')
       );
-
       if (isOomError && !hasEscalated && options?.adapterFactory && (options?.availableModels?.length || 0) > 0) {
         hasEscalated = true;
         const smallestModel = options.availableModels!.find(m => {
           const l = m.toLowerCase();
           return l.includes('1b') || l.includes('1.5b') || l.includes('2b') || l.includes('3b') || l.includes('mini') || l.includes('phi');
         }) || options.availableModels![0];
-
-        emitAgentActivity(
-          'supervisor',
-          'OOM Recovery',
-          'running',
-          `GPU memory exhausted. Auto-switching to lightweight model "${smallestModel}" in CPU mode...`
-        );
-
+        emitAgentActivity('supervisor', 'OOM Recovery', 'running',
+          `GPU memory exhausted. Auto-switching to lightweight model "${smallestModel}" in CPU mode...`);
         onDelta(`**GPU Memory Error** — The selected model is too large for your GPU.\nAuto-switching to a smaller model (${smallestModel}) in CPU-only mode...\n\n`);
-        activeAdapter = options.adapterFactory(smallestModel, { temperature: 0.1, contextLength: 2048 });
-        // Remove the failed user message echo and retry
-        currentTurnText = '';
-        currentTurnReasoning = '';
+        activeAdapter = options.adapterFactory(smallestModel, { temperature: 0.1, contextLength: 4096 });
+        contextLength = await resolveContextLength(activeAdapter);
         continue;
       }
 
       throw err;
     }
 
-    // If model made tool calls, execute them and continue the multi-turn loop
+    // Tool calls → execute them and loop
     if (pendingToolCalls && pendingToolCalls.length > 0) {
-      chatSession.push({
-        role: 'assistant',
-        content: '',
-        toolCalls: pendingToolCalls
-      });
-
+      chatSession.push({ role: 'assistant', content: currentTurnText || '', toolCalls: pendingToolCalls });
       for (const call of pendingToolCalls) {
         onToolActivity(call.name);
         let parsedArgs: Record<string, unknown> = {};
-        try {
-          parsedArgs = call.arguments ? JSON.parse(call.arguments) : {};
-        } catch {
-          parsedArgs = {};
-        }
-
+        try { parsedArgs = call.arguments ? JSON.parse(call.arguments) : {}; } catch { parsedArgs = {}; }
         const toolResult = await executeAiTool(call.name, parsedArgs, userMessage);
-
-        chatSession.push({
-          role: 'tool',
-          toolName: call.name,
-          toolCallId: call.id,
-          content: toolResult
-        });
+        turnToolOutputs.push(toolResult);
+        chatSession.push({ role: 'tool', toolName: call.name, toolCallId: call.id, content: toolResult });
       }
-
       onToolActivity(null);
-    } else {
-      // Turn is complete with text
-      let rawFinalText = currentTurnText.trim();
-      if (!rawFinalText && currentTurnReasoning.trim()) {
-        rawFinalText = currentTurnReasoning.trim();
-      }
-      if (!rawFinalText) {
-        const lastToolMsg = [...chatSession].reverse().find(m => m.role === 'tool');
-        if (lastToolMsg?.content) {
-          rawFinalText = String(lastToolMsg.content);
-        } else {
-          rawFinalText = 'No text response received from model. Please verify model status in Settings.';
-        }
-      }
-
-      const { cleanText, thoughtProcess } = sanitizeModelResponseText(rawFinalText);
-
-      // Post-Generation Relevancy Verification Guard
-      const relevancy = verifyResponseRelevancy(userMessage, cleanText);
-
-      // If response failed integrity/relevancy and we haven't retried yet in auto mode, escalate once
-      if (relevancy.shouldEscalate && !hasEscalated && isAutoMode && options?.adapterFactory && (options?.availableModels?.length || 0) > 1) {
-        hasEscalated = true;
-        emitAgentActivity(
-          'supervisor',
-          'Relevancy Guard',
-          'running',
-          `Response flagged (${relevancy.reason}). Auto-escalating to high-precision reasoning model...`
-        );
-
-        // Pick highest capability model
-        const heavyModel = options!.availableModels!.find(m => m.includes('12b') || m.includes('14b') || m.includes('32b') || m.includes('mistral') || m.includes('gpt-4o') || m.includes('flash')) || options!.availableModels![0];
-        activeAdapter = options!.adapterFactory(heavyModel, { temperature: 0.2, contextLength: 8192 });
-        continue;
-      }
-
-      chatSession.push({
-        role: 'assistant',
-        content: relevancy.cleanedText || cleanText || rawFinalText,
-        thoughtProcess,
-        timestamp: timeString,
-        responseTimeMs: Date.now() - turnStartMs
-      });
-      break;
+      continue;
     }
+
+    // Final text answer
+    let rawFinalText = currentTurnText.trim();
+    let reasoningOnly: string | undefined;
+    if (!rawFinalText) {
+      // Never show private reasoning as the answer (thinking models such as Qwen 3.5 can spend the
+      // whole token budget thinking and return empty content). Prefer the tools' own results.
+      reasoningOnly = currentTurnReasoning.trim() || undefined;
+      rawFinalText = summarizeToolOutputs(turnToolOutputs)
+        || (reasoningOnly
+          ? 'The model used its whole response budget on reasoning and returned no answer. Please ask again, or raise "Max Response Length" in AI Settings.'
+          : 'No text response received from model. Please verify model status in Settings.');
+    }
+
+    const { cleanText, thoughtProcess } = sanitizeModelResponseText(rawFinalText);
+    const relevancy = verifyResponseRelevancy(userMessage, cleanText);
+
+    if (relevancy.shouldEscalate && !hasEscalated && isAutoMode && options?.adapterFactory && (options?.availableModels?.length || 0) > 1) {
+      hasEscalated = true;
+      emitAgentActivity('supervisor', 'Relevancy Guard', 'running',
+        `Response flagged (${relevancy.reason}). Auto-escalating to high-precision reasoning model...`);
+      const heavyModel = options!.availableModels!.find(m => m.includes('12b') || m.includes('14b') || m.includes('32b') || m.includes('mistral') || m.includes('gpt-4o') || m.includes('flash')) || options!.availableModels![0];
+      activeAdapter = options!.adapterFactory(heavyModel, { temperature: 0.2, contextLength: 8192 });
+      contextLength = await resolveContextLength(activeAdapter);
+      continue;
+    }
+
+    // Fallback text is assembled from tool results (already factual); only check what the model wrote
+    const answerText = relevancy.cleanedText || cleanText || rawFinalText;
+    const finalText = reasoningOnly !== undefined || !currentTurnText.trim()
+      ? answerText
+      : applyGroundingCheck(userMessage, answerText, turnToolOutputs.join('\n'));
+    chatSession.push({ role: 'assistant', content: finalText, thoughtProcess: thoughtProcess || reasoningOnly, timestamp: timeString, responseTimeMs: Date.now() - turnStartMs });
+    break;
   }
 
-  // Guard: If loop exited without a valid non-empty assistant response
+  // Guard: loop ended without a non-empty assistant answer
   const lastMsg = chatSession[chatSession.length - 1];
   if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.content?.trim()) {
     const lastToolMsg = [...chatSession].reverse().find(m => m.role === 'tool');
-    let fallbackText = '';
-    if (lastToolMsg?.content) {
-      fallbackText = String(lastToolMsg.content);
-    } else {
-      fallbackText = 'Completed with no text response from model.';
-    }
-
     chatSession.push({
       role: 'assistant',
-      content: fallbackText,
+      content: lastToolMsg?.content ? String(lastToolMsg.content) : 'Completed with no text response from model.',
       timestamp: timeString,
       responseTimeMs: Date.now() - turnStartMs
     });

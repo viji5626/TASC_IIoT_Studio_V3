@@ -24,7 +24,8 @@ export const PANEL_ICONS: Record<string, React.ReactNode> = {
   pipe: <i className="fas fa-grip-lines"></i>,
   shape: <i className="fas fa-shapes"></i>,
   alarm_log: <i className="fas fa-history"></i>,
-  tasc_grid: <i className="fas fa-table-columns"></i>
+  tasc_grid: <i className="fas fa-table-columns"></i>,
+  fleet_client_card: <i className="fas fa-industry"></i>
 };
 
 export const DEFAULT_COLORS = {

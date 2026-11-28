@@ -9,7 +9,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { fileURLToPath } from 'url';
-import { exec, spawn, execSync } from 'child_process';
+import { exec, execFile, spawn, execSync } from 'child_process';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 
@@ -28,6 +28,8 @@ import {
 import jsmodbus from 'jsmodbus';
 import { Iec61850Driver } from './src/drivers/iec61850/iec61850Driver';
 import { SiemensS7Driver } from './src/drivers/siemens_s7/siemensS7Driver';
+import { parsePlcBool } from './src/utils/plcValueParser';
+import { UdmSqliteEngine } from './src/services/udm/UdmSqliteEngine';
 import { MelsecDriver } from './src/drivers/mitsubishi_melsec/melsecDriver';
 import { EthernetIpDriver } from './src/drivers/ethernet_ip/ethernetIpDriver';
 import { EdsParser } from './src/drivers/ethernet_ip/edsParser';
@@ -46,8 +48,9 @@ import { serverEmailService } from './src/services/email/ServerEmailService';
 import { ServerSmsEngine } from './src/services/sms/ServerSmsEngine';
 import { ServerAlarmEmailEngine } from './src/services/alarms/ServerAlarmEmailEngine';
 import { CARRIER_DIRECTORY } from './src/services/sms/carrierGateways';
+import { getTascConfigPath, getTascDataDir, getTascInstallDir, getTascLogPath } from './src/utils/appPaths';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Winston Logger Setup for Audit Logging
 const auditLogger = winston.createLogger({
@@ -58,7 +61,7 @@ const auditLogger = winston.createLogger({
   ),
   transports: [
     new winston.transports.Console(),
-    new winston.transports.File({ filename: 'audit.log' })
+    new winston.transports.File({ filename: getTascLogPath('audit.log') })
   ]
 });
 
@@ -165,7 +168,7 @@ async function startServer() {
   app.use((req, res, next) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-operator-user, x-target-url');
+    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, x-operator-user, x-target-url, x-tasc-engineering-admin');
     res.header('Access-Control-Allow-Private-Network', 'true');
     if (req.method === 'OPTIONS') {
       return res.sendStatus(200);
@@ -173,10 +176,11 @@ async function startServer() {
     next();
   });
 
-  // Phase 1: Rate Limiting
+  // Phase 1: Rate Limiting (allow high-frequency telemetry polling & health checks on local bridge)
   const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
-    limit: 500, // Limit each IP to 500 requests per window
+    limit: 5000,
+    skip: (req) => req.path === '/health',
     standardHeaders: true,
     legacyHeaders: false,
   });
@@ -273,16 +277,20 @@ async function startServer() {
   });
 
   // ─── Local AI Inbuilt Model Discovery & Verification ───────────────────────
-  const rootDir = fs.existsSync(path.join(appDir, 'python_engine'))
-    ? appDir
-    : fs.existsSync(path.join(appDir, '..', 'python_engine'))
-    ? path.join(appDir, '..')
-    : fs.existsSync(path.join(process.cwd(), 'python_engine'))
-    ? process.cwd()
-    : appDir;
+  const installDir = getTascInstallDir();
+  const rootDir = fs.existsSync(path.join(installDir, 'python_engine'))
+    ? installDir
+    : fs.existsSync(path.join(appDir, 'python_engine'))
+      ? appDir
+      : fs.existsSync(path.join(appDir, '..', 'python_engine'))
+        ? path.join(appDir, '..')
+        : fs.existsSync(path.join(process.cwd(), 'python_engine'))
+          ? process.cwd()
+          : appDir;
 
   function findInbuiltGgufModel(): { found: boolean; modelPath: string; modelName: string; sizeMb: number; sizeFormatted: string } | null {
     const candidateDirs = [
+      path.join(getTascDataDir(), 'models'),
       path.join(rootDir, 'models'),
       path.join(appDir, '..', 'models'),
       path.join(appDir, 'models'),
@@ -310,7 +318,7 @@ async function startServer() {
               sizeFormatted: sizeMb > 1024 ? `${(sizeMb / 1024).toFixed(2)} GB` : `${sizeMb} MB`
             };
           }
-        } catch {}
+        } catch { }
       }
     }
     return null;
@@ -375,6 +383,7 @@ async function startServer() {
 
   function getLogFd(logFilename: string): number | 'ignore' {
     const candidateDirs = [
+      ...(process.env.TASC_LOG_DIR || process.env.TASC_DATA_DIR ? [path.dirname(getTascLogPath(logFilename))] : []),
       rootDir,
       path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'TASC_IIoT_Studio'),
       os.tmpdir()
@@ -391,8 +400,17 @@ async function startServer() {
     return 'ignore';
   }
 
+  // Picks the Python interpreter for the AI daemon.
+  // Order: TASC_PYTHON_EXE env override → first interpreter that has the AI packages
+  // (laya / llama_cpp / chromadb) → first interpreter that simply runs.
+  // Previously the bare project venv (which has none of the AI packages) always won,
+  // which silently disabled Jev/Laya.
+  let cachedPythonExe: string | null = null;
   function getPythonExe(): string {
+    if (cachedPythonExe) return cachedPythonExe;
+    const envExe = process.env.TASC_PYTHON_EXE;
     const candidates = [
+      ...(envExe ? [envExe] : []),
       path.join(rootDir, 'python', 'python.exe'),
       path.join(rootDir, 'venv', 'Scripts', 'python.exe'),
       path.join(rootDir, 'python_engine', 'venv', 'Scripts', 'python.exe'),
@@ -400,20 +418,35 @@ async function startServer() {
       path.join(process.cwd(), 'venv', 'Scripts', 'python.exe'),
       path.join(appDir, '..', 'python', 'python.exe'),
       path.join(appDir, '..', 'venv', 'Scripts', 'python.exe'),
+      'C:\\Python314\\python.exe',
+      'C:\\Python313\\python.exe',
+      'C:\\Python312\\python.exe',
       'python'
     ];
+    const runnable: string[] = [];
     for (const c of candidates) {
-      if (c === 'python') return 'python';
-      if (fs.existsSync(c)) {
-        try {
-          execSync(`"${c}" -c "import sys"`, { timeout: 2000, stdio: 'ignore' });
-          return c;
-        } catch {
-          console.warn(`[Python Discovery] '${c}' exists but failed execution check. Skipping...`);
-        }
+      if (c !== 'python' && !fs.existsSync(c)) continue;
+      try {
+        execSync(`"${c}" -c "import sys"`, { timeout: 3000, stdio: 'ignore' });
+        if (!runnable.includes(c)) runnable.push(c);
+      } catch {
+        console.warn(`[Python Discovery] '${c}' failed execution check. Skipping...`);
       }
     }
-    return 'python';
+    // Prefer an interpreter that can see the AI packages (find_spec does not import torch, so it is fast)
+    const probe = "import importlib.util as u, sys; sys.exit(0 if (u.find_spec('laya') or u.find_spec('llama_cpp') or u.find_spec('chromadb')) else 1)";
+    for (const c of runnable) {
+      try {
+        execSync(`"${c}" -c "${probe}"`, { timeout: 5000, stdio: 'ignore' });
+        console.log(`[Python Discovery] Using '${c}' (AI packages found)`);
+        cachedPythonExe = c;
+        return c;
+      } catch { /* no AI packages in this interpreter */ }
+    }
+    const fallback = runnable[0] || 'python';
+    console.warn(`[Python Discovery] No interpreter has laya/llama_cpp/chromadb installed. Using '${fallback}'. Jev will run in fallback mode. Set TASC_PYTHON_EXE or pip install laya into it.`);
+    cachedPythonExe = fallback;
+    return fallback;
   }
 
   function checkDaemonSocketAlive(timeoutMs = 1500): Promise<boolean> {
@@ -436,6 +469,11 @@ async function startServer() {
   }
 
   async function ensurePythonDaemon(forceRestart = false): Promise<boolean> {
+    const daemonScript = path.join(rootDir, 'python_engine', 'tasc_ai_daemon.py');
+    if (!fs.existsSync(daemonScript)) {
+      return false;
+    }
+
     const isSocketAlive = await checkDaemonSocketAlive(600);
     if (isSocketAlive && !forceRestart) {
       return true;
@@ -444,7 +482,7 @@ async function startServer() {
     if (pythonDaemonProcess) {
       try {
         if (process.platform === 'win32') {
-          exec(`taskkill /F /T /PID ${pythonDaemonProcess.pid}`, () => {});
+          exec(`taskkill /F /T /PID ${pythonDaemonProcess.pid}`, () => { });
         } else {
           process.kill(pythonDaemonProcess.pid);
         }
@@ -455,8 +493,8 @@ async function startServer() {
     // Clean up any stale process holding port 8765 if socket is unresponsive
     if (!isSocketAlive && process.platform === 'win32') {
       try {
-        exec('for /f "tokens=5" %a in (\'netstat -aon ^| findstr :8765 ^| findstr LISTENING\') do taskkill /f /pid %a', () => {});
-      } catch {}
+        exec('for /f "tokens=5" %a in (\'netstat -aon ^| findstr :8765 ^| findstr LISTENING\') do taskkill /f /pid %a', () => { });
+      } catch { }
     }
 
     try {
@@ -500,7 +538,7 @@ async function startServer() {
   }
 
   // Auto-spawn daemon on server boot
-  ensurePythonDaemon().catch(() => {});
+  ensurePythonDaemon().catch(() => { });
 
   app.post('/api/ai/daemon/start', async (req, res) => {
     const isReady = await ensurePythonDaemon(true);
@@ -554,7 +592,7 @@ async function startServer() {
       res.status(503).json({ status: 'OFFLINE', message: 'Python daemon not responding (timeout)' });
       client.destroy();
       // Auto-recovery
-      ensurePythonDaemon(false).catch(() => {});
+      ensurePythonDaemon(false).catch(() => { });
     });
 
     client.on('error', (err) => {
@@ -563,7 +601,7 @@ async function startServer() {
       res.status(503).json({ status: 'OFFLINE', message: `Python daemon socket unavailable: ${err.message}` });
       client.destroy();
       // Auto-recovery
-      ensurePythonDaemon(false).catch(() => {});
+      ensurePythonDaemon(false).catch(() => { });
     });
   });
 
@@ -789,7 +827,7 @@ async function startServer() {
   });
 
   // ─── Serial / COM Port Auto-Detection Endpoint ──────────────────────────────
-  app.get('/api/serial-ports', async (req, res) => {
+  app.get(['/api/serial-ports', '/api/serial/ports'], async (req, res) => {
     try {
       const ports = await detectSerialPorts();
       res.json({ success: true, ports, count: ports.length });
@@ -1098,39 +1136,249 @@ async function startServer() {
     }
   });
 
+  // Helper to locate LM Studio CLI and desktop executable on Windows/Linux
+  function getLmStudioEnv(): { env: NodeJS.ProcessEnv; lmsDir?: string; lmsExe?: string; appExe?: string } {
+    const isWin = os.platform() === 'win32';
+    const homeDir = os.homedir();
+    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+
+    const candidateDirs = isWin ? [
+      path.join(homeDir, '.lmstudio', 'bin'),
+      path.join(progFiles, 'AMD', 'AI_Bundle', 'LMStudio', 'resources', 'app', '.webpack'),
+      path.join(progFiles, 'LM Studio', 'resources', 'app', '.webpack'),
+      path.join(localAppData, 'Programs', 'LM Studio', 'resources', 'app', '.webpack')
+    ] : [
+      path.join(homeDir, '.lmstudio', 'bin'),
+      '/usr/local/bin'
+    ];
+
+    const appCandidates = isWin ? [
+      path.join(progFiles, 'AMD', 'AI_Bundle', 'LMStudio', 'LM Studio.exe'),
+      path.join(progFiles, 'LM Studio', 'LM Studio.exe'),
+      path.join(localAppData, 'Programs', 'LM Studio', 'LM Studio.exe')
+    ] : [];
+
+    let lmsDir: string | undefined;
+    let lmsExe: string | undefined;
+    for (const d of candidateDirs) {
+      const candidate = path.join(d, isWin ? 'lms.exe' : 'lms');
+      if (fs.existsSync(candidate)) {
+        lmsDir = d;
+        lmsExe = candidate;
+        break;
+      }
+    }
+
+    let appExe: string | undefined;
+    for (const a of appCandidates) {
+      if (fs.existsSync(a)) {
+        appExe = a;
+        break;
+      }
+    }
+
+    const newEnv = { ...process.env };
+    if (lmsDir) {
+      newEnv.PATH = `${lmsDir}${path.delimiter}${newEnv.PATH || ''}`;
+    }
+
+    return { env: newEnv, lmsDir, lmsExe, appExe };
+  }
+
+  // Helper to locate Ollama CLI and desktop executable on Windows/Linux
+  function getOllamaEnv(): { env: NodeJS.ProcessEnv; ollamaDir?: string; ollamaExe?: string; appExe?: string } {
+    const isWin = os.platform() === 'win32';
+    const homeDir = os.homedir();
+    const progFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const localAppData = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local');
+
+    const candidateDirs = isWin ? [
+      path.join(localAppData, 'AMD', 'AI_Bundle', 'Ollama'),
+      path.join(localAppData, 'Programs', 'Ollama'),
+      path.join(progFiles, 'Ollama'),
+      path.join(homeDir, 'AppData', 'Local', 'Programs', 'Ollama'),
+      path.join(homeDir, 'AppData', 'Local', 'AMD', 'AI_Bundle', 'Ollama')
+    ] : [
+      '/usr/local/bin',
+      '/usr/bin'
+    ];
+
+    let ollamaDir: string | undefined;
+    let ollamaExe: string | undefined;
+    for (const d of candidateDirs) {
+      const candidate = path.join(d, isWin ? 'ollama.exe' : 'ollama');
+      if (fs.existsSync(candidate)) {
+        ollamaDir = d;
+        ollamaExe = candidate;
+        break;
+      }
+    }
+
+    const appCandidates = isWin ? [
+      path.join(localAppData, 'AMD', 'AI_Bundle', 'Ollama', 'ollama app.exe'),
+      path.join(localAppData, 'Programs', 'Ollama', 'ollama app.exe'),
+      path.join(progFiles, 'Ollama', 'ollama app.exe'),
+      path.join(homeDir, 'AppData', 'Local', 'Programs', 'Ollama', 'ollama app.exe'),
+      path.join(homeDir, 'AppData', 'Local', 'AMD', 'AI_Bundle', 'Ollama', 'ollama app.exe')
+    ] : [];
+
+    let appExe: string | undefined;
+    for (const a of appCandidates) {
+      if (fs.existsSync(a)) {
+        appExe = a;
+        break;
+      }
+    }
+
+    const newEnv = { ...process.env };
+    if (ollamaDir) {
+      newEnv.PATH = `${ollamaDir}${path.delimiter}${newEnv.PATH || ''}`;
+    }
+
+    return { env: newEnv, ollamaDir, ollamaExe, appExe };
+  }
+
+  // Strict VRAM Guard: Evicts GPU VRAM from competing runtimes to prevent double loading on 8GB RTX 4060
+  async function evictGpuVramExcept(keepProvider: 'lmstudio' | 'ollama' | 'none') {
+    console.log(`[VRAM Guard] Enforcing strict GPU mutual exclusion. Keeping: ${keepProvider}`);
+
+    // 1. Unload embedded GGUF Python daemon model if loaded
+    try {
+      const client = new net.Socket();
+      client.setTimeout(1200);
+      client.connect(8765, '127.0.0.1', () => {
+        client.write(JSON.stringify({ command: 'UNLOAD_GGUF_MODEL', requestId: `vram_${Date.now()}`, payload: {} }) + '\n');
+      });
+      client.on('data', () => client.destroy());
+      client.on('error', () => client.destroy());
+      client.on('timeout', () => client.destroy());
+    } catch { }
+
+    // 2. If not keeping Ollama, unload all Ollama models and terminate Ollama processes
+    if (keepProvider !== 'ollama') {
+      try {
+        const res = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(1000) }).catch(() => null);
+        if (res && res.ok) {
+          const data: any = await res.json().catch(() => ({}));
+          if (Array.isArray(data?.models)) {
+            for (const m of data.models) {
+              const mName = m.name || m.model;
+              if (mName) {
+                await fetch('http://127.0.0.1:11434/api/generate', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ model: mName, keep_alive: 0 }),
+                  signal: AbortSignal.timeout(1200)
+                }).catch(() => null);
+              }
+            }
+          }
+        }
+      } catch { }
+
+      if (os.platform() === 'win32') {
+        exec('taskkill /IM ollama.exe /F /T & taskkill /IM "ollama app.exe" /F /T & taskkill /FI "WINDOWTITLE eq Ollama Server*" /F /T', () => { });
+      } else {
+        exec('pkill -9 -f "ollama"', () => { });
+      }
+    }
+
+    // 3. If not keeping LM Studio, unload all LM Studio models and stop server
+    if (keepProvider !== 'lmstudio') {
+      const lmsEnv = getLmStudioEnv();
+      const lmsBin = lmsEnv.lmsExe ? `"${lmsEnv.lmsExe}"` : 'lms';
+      exec(`${lmsBin} unload --all`, { cwd: os.homedir(), env: lmsEnv.env }, () => {
+        exec(`${lmsBin} server stop`, { cwd: os.homedir(), env: lmsEnv.env }, () => { });
+      });
+      if (os.platform() === 'win32') {
+        exec('taskkill /FI "WINDOWTITLE eq LM Studio Server*" /F /T', () => { });
+      }
+    }
+  }
+
   // 2. POST /api/local-ai/start
-  app.post('/api/local-ai/start', (req, res) => {
+  app.post('/api/local-ai/start', async (req, res) => {
     const type = ((req.body?.type || req.query?.type as string) || 'ollama').toLowerCase();
     const isLmStudio = type === 'lmstudio';
     const isWin = os.platform() === 'win32';
-    const customPort = parseInt((req.body?.port || req.query?.port as string) || (isLmStudio ? '1234' : '11434'), 10);
+    const rawPort = parseInt((req.body?.port || req.query?.port as string) || (isLmStudio ? '1234' : '11434'), 10);
+    const customPort = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+      ? rawPort
+      : (isLmStudio ? 1234 : 11434);
+    const lmsEnv = getLmStudioEnv();
+    const ollamaEnv = getOllamaEnv();
+
+    // STRICT VRAM GUARD: Evict competing provider from GPU before startup
+    await evictGpuVramExcept(isLmStudio ? 'lmstudio' : 'ollama');
 
     let cmdToRun = '';
     if (isWin) {
       if (isLmStudio) {
-        cmdToRun = `start "LM Studio Server (TASC IIoT)" cmd.exe /k "echo ==================================================== && echo   Starting LM Studio Local Server on Port ${customPort}... && echo ==================================================== && lms server start --cors --port ${customPort}"`;
+        const batPath = path.join(rootDir, 'scripts', 'start_lmstudio.bat');
+        cmdToRun = `start "LM Studio Server (TASC IIoT)" cmd.exe /k "${batPath}"`;
       } else {
-        cmdToRun = `start "Ollama Server (TASC IIoT)" cmd.exe /k "echo ==================================================== && echo   Starting Ollama Server with CORS on Port ${customPort} && echo ==================================================== && set OLLAMA_ORIGINS=* && set OLLAMA_HOST=127.0.0.1:${customPort} && ollama serve"`;
+        const batPath = path.join(rootDir, 'scripts', 'start_ollama.bat');
+        cmdToRun = `start "Ollama Server (TASC IIoT)" cmd.exe /k "${batPath} ${customPort}"`;
       }
     } else {
       if (isLmStudio) {
-        cmdToRun = `nohup lms server start --cors --port ${customPort} > /tmp/lms_server.log 2>&1 &`;
+        cmdToRun = `nohup lms server start > /tmp/lms_server.log 2>&1 &`;
       } else {
         cmdToRun = `nohup env OLLAMA_ORIGINS="*" OLLAMA_HOST="127.0.0.1:${customPort}" ollama serve > /tmp/ollama_server.log 2>&1 &`;
       }
     }
 
     try {
-      exec(cmdToRun, { windowsHide: false }, (err) => {
+      exec(cmdToRun, { windowsHide: false, cwd: isWin ? os.homedir() : undefined, env: isLmStudio ? lmsEnv.env : ollamaEnv.env }, (err) => {
         if (err) {
           console.warn(`[LocalAI] Launch command note for ${type}:`, err.message);
         }
       });
 
-      // Also execute direct start command as fallback to guarantee background daemon startup
+      // Background programmatic fallback to guarantee startup even without terminal window focus
       if (isLmStudio) {
-        exec(`lms server start --cors --port ${customPort}`, (err, stdout) => {
-          if (stdout) console.log(`[LocalAI LMStudio]`, stdout.trim());
+        const lmsBin = lmsEnv.lmsExe ? `"${lmsEnv.lmsExe}"` : 'lms';
+        if (isWin) {
+          exec('tasklist /FI "IMAGENAME eq LM Studio.exe" /NH', (tErr, tOut) => {
+            const isRunning = tOut && tOut.toLowerCase().includes('lm studio.exe');
+            if (!isRunning) {
+              const lnk = 'C:\\Users\\Public\\Desktop\\LM Studio.lnk';
+              const target = fs.existsSync(lnk) ? lnk : (lmsEnv.appExe || 'C:\\Program Files\\AMD\\AI_Bundle\\LMStudio\\LM Studio.exe');
+              console.log('[LocalAI LMStudio] Desktop app not running. Auto-launching via explorer:', target);
+              exec(`explorer.exe "${target}"`, { cwd: os.homedir() }, () => {
+                setTimeout(() => {
+                  exec(`${lmsBin} server start`, { cwd: os.homedir(), env: lmsEnv.env }, (err, stdout, stderr) => {
+                    if (stdout) console.log(`[LocalAI LMStudio]`, stdout.trim());
+                    if (stderr) console.warn(`[LocalAI LMStudio stderr]`, stderr.trim());
+                  });
+                }, 5000);
+              });
+            } else {
+              exec(`${lmsBin} server start`, { cwd: os.homedir(), env: lmsEnv.env }, (err, stdout, stderr) => {
+                if (stdout) console.log(`[LocalAI LMStudio]`, stdout.trim());
+                if (stderr) console.warn(`[LocalAI LMStudio stderr]`, stderr.trim());
+              });
+            }
+          });
+        } else {
+          exec(`${lmsBin} server start`, { cwd: os.homedir(), env: lmsEnv.env }, (err, stdout, stderr) => {
+            if (stdout) console.log(`[LocalAI LMStudio]`, stdout.trim());
+            if (stderr) console.warn(`[LocalAI LMStudio stderr]`, stderr.trim());
+          });
+        }
+      } else {
+        const ollamaBin = ollamaEnv.ollamaExe ? `"${ollamaEnv.ollamaExe}"` : 'ollama';
+        exec(`${ollamaBin} serve`, {
+          cwd: os.homedir(),
+          env: {
+            ...ollamaEnv.env,
+            OLLAMA_ORIGINS: '*',
+            OLLAMA_HOST: `127.0.0.1:${customPort}`
+          }
+        }, (err, stdout, stderr) => {
+          if (stdout) console.log(`[LocalAI Ollama]`, stdout.trim());
+          if (stderr) console.warn(`[LocalAI Ollama stderr]`, stderr.trim());
         });
       }
 
@@ -1151,21 +1399,27 @@ async function startServer() {
   });
 
   // 3. POST /api/local-ai/stop
-  app.post('/api/local-ai/stop', (req, res) => {
+  app.post('/api/local-ai/stop', async (req, res) => {
     const type = ((req.body?.type || req.query?.type as string) || 'ollama').toLowerCase();
     const isLmStudio = type === 'lmstudio';
     const isWin = os.platform() === 'win32';
+    const lmsEnv = getLmStudioEnv();
+
+    // Release all VRAM immediately
+    await evictGpuVramExcept('none');
 
     let stopCmd = '';
     if (isWin) {
       if (isLmStudio) {
-        stopCmd = 'lms server stop & taskkill /FI "WINDOWTITLE eq LM Studio Server*" /F /T';
+        const lmsBin = lmsEnv.lmsExe ? `"${lmsEnv.lmsExe}"` : 'lms';
+        const lmsDirPath = lmsEnv.lmsDir || path.join(os.homedir(), '.lmstudio', 'bin');
+        stopCmd = `set "PATH=${lmsDirPath};%PATH%" && cd /d "%USERPROFILE%" && ${lmsBin} unload --all & ${lmsBin} server stop & taskkill /FI "WINDOWTITLE eq LM Studio Server*" /F /T`;
       } else {
         stopCmd = 'taskkill /IM ollama.exe /F /T & taskkill /IM "ollama app.exe" /F /T & taskkill /FI "WINDOWTITLE eq Ollama Server*" /F /T';
       }
     } else {
       if (isLmStudio) {
-        stopCmd = 'lms server stop || pkill -f "lms server"';
+        stopCmd = 'lms unload --all; lms server stop || pkill -f "lms server"';
       } else {
         stopCmd = 'pkill -f "ollama serve"';
       }
@@ -1366,43 +1620,65 @@ async function startServer() {
   app.post('/api/local-ai/load-model', async (req, res) => {
     const provider = ((req.body?.provider || req.query?.provider as string) || 'lmstudio').toLowerCase();
     const model = (req.body?.model || req.query?.model as string || '').trim();
-    const contextLength = parseInt(req.body?.contextLength || '4096', 10);
+    const contextLength = Math.max(512, Math.min(262144, parseInt(req.body?.contextLength || '4096', 10) || 4096));
     const gpuOffload = req.body?.gpuOffload !== undefined ? req.body.gpuOffload : 'max';
-    const cpuThreads = parseInt(req.body?.cpuThreads || '8', 10);
-    const temperature = req.body?.temperature !== undefined ? parseFloat(req.body.temperature) : 0.3;
-    const ttl = parseInt(req.body?.ttl || '3600', 10);
-    const port = parseInt(req.body?.port || (provider === 'ollama' ? '11434' : '1234'), 10);
+    const cpuThreads = Math.max(1, Math.min(128, parseInt(req.body?.cpuThreads || '8', 10) || 8));
+    const parsedTemp = req.body?.temperature !== undefined ? parseFloat(req.body.temperature) : 0.3;
+    const temperature = Number.isFinite(parsedTemp) ? Math.max(0, Math.min(2, parsedTemp)) : 0.3;
+    const ttl = Math.max(60, Math.min(86400, parseInt(req.body?.ttl || '3600', 10) || 3600));
+    const rawPort = parseInt(req.body?.port || (provider === 'ollama' ? '11434' : '1234'), 10);
+    const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : (provider === 'ollama' ? 11434 : 1234);
 
     if (!model) {
       return res.status(400).json({ success: false, error: 'Model identifier is required' });
     }
+    if (!/^[a-zA-Z0-9._:/\\@+\- ]+$/.test(model)) {
+      return res.status(400).json({ success: false, error: 'Invalid characters in model identifier' });
+    }
 
     if (provider === 'lmstudio') {
-      const gpuArg = gpuOffload ? `--gpu ${gpuOffload}` : '--gpu max';
-      const ctxArg = contextLength ? `-c ${contextLength}` : '';
-      const ttlArg = ttl ? `--ttl ${ttl}` : '--ttl 3600';
-      const cmd = `lms load "${model}" ${gpuArg} ${ctxArg} ${ttlArg} -y`;
+      // STRICT VRAM GUARD: Evict competing Ollama and GGUF runtimes
+      await evictGpuVramExcept('lmstudio');
 
-      console.log(`[LocalAI] Executing LM Studio Load: ${cmd}`);
-      exec(cmd, { timeout: 120000 }, (err, stdout, stderr) => {
-        if (err) {
-          console.error(`[LocalAI Load Error]`, stderr || stdout || err.message);
-          return res.status(500).json({
-            success: false,
-            error: stderr || stdout || err.message,
-            command: cmd
+      const lmsEnv = getLmStudioEnv();
+      const lmsExePath = lmsEnv.lmsExe || 'lms';
+      const rawGpu = String(gpuOffload ?? 'max').trim();
+      const safeGpu = /^(max|off|[0-9]*\.?[0-9]+)$/i.test(rawGpu) ? rawGpu : 'max';
+      const loadArgs = ['load', model, '--gpu', safeGpu, '-c', String(contextLength), '--ttl', String(ttl), '-y'];
+
+      // Unload existing models safely via execFile (no shell interpolation)
+      execFile(lmsExePath, ['unload', '--all'], { cwd: os.homedir(), env: lmsEnv.env, shell: false }, () => {
+        console.log(`[LocalAI] Executing LM Studio Load: ${lmsExePath} ${loadArgs.join(' ')}`);
+        execFile(lmsExePath, loadArgs, { timeout: 120000, env: lmsEnv.env, cwd: os.homedir(), shell: false }, (err, stdout, stderr) => {
+          if (err) {
+            console.error(`[LocalAI Load Error]`, stderr || stdout || err.message);
+            return res.status(500).json({
+              success: false,
+              error: stderr || stdout || err.message,
+              command: `${lmsExePath} ${loadArgs.join(' ')}`
+            });
+          }
+          res.json({
+            success: true,
+            message: `Model "${model}" successfully loaded in LM Studio (Context: ${contextLength}, GPU Offload: ${safeGpu})`,
+            output: (stdout || '').trim(),
+            command: `${lmsExePath} ${loadArgs.join(' ')}`
           });
-        }
-        res.json({
-          success: true,
-          message: `Model "${model}" successfully loaded in LM Studio (Context: ${contextLength}, GPU Offload: ${gpuOffload})`,
-          output: (stdout || '').trim(),
-          command: cmd
         });
       });
     } else if (provider === 'ollama') {
+      // STRICT VRAM GUARD: Evict competing LM Studio and GGUF runtimes
+      await evictGpuVramExcept('ollama');
+
       // Warm up Ollama model with custom context length, GPU layers, and CPU threads
-      let numGpu = gpuOffload === 'max' ? 99 : gpuOffload === 'off' ? 0 : typeof gpuOffload === 'number' ? gpuOffload : 99;
+      const parsedGpu = Number(gpuOffload);
+      let numGpu = gpuOffload === 'max'
+        ? 99
+        : gpuOffload === 'off'
+          ? 0
+          : Number.isFinite(parsedGpu)
+            ? (parsedGpu > 0 && parsedGpu <= 1 ? Math.round(parsedGpu * 99) : Math.max(0, Math.min(999, Math.round(parsedGpu))))
+            : 99;
       const rootUrl = `http://127.0.0.1:${port}`;
       console.log(`[LocalAI] Pre-loading Ollama model "${model}" with num_ctx=${contextLength}, num_gpu=${numGpu}, num_thread=${cpuThreads}`);
 
@@ -1487,18 +1763,23 @@ async function startServer() {
   app.post('/api/local-ai/unload-model', async (req, res) => {
     const provider = ((req.body?.provider || req.query?.provider as string) || 'all').toLowerCase();
     const model = (req.body?.model || '').trim();
+    const rawPort = parseInt((req.body?.port as string) || '11434', 10);
+    const ollamaPort = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 11434;
 
-    if (provider === 'ollama') {
+    if (model && !/^[a-zA-Z0-9._:/\\@+\- ]+$/.test(model)) {
+      return res.status(400).json({ success: false, error: 'Invalid characters in model identifier' });
+    }
+
+    if (provider === 'ollama' || provider === 'all') {
       try {
-        // Query running models from Ollama
-        const psRes = await fetch('http://127.0.0.1:11434/api/ps');
+        const psRes = await fetch(`http://127.0.0.1:${ollamaPort}/api/ps`);
         if (psRes.ok) {
           const psData = await psRes.json();
           const runningModels = Array.isArray(psData.models) ? psData.models : [];
           for (const m of runningModels) {
             const mName = m.name || m.model;
             if (!model || model === mName) {
-              await fetch('http://127.0.0.1:11434/api/generate', {
+              await fetch(`http://127.0.0.1:${ollamaPort}/api/generate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ model: mName, keep_alive: 0 })
@@ -1506,19 +1787,28 @@ async function startServer() {
             }
           }
         }
-        return res.json({
-          success: true,
-          message: model ? `Ollama model "${model}" unloaded.` : 'All Ollama models unloaded from VRAM.'
-        });
+        if (provider === 'ollama') {
+          return res.json({
+            success: true,
+            message: model ? `Ollama model "${model}" unloaded.` : 'All Ollama models unloaded from VRAM.'
+          });
+        }
       } catch (err: any) {
-        return res.status(500).json({ success: false, error: err.message });
+        if (provider === 'ollama') {
+          return res.status(500).json({ success: false, error: err.message });
+        }
       }
     }
 
-    // Default LM Studio unload
-    const cmd = model ? `lms unload "${model}"` : 'lms unload --all';
-    exec(cmd, { timeout: 30000 }, (err, stdout, stderr) => {
+    // LM Studio unload (safe execFile without shell string interpolation)
+    const lmsEnv = getLmStudioEnv();
+    const lmsExePath = lmsEnv.lmsExe || 'lms';
+    const args = model ? ['unload', model] : ['unload', '--all'];
+    execFile(lmsExePath, args, { timeout: 30000, env: lmsEnv.env, shell: false }, (err, stdout, stderr) => {
       if (err) {
+        if (provider === 'all') {
+          return res.json({ success: true, message: 'Ollama unloaded; LM Studio CLI returned non-zero (possibly not running).' });
+        }
         return res.status(500).json({ success: false, error: stderr || stdout || err.message });
       }
       res.json({
@@ -2070,7 +2360,6 @@ async function startServer() {
   }
 
   async function readModbusTag(tag: any, connection: any): Promise<any> {
-    console.log('readModbusTag called from:', new Error().stack);
     const host = normalizeHost(connection?.host);
     const port = Number(connection?.port) || 502;
     const unitId = Number((tag?.slaveId !== undefined && tag?.slaveId !== null && tag?.slaveId !== 0) ? tag.slaveId : (connection?.unitId || 1));
@@ -2203,10 +2492,11 @@ async function startServer() {
       const regType = tag.registerType || 'holding_register';
 
       if (regType === 'coil') {
+        const boolVal = parsePlcBool(value);
         if (useSingleCoil) {
-          await client.writeSingleCoil(registerAddr, Boolean(value));
+          await client.writeSingleCoil(registerAddr, boolVal);
         } else {
-          await client.writeMultipleCoils(registerAddr, [Boolean(value)]);
+          await client.writeMultipleCoils(registerAddr, [boolVal]);
         }
       } else {
         const numVal = Number(value) || 0;
@@ -2490,8 +2780,17 @@ async function startServer() {
 
             // Process Coils / Discrete Inputs
             if (block.registerType === 'coil' || block.registerType === 'discrete_input') {
-              const valArray = res.response.body.valuesAsArray || res.response.body.values;
+              const valArray = res.response.body.valuesAsArray || res.response.body.values || [];
               for (const tagMeta of block.tags) {
+                if (tagMeta.offset >= valArray.length) {
+                  results.push({
+                    tagId: tagMeta.tag.tagId,
+                    value: null,
+                    quality: 'bad',
+                    qualityText: 'Short Modbus bit response'
+                  });
+                  continue;
+                }
                 const bitVal = valArray[tagMeta.offset];
                 results.push({
                   tagId: tagMeta.tag.tagId,
@@ -2515,7 +2814,18 @@ async function startServer() {
                 if (dataType === 'int32' || dataType === 'uint32' || dataType === 'float') wordCount = 2;
                 if (dataType === 'double') wordCount = 4;
 
-                const slice = buf.subarray(tagMeta.offset * 2, (tagMeta.offset + wordCount) * 2);
+                const startByte = tagMeta.offset * 2;
+                const endByte = (tagMeta.offset + wordCount) * 2;
+                if (endByte > buf.length) {
+                  results.push({
+                    tagId: tagMeta.tag.tagId,
+                    value: null,
+                    quality: 'bad',
+                    qualityText: `Short Modbus register buffer (${buf.length}B < ${endByte}B)`
+                  });
+                  continue;
+                }
+                const slice = buf.subarray(startByte, endByte);
                 const parsed = applyModbusSwaps(slice, dataType, tagMeta.byteSwap, tagMeta.wordSwap, tagMeta.dwordSwap);
                 console.log(`[BatchRead] Parsed tag ${tagMeta.tag.tagId} from block ${block.startAddress} offset ${tagMeta.offset}: ${parsed}`);
 
@@ -2673,33 +2983,38 @@ async function startServer() {
 
     for (const block of blocks) {
       try {
-        for (const tagMeta of block.tags) {
-          const val = await driver.readTag(tagMeta.tag.tag, connection);
-          results.push({
-            tagId: tagMeta.tag.tagId,
-            value: val,
-            quality: 'good',
-            qualityText: 'Good'
-          });
-        }
+        const blockResults = await driver.readBlock(block, connection);
+        results.push(...blockResults);
       } catch (err: any) {
+        console.warn(`[BatchRead:Melsec] Block read failed: ${err.message}`);
         for (const tagMeta of block.tags) {
-          results.push({
-            tagId: tagMeta.tag.tagId,
-            value: null,
-            quality: 'bad',
-            qualityText: err.message || 'MELSEC read error',
-            error: err.message
-          });
+          try {
+            const val = await driver.readTag(tagMeta.tag.tag, connection);
+            results.push({
+              tagId: tagMeta.tag.tagId,
+              value: val,
+              quality: 'good',
+              qualityText: 'Good'
+            });
+          } catch (singleErr: any) {
+            results.push({
+              tagId: tagMeta.tag.tagId,
+              value: null,
+              quality: 'bad',
+              qualityText: singleErr.message || 'MELSEC read error',
+              error: singleErr.message
+            });
+          }
         }
       }
     }
 
+    const hasFailures = results.some(r => r.quality === 'bad');
     if (connectionId) {
       updateConnectionHealth(connectionId, {
-        connectionState: 'connected',
-        consecutiveFailureCount: 0,
-        lastError: undefined
+        connectionState: hasFailures ? (results.every(r => r.quality === 'bad') ? 'disconnected' : 'error') : 'connected',
+        consecutiveFailureCount: hasFailures ? 1 : 0,
+        lastError: hasFailures ? (results.find(r => r.error)?.error || 'MELSEC read failure') : undefined
       });
     }
 
@@ -2745,11 +3060,12 @@ async function startServer() {
       }
     }
 
+    const hasFailures = results.some(r => r.quality === 'bad');
     if (connectionId) {
       updateConnectionHealth(connectionId, {
-        connectionState: 'connected',
-        consecutiveFailureCount: 0,
-        lastError: undefined
+        connectionState: hasFailures ? (results.every(r => r.quality === 'bad') ? 'disconnected' : 'error') : 'connected',
+        consecutiveFailureCount: hasFailures ? 1 : 0,
+        lastError: hasFailures ? (results.find(r => r.error)?.error || 'MELSEC read failure') : undefined
       });
     }
 
@@ -2790,11 +3106,12 @@ async function startServer() {
       }
     }
 
+    const hasFailures = results.some(r => r.quality === 'bad');
     if (connectionId) {
       updateConnectionHealth(connectionId, {
-        connectionState: 'connected',
-        consecutiveFailureCount: 0,
-        lastError: undefined
+        connectionState: hasFailures ? (results.every(r => r.quality === 'bad') ? 'disconnected' : 'error') : 'connected',
+        consecutiveFailureCount: hasFailures ? 1 : 0,
+        lastError: hasFailures ? (results.find(r => r.error)?.error || 'MELSEC read failure') : undefined
       });
     }
 
@@ -2914,9 +3231,183 @@ async function startServer() {
   const serverHistorian = ServerHistorian.getInstance();
   const serverAlarmEngine = ServerAlarmEngine.getInstance();
   const serverReportEngine = new ServerReportEngine(serverHistorian);
+  const udmEngine = UdmSqliteEngine.getInstance();
+  udmEngine.setCallbacks({
+    onHistorianSample: (sample) => {
+      const trimmed = String(sample.value ?? '').trim().toLowerCase();
+      let val: any = sample.value;
+      if (trimmed === 'true') val = 1;
+      else if (trimmed === 'false') val = 0;
+      else {
+        const num = parseFloat(sample.value);
+        if (!isNaN(num)) val = num;
+      }
+      serverHistorian.recordTag(
+        sample.tagId,
+        val,
+        sample.quality as any,
+        sample.logMode,
+        new Date(sample.recordedAt).getTime()
+      );
+    },
+    onTagUpdated: (tag) => {
+      serverReportEngine.evaluateTagChange(tag.tagId, tag.value, 'good');
+      if (tag.path) {
+        serverReportEngine.evaluateTagChange(tag.path, tag.value, 'good');
+      }
+      const payload = JSON.stringify({
+        type: 'static_tag_updated',
+        tagId: tag.tagId,
+        path: tag.path,
+        value: tag.value,
+        dataType: tag.dataType,
+        timestamp: tag.updatedAt
+      });
+      driverWss.clients.forEach((client: any) => {
+        if (client.readyState === 1 /* WebSocket.OPEN */) {
+          client.send(payload);
+        }
+      });
+    }
+  });
+  udmEngine.startSchedulerLoop();
+
+  // ─── TASC Data Registers, SQLite Static Tags, Scheduler & Trigger REST API ──────────────────
+  app.get('/api/udm/static-tags', (_req, res) => {
+    try {
+      res.json({ success: true, tags: udmEngine.getAllStaticTags() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/udm/static-tags', (req, res) => {
+    try {
+      const saved = udmEngine.upsertStaticTag(req.body);
+      res.json({ success: true, tag: saved });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/udm/static-tags/:id', (req, res) => {
+    try {
+      udmEngine.deleteStaticTag(req.params.id);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/udm/registers', (_req, res) => {
+    try {
+      res.json({ success: true, registers: udmEngine.getAllRegisters() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/udm/registers', (req, res) => {
+    try {
+      const saved = udmEngine.upsertRegister(req.body);
+      res.json({ success: true, register: saved });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/udm/registers/:id', (req, res) => {
+    try {
+      udmEngine.deleteRegister(req.params.id);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/udm/schedules', (_req, res) => {
+    try {
+      res.json({ success: true, schedules: udmEngine.getAllSchedules() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/udm/schedules', (req, res) => {
+    try {
+      const saved = udmEngine.upsertSchedule(req.body);
+      res.json({ success: true, schedule: saved });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/udm/schedules/:id/run', (req, res) => {
+    try {
+      const sched = udmEngine.runScheduleNow(req.params.id);
+      res.json({ success: true, schedule: sched });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/udm/schedules/:id', (req, res) => {
+    try {
+      udmEngine.deleteSchedule(req.params.id);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/udm/triggers', (_req, res) => {
+    try {
+      res.json({ success: true, triggers: udmEngine.getAllTriggers() });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/udm/triggers', (req, res) => {
+    try {
+      const saved = udmEngine.upsertTrigger(req.body);
+      res.json({ success: true, trigger: saved });
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post('/api/udm/triggers/:id/fire', (req, res) => {
+    try {
+      const trg = udmEngine.fireTriggerNow(req.params.id, req.body?.value);
+      res.json({ success: true, trigger: trg });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.delete('/api/udm/triggers/:id', (req, res) => {
+    try {
+      udmEngine.deleteTrigger(req.params.id);
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.get('/api/udm/historian-samples', (req, res) => {
+    try {
+      const tagId = req.query.tagId as string | undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : 100;
+      res.json({ success: true, samples: udmEngine.getHistorianSamples(tagId, limit) });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
 
   // Broadcast real-time alarm state transitions to all connected WebSocket clients
   serverAlarmEngine.on('alarm_event', (eventData: any) => {
+    serverReportEngine.evaluateAlarmEvent(eventData);
     const payload = JSON.stringify({
       type: 'alarm_event',
       ...eventData
@@ -2926,6 +3417,23 @@ async function startServer() {
         client.send(payload);
       }
     });
+  });
+
+  // Known Historian & SQLite Tags Listing (for TagPickerModal and reporting)
+  app.get('/api/historian/tags', (_req, res) => {
+    try {
+      const historianTags = serverHistorian.getConfiguredTagIds();
+      const staticTags = udmEngine.getAllStaticTags();
+      const registers = udmEngine.getAllRegisters();
+      res.json({
+        success: true,
+        historianTags,
+        staticTags,
+        registers
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
   });
 
   // Historian Query API (Raw & Time-Bucket Downsampled)
@@ -3162,7 +3670,7 @@ async function startServer() {
     }
   });
 
-  // Async Generate Report on demand
+  // Generate Report on demand (awaits execution so client receives real jobId, status & errors)
   app.post('/api/reports/generate', async (req, res) => {
     try {
       const { reportId, fromMs, toMs, config: inlineConfig } = req.body;
@@ -3173,16 +3681,18 @@ async function startServer() {
 
       const from = Number(fromMs) || (Date.now() - 24 * 3600000);
       const to = Number(toMs) || Date.now();
+      if (from >= to) {
+        return res.status(400).json({ success: false, error: 'From timestamp must be earlier than To timestamp.' });
+      }
 
-      // Execute report asynchronously
-      serverReportEngine.executeReport(config, from, to, { isScheduled: false, triggerType: 'manual' }).catch(err => {
-        console.error('[Server] Report generation failed:', err.message);
-      });
-
+      const job = await serverReportEngine.executeReport(config, from, to, { isScheduled: false, triggerType: 'manual' });
       res.json({
         success: true,
-        status: 'generating',
-        message: 'Report generation started.'
+        status: job.status,
+        jobId: job.jobId,
+        rowCount: job.rowCount,
+        job,
+        message: `Report "${config.reportName}" generated (${job.rowCount ?? 0} rows).`
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err.message });
@@ -3201,20 +3711,67 @@ async function startServer() {
     }
   });
 
-  // Secure Download by opaque Job ID (Prevents path traversal)
-  app.get('/api/reports/download/:jobId', (req, res) => {
+  // Delete a report job from history (and clean up generated artifacts on disk)
+  app.delete('/api/reports/history/:jobId', (req, res) => {
+    try {
+      const success = serverReportEngine.deleteJob(req.params.jobId);
+      res.json({ success });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Mark all server report jobs as read
+  app.post('/api/reports/history/mark-read', (_req, res) => {
+    try {
+      const updated = serverReportEngine.markAllRead();
+      res.json({ success: true, updated });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Secure Download by opaque Job ID (Strict format check - renders missing format on demand if possible)
+  app.get('/api/reports/download/:jobId', async (req, res) => {
     try {
       const jobId = req.params.jobId;
-      const format = (req.query.format as string) || 'xlsx';
+      const format = ((req.query.format as string) || 'xlsx').toLowerCase();
       const job = serverReportEngine.getJobById(jobId);
 
       if (!job) {
         return res.status(404).json({ success: false, error: 'Report job not found.' });
       }
 
-      const fileMeta = job.generatedFiles?.find(f => f.format === format) || job.generatedFiles?.[0];
+      let fileMeta = job.generatedFiles?.find(f => f.format.toLowerCase() === format);
+
+      // Legacy job repair: if the requested format wasn't generated for an older job, rebuild from config if still present
+      if ((!fileMeta || !fileMeta.path || !fs.existsSync(fileMeta.path)) && job.reportId) {
+        const cfg = serverReportEngine.getConfigById(job.reportId);
+        if (cfg && (format === 'xlsx' || format === 'pdf' || format === 'csv' || format === 'html')) {
+          const dataset = await serverReportEngine.buildUnifiedDataset(cfg, job.fromMs, job.toMs);
+          let buf: Buffer | null = null;
+          if (format === 'xlsx') buf = await serverReportEngine.renderXlsx(dataset);
+          else if (format === 'pdf') buf = await serverReportEngine.renderPdf(dataset);
+          else if (format === 'csv') buf = Buffer.from(serverReportEngine.renderCsv(dataset), 'utf8');
+          else if (format === 'html') buf = Buffer.from(serverReportEngine.renderHtml(dataset), 'utf8');
+
+          if (buf) {
+            const safeBaseName = cfg.reportName.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const outDir = path.join(getTascDataDir(), 'reports', jobId);
+            fs.mkdirSync(outDir, { recursive: true });
+            const filename = `${safeBaseName}.${format}`;
+            const outPath = path.join(outDir, filename);
+            fs.writeFileSync(outPath, buf);
+            fileMeta = { format, filename, path: outPath, sizeBytes: buf.length };
+            job.generatedFiles = [...(job.generatedFiles || []).filter(f => f.format !== format), fileMeta];
+            if (format === 'html') job.htmlContent = buf.toString('utf8');
+            serverReportEngine.saveJob(job);
+          }
+        }
+      }
+
       if (!fileMeta || !fileMeta.path || !fs.existsSync(fileMeta.path)) {
-        return res.status(404).json({ success: false, error: 'Generated report file not found on disk.' });
+        return res.status(404).json({ success: false, error: `Report file for format "${format}" not found.` });
       }
 
       res.download(fileMeta.path, fileMeta.filename);
@@ -3369,11 +3926,26 @@ async function startServer() {
     }
   });
 
+  // Project Configuration Read API
+  app.get('/api/project/config', (req, res) => {
+    try {
+      const configPath = getTascConfigPath();
+      if (fs.existsSync(configPath)) {
+        const configData = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+        res.json({ success: true, config: configData });
+      } else {
+        res.json({ success: true, config: null });
+      }
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // Project Configuration Deployment API (Saves project tags/connections & re-syncs services)
   app.post('/api/project/deploy', (req, res) => {
     try {
       const { tags, connections, driverTags, driverConnections } = req.body;
-      const configPath = path.join(process.cwd(), 'tasc_core_config.json');
+      const configPath = getTascConfigPath();
 
       const allDriverTags: any[] = [];
       const allDriverConns: any[] = [];
@@ -3411,19 +3983,25 @@ async function startServer() {
         fs.writeFileSync(configPath, newConfigStr, 'utf8');
       }
 
-      // Sync to PollingManager
-      const subs = allDriverTags.map((tag: any) => {
-        const conn = allDriverConns.find((c: any) => c.connectionId === tag.connectionId || c.id === tag.connectionId);
-        return {
-          tagId: tag.tagId || tag.id,
-          protocol: (tag.protocol || conn?.protocol || '').toLowerCase(),
-          pollRate: Number(tag.pollRate || tag.scanRate || conn?.pollRate) || 1000,
-          tag,
-          connection: conn
-        };
-      });
+      // Sync to PollingManager (replace active polling list so deleted/disabled tags stop polling)
+      const subs = allDriverTags
+        .filter((tag: any) => {
+          if (tag.enabled === false) return false;
+          const conn = allDriverConns.find((c: any) => c.connectionId === tag.connectionId || c.id === tag.connectionId);
+          return !conn || conn.enabled !== false;
+        })
+        .map((tag: any) => {
+          const conn = allDriverConns.find((c: any) => c.connectionId === tag.connectionId || c.id === tag.connectionId);
+          return {
+            tagId: tag.tagId || tag.id,
+            protocol: (tag.protocol || conn?.protocol || '').toLowerCase(),
+            pollRate: Number(tag.pollRate || tag.scanRate || conn?.pollRate) || 1000,
+            tag,
+            connection: conn
+          };
+        });
 
-      pollingManager.syncTags(subs, true);
+      pollingManager.syncTags(subs, false);
 
       // Auto-configure historian & alarms
       for (const tag of allDriverTags) {
@@ -3470,7 +4048,7 @@ async function startServer() {
   });
 
   try {
-    const configPath = path.join(process.cwd(), 'tasc_core_config.json');
+    const configPath = getTascConfigPath();
     if (fs.existsSync(configPath)) {
       const configData = fs.readFileSync(configPath, 'utf8');
       const config = JSON.parse(configData);
@@ -3563,7 +4141,7 @@ async function startServer() {
       }));
     }
 
-    ws.on('message', (rawMsg: Buffer) => {
+    ws.on('message', async (rawMsg: Buffer) => {
       try {
         const msg = JSON.parse(rawMsg.toString());
 
@@ -3585,6 +4163,99 @@ async function startServer() {
           return;
         }
 
+        if (msg.type === 'write' && msg.tagId) {
+          const { tagId, connectionId, value } = msg;
+          let tag = msg.tag;
+          let connection = msg.connection;
+
+          // If not provided in payload, look up from core config
+          if (!tag || !connection) {
+            const configPath = getTascConfigPath();
+            if (fs.existsSync(configPath)) {
+              try {
+                const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+                if (!tag && Array.isArray(cfg.driverTags)) {
+                  tag = cfg.driverTags.find((t: any) => t.tagId === tagId || t.tagName === tagId);
+                }
+                if (!connection && Array.isArray(cfg.driverConnections)) {
+                  const connId = connectionId || tag?.connectionId;
+                  connection = cfg.driverConnections.find((c: any) => c.connectionId === connId);
+                }
+              } catch { }
+            }
+          }
+
+          if (tag) {
+            const protocol = (tag.protocol || connection?.protocol || '').toLowerCase();
+            const conn = connection || { host: '192.168.1.90', port: 5007 };
+            console.log(`[DriverBridge] Executing write: Tag ${tag.tagName || tag.tagId} (${protocol}) = ${value}`);
+
+            try {
+              if (protocol === 'melsec') {
+                await MelsecDriver.getInstance().writeTag(tag, conn, value);
+              } else if (protocol === 's7') {
+                await SiemensS7Driver.getInstance().writeTag(tag, conn, value);
+              } else if (protocol === 'iec61850') {
+                await Iec61850Driver.getInstance().writeTag(tag, conn, value);
+              } else if (protocol === 'ethernet_ip') {
+                await EthernetIpDriver.getInstance().writeTag(tag, conn, value);
+              } else if (protocol === 'profinet') {
+                await ProfinetDriver.getInstance().writeTag(conn, tag, value);
+              } else if (protocol === 'profibus') {
+                await ProfibusDriver.getInstance().writeTag(conn, tag, value);
+              } else if (protocol === 'modbus' || protocol === 'modbus_tcp' || protocol === 'modbus_rtu') {
+                await writeModbusTag(tag, conn, value);
+              } else if (protocol === 'opcua' || protocol === 'opc_ua') {
+                await writeOpcUaTag(tag, conn, value);
+              } else {
+                // Never report success for a write no driver performed
+                throw new Error(`Write not supported for protocol "${protocol || 'unknown'}"`);
+              }
+
+              // Update cache and broadcast immediately to all connected clients
+              const boolVal = typeof value === 'boolean' ? value : (value === '1' || value === 1 || String(value).toLowerCase() === 'true');
+              const finalVal = (tag.dataType === 'boolean' || (tag.melsecAddress && (tag.melsecAddress.startsWith('M') || tag.melsecAddress.startsWith('Y') || tag.melsecAddress.startsWith('X')))) ? boolVal : value;
+
+              pollingManager.updateCacheAndEmit(tag.tagId, finalVal, 'good', 'Good', new Date().toISOString());
+
+              ws.send(JSON.stringify({
+                type: 'write_result',
+                success: true,
+                tagId,
+                value: finalVal,
+                ...(msg.requestId ? { requestId: msg.requestId } : {})
+              }));
+            } catch (err: any) {
+              console.error(`[DriverBridge] Write error for tag ${tagId}:`, err.message);
+              ws.send(JSON.stringify({
+                type: 'write_result',
+                success: false,
+                tagId,
+                error: err.message,
+                ...(msg.requestId ? { requestId: msg.requestId } : {})
+              }));
+            }
+          } else {
+            console.warn(`[DriverBridge] Write failed: Tag ${tagId} not found`);
+            ws.send(JSON.stringify({
+              type: 'write_result',
+              success: false,
+              tagId,
+              error: 'Tag not found',
+              ...(msg.requestId ? { requestId: msg.requestId } : {})
+            }));
+          }
+          return;
+        }
+
+        if (msg.type === 'unsubscribe_all') {
+          (ws as any).subscriptions = new Set();
+          activeIntervals.forEach((timer) => clearInterval(timer));
+          activeIntervals.clear();
+          pollingManager.syncTags([], false);
+          return;
+        }
+
         if (msg.type === 'subscribe' && Array.isArray(msg.subscriptions)) {
           // Track subscriptions for this specific WebSocket client
           (ws as any).subscriptions = new Set(msg.subscriptions.map((s: any) => s.tagId));
@@ -3593,7 +4264,7 @@ async function startServer() {
           activeIntervals.clear();
 
           console.log(`[DriverBridge] Received subscribe for ${msg.subscriptions.length} tag(s), handing off to PollingManager...`);
-          pollingManager.syncTags(msg.subscriptions, true);
+          pollingManager.syncTags(msg.subscriptions, false);
 
           // Trigger immediate send of all currently cached values
           if (ws.readyState === 1 /* WebSocket.OPEN */) {
@@ -3872,6 +4543,9 @@ async function startServer() {
             '**/*.tmp',
             '**/installer_output/**',
             '**/bridge_dist/**',
+            '**/src-tauri/**',
+            '**/staging_tauri/**',
+            '**/staging_bridge/**',
             '**/*.sqlite*',
             '**/*.db',
             /[\\/]data[\\/]/,
@@ -3886,27 +4560,43 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))
-      ? path.join(process.cwd(), 'dist')
-      : fs.existsSync(path.join(appDir, 'index.html'))
-      ? appDir
-      : path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath, {
-      setHeaders: (res, filePath) => {
-        if (filePath.endsWith('.woff2')) {
-          res.setHeader('Content-Type', 'font/woff2');
-          res.setHeader('Access-Control-Allow-Origin', '*');
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-        } else if (filePath.endsWith('.woff')) {
-          res.setHeader('Content-Type', 'font/woff');
-          res.setHeader('Access-Control-Allow-Origin', '*');
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    const distPath = fs.existsSync(path.join(installDir, 'dist', 'index.html'))
+      ? path.join(installDir, 'dist')
+      : fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))
+        ? path.join(process.cwd(), 'dist')
+        : fs.existsSync(path.join(appDir, 'index.html'))
+          ? appDir
+          : path.join(process.cwd(), 'dist');
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.use(express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.woff2')) {
+            res.setHeader('Content-Type', 'font/woff2');
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (filePath.endsWith('.woff')) {
+            res.setHeader('Content-Type', 'font/woff');
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
         }
-      }
-    }));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
+      }));
+      app.get('*', (req, res) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      // Headless Edge Bridge mode (no frontend bundle packaged)
+      app.get('/', (req, res) => {
+        res.json({
+          status: 'ONLINE',
+          service: 'TASC Edge Bridge Hardware Gateway',
+          port: PORT,
+          wsBridge: `ws://127.0.0.1:${PORT}/api/driver-bridge`,
+          mqttTcpBridge: `ws://127.0.0.1:${PORT}/api/mqtt-tcp-bridge`
+        });
+      });
+    }
   }
 
   server.listen(PORT, '0.0.0.0', () => {

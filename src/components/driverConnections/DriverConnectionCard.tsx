@@ -36,10 +36,34 @@ export const DriverConnectionCard: React.FC<DriverConnectionCardProps> = ({
             )}
           </div>
           <p className="text-xs text-slate-400 mt-0.5 font-mono">
-            {conn.host && `${conn.host}:${conn.port}`}
-            {conn.portPath && `${conn.portPath} (${conn.baudRate || 9600}-${conn.dataBits || 8}-${(conn.parity || 'none')[0].toUpperCase()}-${conn.stopBits || 1})`}
-            {conn.endpointUrl && conn.endpointUrl}
-            {conn.unitId !== undefined && ` · Unit ID: ${conn.unitId}`}
+            {(() => {
+              switch (conn.protocol) {
+                case 'melsec':
+                  return `${conn.host || '127.0.0.1'}:${conn.port || 5007} · Frame: ${conn.melsecFrame || '3e_binary'} · Series: ${conn.melsecSeries?.toUpperCase() || 'IQ-F'}`;
+                case 's7':
+                  return `${conn.host || '127.0.0.1'}:${conn.port || 102} · Rack: ${conn.rack ?? 0} · Slot: ${conn.slot ?? 1} · Model: ${conn.s7Model?.toUpperCase() || 'S7-1500'}`;
+                case 'ethernet_ip':
+                  return `${conn.host || '127.0.0.1'}:${conn.port || 44818} · Slot: ${conn.cipSlot ?? 0} · CPU: ${conn.eipCpuType || 'CompactLogix'}`;
+                case 'profinet':
+                  return `${conn.profinetIp || conn.host || '192.168.0.10'} · Station: ${conn.profinetStationName || 'io-device-1'}`;
+                case 'profibus':
+                  return `${conn.host || '192.168.0.1'}:${conn.port || 502} · Node: ${conn.profibusNodeAddress ?? 3}`;
+                case 'iec61850':
+                  return `${conn.host || '127.0.0.1'}:${conn.mmsPort || 102} · IED: ${conn.iedName || 'IED1'}`;
+                case 'opcua':
+                case 'opcda':
+                  return `${conn.endpointUrl || 'opc.tcp://127.0.0.1:4840'}`;
+                case 'modbus_tcp':
+                  return `${conn.host || '127.0.0.1'}:${conn.port || 502} · Unit ID: ${conn.unitId ?? 1}`;
+                case 'modbus_rtu':
+                case 'rs485':
+                case 'rs232':
+                case 'usb_serial':
+                  return `${conn.portPath || 'COM1'} (${conn.baudRate || 9600}-${conn.dataBits || 8}-${(conn.parity || 'none')[0].toUpperCase()}-${conn.stopBits || 1}) · Unit ID: ${conn.unitId ?? 1}`;
+                default:
+                  return conn.host ? `${conn.host}:${conn.port || 8080}` : (conn.portPath || conn.endpointUrl || 'Configured');
+              }
+            })()}
           </p>
         </div>
       </div>

@@ -112,6 +112,9 @@ export class AssetManager {
         mesh.castShadow = true;
         group.add(mesh);
       };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+      };
       img.src = url;
     }
 

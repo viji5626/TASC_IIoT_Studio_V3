@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { getTascDataFile } from '../../utils/appPaths';
 
 export interface RateLimitAttempt {
   count: number;
@@ -24,7 +25,7 @@ export interface SecurityLockoutStore {
   auditTrail: SecurityAuditEntry[];
 }
 
-const LOCKOUT_FILE = path.join(process.cwd(), 'data', 'security_lockouts.json');
+const LOCKOUT_FILE = getTascDataFile('security_lockouts.json');
 
 // Configuration
 export const RATE_LIMIT_CONFIG = {

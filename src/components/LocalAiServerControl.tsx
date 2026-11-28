@@ -91,7 +91,7 @@ export const LocalAiServerControl: React.FC<LocalAiServerControlProps> = ({
   const title = isOllama ? 'Ollama Local Edge Server' : 'LM Studio Local Server';
   const cmdHint = isOllama
     ? `set OLLAMA_ORIGINS=* && ollama serve`
-    : `lms server start --cors --port ${targetPort}`;
+    : `lms server start`;
 
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
@@ -276,14 +276,14 @@ export const LocalAiServerControl: React.FC<LocalAiServerControlProps> = ({
               setActionMessage(`Server is now online on port ${targetPort}!`);
               if (fastPollingRef.current) clearInterval(fastPollingRef.current);
               setTimeout(() => setActionMessage(null), 4000);
-            } else if (attempts >= 15) {
+            } else if (attempts >= 25) {
               if (fastPollingRef.current) clearInterval(fastPollingRef.current);
               setStatus('offline');
               setActionMessage(null);
               setErrorMessage('Server took longer than expected to report online. Please check the opened CMD terminal window.');
             }
           } catch (e) {
-            if (attempts >= 15 && fastPollingRef.current) {
+            if (attempts >= 25 && fastPollingRef.current) {
               clearInterval(fastPollingRef.current);
               setStatus('offline');
             }

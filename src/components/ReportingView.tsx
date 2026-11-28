@@ -21,6 +21,11 @@ interface Props {
 
 type ReportingTab = 'custom' | 'template' | 'ai_reports' | 'history';
 
+function toLocalDateTimeInput(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPromptPreset }) => {
   const [activeTab, setActiveTab] = useState<ReportingTab>('custom');
   const [history, setHistory] = useState<ReportJob[]>([]);
@@ -42,10 +47,11 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
   // Generate on-demand modal/form state
   const [generatingReport, setGeneratingReport] = useState<CustomReportDefinition | null>(null);
   const [genFromDate, setGenFromDate] = useState(() => {
-    const d = new Date(); d.setDate(d.getDate() - 1);
-    return d.toISOString().slice(0, 16);
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    return toLocalDateTimeInput(d);
   });
-  const [genToDate, setGenToDate] = useState(() => new Date().toISOString().slice(0, 16));
+  const [genToDate, setGenToDate] = useState(() => toLocalDateTimeInput(new Date()));
   const [isGenerating, setIsGenerating] = useState(false);
   const [genStatusMsg, setGenStatusMsg] = useState<string | null>(null);
 
@@ -62,18 +68,29 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
   }, []);
 
   const refreshHistory = useCallback(async () => {
+    const localJobs = getReportHistory();
+    let serverJobs: ReportJob[] = [];
     try {
       const res = await fetch('/api/reports/history');
       const data = await res.json();
       if (data.success && Array.isArray(data.history)) {
-        setHistory(data.history);
-      } else {
-        setHistory(getReportHistory());
+        serverJobs = data.history;
       }
     } catch {
-      setHistory(getReportHistory());
+      // Server unavailable — fall back to localStorage only
     }
-    setUnreadScheduledCount(getUnreadScheduledCount());
+
+    // Merge server SQLite jobs and client localStorage jobs (AI & Excel Template reports) without losing either
+    const mergedMap = new Map<string, ReportJob>();
+    for (const j of localJobs) mergedMap.set(j.jobId, j);
+    for (const j of serverJobs) mergedMap.set(j.jobId, j);
+    const merged = Array.from(mergedMap.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+
+    setHistory(merged);
+    const serverUnread = serverJobs.filter(j => j.isScheduled && j.unread).length;
+    setUnreadScheduledCount(getUnreadScheduledCount() + serverUnread);
   }, []);
 
   useEffect(() => {
@@ -92,6 +109,7 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
     setActiveTab(tab);
     if (tab === 'history') {
       markScheduledReportsRead();
+      fetch('/api/reports/history/mark-read', { method: 'POST' }).catch(() => {});
       setUnreadScheduledCount(0);
       refreshHistory();
     }
@@ -134,6 +152,11 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
     try {
       const fromMs = new Date(genFromDate).getTime();
       const toMs = new Date(genToDate).getTime();
+      if (!isFinite(fromMs) || !isFinite(toMs) || fromMs >= toMs) {
+        setGenStatusMsg('Error: From Date & Time must be earlier than To Date & Time.');
+        setIsGenerating(false);
+        return;
+      }
 
       const res = await fetch('/api/reports/generate', {
         method: 'POST',
@@ -146,15 +169,16 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
       });
 
       const data = await res.json();
-      if (data.success) {
-        setGenStatusMsg('Report generated successfully and added to Audit History.');
-        refreshHistory();
+      if (data.success && data.status !== 'error') {
+        setGenStatusMsg(data.message || 'Report generated successfully and added to Audit History.');
+        await refreshHistory();
         setTimeout(() => {
           setGeneratingReport(null);
           setGenStatusMsg(null);
-        }, 1500);
+        }, 1200);
       } else {
-        setGenStatusMsg(`Error: ${data.error}`);
+        setGenStatusMsg(`Error: ${data.error || 'Generation failed'}`);
+        await refreshHistory();
       }
     } catch (err: any) {
       setGenStatusMsg(`Generation failed: ${err.message}`);
@@ -162,9 +186,23 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
     setIsGenerating(false);
   };
 
+  const handleDeleteJob = useCallback(async (jobId: string) => {
+    deleteReportJob(jobId);
+    setHistory(prev => prev.filter(j => j.jobId !== jobId));
+    try {
+      await fetch(`/api/reports/history/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+    } catch {}
+  }, []);
+
   const handleViewReport = async (job: ReportJob) => {
     setPreviewJob(job);
-    const html = job.htmlContent || (await getStoredReportHtml(job.jobId));
+    let html = job.htmlContent || (await getStoredReportHtml(job.jobId));
+    if (!html && job.type !== 'ai_ondemand') {
+      try {
+        const res = await fetch(`/api/reports/download/${encodeURIComponent(job.jobId)}?format=html`);
+        if (res.ok) html = await res.text();
+      } catch {}
+    }
     if (html) {
       setPreviewHtml(html);
       setIsPreviewModalOpen(true);
@@ -423,7 +461,7 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
           <AiReportsTab
             history={history}
             onRefreshHistory={refreshHistory}
-            onDeleteJob={jobId => deleteReportJob(jobId)}
+            onDeleteJob={handleDeleteJob}
             onNavigate={onNavigate}
             onSelectPromptPreset={onSelectPromptPreset}
           />
@@ -536,9 +574,8 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
                     </div>
 
                     <div className="flex items-center space-x-2 shrink-0 self-end sm:self-center">
-                      {job.status === 'ready' && (
+                      {job.status === 'ready' && job.type === 'custom' && (
                         <div className="flex items-center space-x-1.5">
-                          {/* Direct Download buttons */}
                           <a
                             href={`/api/reports/download/${job.jobId}?format=xlsx`}
                             className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-emerald-950/40 text-emerald-400 border border-slate-700 transition-colors flex items-center space-x-1"
@@ -566,7 +603,7 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
                             <span>CSV</span>
                           </a>
 
-                          {job.htmlContent && (
+                          {(job.htmlContent || job.reportId) && (
                             <button
                               type="button"
                               onClick={() => handleViewReport(job)}
@@ -579,12 +616,30 @@ export const ReportingView: React.FC<Props> = ({ onBack, onNavigate, onSelectPro
                         </div>
                       )}
 
+                      {job.status === 'ready' && job.type === 'ai_ondemand' && (
+                        <button
+                          type="button"
+                          onClick={() => handleViewReport(job)}
+                          className="text-xs px-2.5 py-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 transition-all flex items-center space-x-1"
+                        >
+                          <i className="fas fa-eye text-xs" />
+                          <span>View</span>
+                        </button>
+                      )}
+
+                      {job.status !== 'ready' && (
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                          job.status === 'error'
+                            ? 'bg-red-950/60 border-red-800 text-red-400'
+                            : 'bg-amber-950/60 border-amber-800 text-amber-400'
+                        }`}>
+                          {job.status.toUpperCase()}
+                        </span>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => {
-                          deleteReportJob(job.jobId);
-                          setHistory(prev => prev.filter(j => j.jobId !== job.jobId));
-                        }}
+                        onClick={() => handleDeleteJob(job.jobId)}
                         className="p-1.5 w-8 h-8 rounded-lg bg-slate-800 hover:bg-red-950/40 text-slate-400 hover:text-red-400 border border-slate-700 transition-colors flex items-center justify-center"
                         title="Delete log record"
                       >

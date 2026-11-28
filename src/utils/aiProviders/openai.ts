@@ -1,4 +1,4 @@
-import { AiProviderAdapter, ChatChunk, ChatMessage, ToolDefinition } from './types';
+import { AiProviderAdapter, ChatChunk, ChatMessage, ToolDefinition, TOOLS_UNSUPPORTED_MARKER } from './types';
 import { parseSSELines, parseDeltaToolCalls } from '../streamParsing';
 
 export interface OpenAiConfig {
@@ -17,7 +17,7 @@ export interface OpenAiConfig {
   customHeaders?: Record<string, string>;
 }
 
-async function fetchWithProxyFallback(url: string, init?: RequestInit): Promise<Response> {
+export async function fetchWithProxyFallback(url: string, init?: RequestInit): Promise<Response> {
   const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
   const isLocalTarget = url.includes('localhost') || url.includes('127.0.0.1');
 
@@ -87,6 +87,36 @@ export function normalizeBaseUrl(raw: string): string {
   return url;
 }
 
+/** Converts internal chat messages to the OpenAI chat-completions message format. */
+export function toOpenAiMessages(messages: ChatMessage[]): any[] {
+  return messages.map(msg => {
+    if (msg.role === 'tool') {
+      return { role: 'tool', content: msg.content, tool_call_id: msg.toolCallId || 'call_default' };
+    }
+    if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
+      return {
+        role: 'assistant',
+        content: msg.content || null,
+        tool_calls: msg.toolCalls.map((tc, idx) => ({
+          id: tc.id || `call_${idx}_${Date.now()}`,
+          type: 'function',
+          function: { name: tc.name, arguments: tc.arguments || '{}' }
+        }))
+      };
+    }
+    if (msg.role === 'user' && msg.images && msg.images.length > 0) {
+      return {
+        role: 'user',
+        content: [
+          { type: 'text', text: msg.content || '' },
+          ...msg.images.map(img => ({ type: 'image_url', image_url: { url: img.dataUrl } }))
+        ]
+      };
+    }
+    return { role: msg.role, content: msg.content };
+  });
+}
+
 export function createOpenAiAdapter(config: OpenAiConfig): AiProviderAdapter {
   const adapterId = config.id || 'openai';
   const adapterLabel = config.label || 'OpenAI Compatible';
@@ -96,6 +126,7 @@ export function createOpenAiAdapter(config: OpenAiConfig): AiProviderAdapter {
     id: adapterId,
     label: adapterLabel,
     model: config.model,
+    contextLength: config.contextLength,
 
     async *sendStream(
       messages: ChatMessage[],
@@ -113,48 +144,7 @@ export function createOpenAiAdapter(config: OpenAiConfig): AiProviderAdapter {
         headers['Authorization'] = `Bearer ${config.apiKey}`;
       }
 
-      const formattedMessages = messages.map(msg => {
-        if (msg.role === 'tool') {
-          return {
-            role: 'tool',
-            content: msg.content,
-            tool_call_id: msg.toolCallId || 'call_default'
-          };
-        }
-        if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
-          return {
-            role: 'assistant',
-            content: msg.content || null,
-            tool_calls: msg.toolCalls.map((tc, idx) => ({
-              id: tc.id || `call_${idx}_${Date.now()}`,
-              type: 'function',
-              function: {
-                name: tc.name,
-                arguments: tc.arguments || '{}'
-              }
-            }))
-          };
-        }
-        if (msg.role === 'user' && msg.images && msg.images.length > 0) {
-          const contentParts: any[] = [{ type: 'text', text: msg.content || '' }];
-          for (const img of msg.images) {
-            contentParts.push({
-              type: 'image_url',
-              image_url: {
-                url: img.dataUrl
-              }
-            });
-          }
-          return {
-            role: 'user',
-            content: contentParts
-          };
-        }
-        return {
-          role: msg.role,
-          content: msg.content
-        };
-      });
+      const formattedMessages = toOpenAiMessages(messages);
 
       const formattedTools = (tools && tools.length > 0)
         ? tools.map(t => ({
@@ -258,7 +248,13 @@ export function createOpenAiAdapter(config: OpenAiConfig): AiProviderAdapter {
             `(3) Set GPU Offload to "off" to use CPU-only mode. Original: ${errBody.slice(0, 200)}`);
         }
 
-        // Auto-fallback if the local model does not support tool calling (e.g. phi3:mini, liquid, gemma, lfm)
+        // Prompt larger than the loaded context window: report it so the orchestrator can shrink the prompt
+        const lowerErr = errBody.toLowerCase();
+        if (response.status === 400 && lowerErr.includes('context') && /(exceed|overflow|too long|length|n_ctx)/.test(lowerErr)) {
+          throw new Error(`[CONTEXT_OVERFLOW] [${adapterLabel}] Prompt exceeds the model's loaded context window: ${errBody.slice(0, 200)}`);
+        }
+
+        // The local model does not support tool calling (e.g. phi3:mini, liquid, gemma, lfm)
         if (response.status === 400 && formattedTools) {
           const isToolError = 
             errBody.toLowerCase().includes('tool') || 
@@ -270,26 +266,9 @@ export function createOpenAiAdapter(config: OpenAiConfig): AiProviderAdapter {
             adapterLabel.includes('Ollama');
 
           if (isToolError) {
-            console.warn(`[${adapterLabel}] Model "${config.model}" rejected tool calling (${errBody.slice(0, 100)}). Retrying in direct prompt mode without tool schemas.`);
-            const fallbackPayload = { ...bodyPayload };
-            delete fallbackPayload.tools;
-            delete fallbackPayload.tool_choice;
-
-            try {
-              response = await fetchWithProxyFallback(endpoint, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(fallbackPayload),
-                signal
-              });
-              if (response.ok) {
-                errBody = '';
-              } else {
-                errBody = await response.text().catch(() => '');
-              }
-            } catch (retryErr: any) {
-              throw new Error(`[${adapterLabel}] Network error during fallback: ${retryErr.message}`);
-            }
+            // Do NOT silently retry without tools: the system prompt still tells the model to
+            // call tools, so it would invent tool results. Let the orchestrator rebuild the prompt.
+            throw new Error(`${TOOLS_UNSUPPORTED_MARKER} [${adapterLabel}] Model "${config.model}" rejected tool calling: ${errBody.slice(0, 200)}`);
           }
         }
 

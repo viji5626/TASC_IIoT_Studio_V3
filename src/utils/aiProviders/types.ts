@@ -15,8 +15,8 @@ export interface JevDiagnosticPayload {
   initiatingEvent: string;
   primaryResult: string;
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'NORMAL';
-  confidence: number;
-  latencyMs: number;
+  confidence?: number;   // undefined = backend returned no calibrated confidence
+  latencyMs?: number;    // undefined = not measured
   backend: string;
   secondaryRisk?: string;
   immediateAction?: string;
@@ -66,10 +66,21 @@ export interface ToolDefinition {
   };
 }
 
+/**
+ * Thrown by an adapter when the server rejects tool/function calling for this model.
+ * The orchestrator then rebuilds the prompt for a no-tools turn (instead of silently
+ * dropping tools while the prompt still tells the model to call them).
+ */
+export const TOOLS_UNSUPPORTED_MARKER = '[TOOLS_UNSUPPORTED]';
+
 export interface AiProviderAdapter {
   id: string;
   label: string;
   model?: string;
+  /** Context window in tokens, if known up front. */
+  contextLength?: number;
+  /** Asks the runtime for the context window actually loaded (LM Studio, local GGUF). */
+  getContextLength?(): Promise<number | undefined>;
   sendStream(
     messages: ChatMessage[],
     tools: ToolDefinition[],

@@ -43,12 +43,6 @@ export class CipRoutingEngine {
     const parts = cleanPath.split('.');
 
     for (let part of parts) {
-      let isProgram = false;
-      if (part.startsWith('Program:')) {
-        isProgram = true;
-        part = part.replace('Program:', '');
-      }
-
       // Check for array index e.g. "Data_Array[5]"
       const arrayMatch = part.match(/^([^\[]+)\[(\d+)\]$/);
       let symbol = part;
@@ -64,7 +58,7 @@ export class CipRoutingEngine {
       const symbolLen = symbolBytes.length;
       const isEven = symbolLen % 2 === 0;
       const segmentLen = 2 + symbolLen + (isEven ? 0 : 1); // Pad with null byte if odd
-      
+
       const symbolSeg = Buffer.alloc(segmentLen);
       symbolSeg.writeUInt8(0x91, 0);               // ANSI Extended Symbol Segment type
       symbolSeg.writeUInt8(symbolLen, 1);          // Length of string
@@ -127,9 +121,9 @@ export class CipRoutingEngine {
         segments.push(seg);
       } else {
         const slotNum = parseInt(dest, 10) || 0;
-        // Standard Port Segment (0x01 | port) + Link Address (slot)
+        // Standard Port Segment (port 1..15) + Link Address (slot)
         const seg = Buffer.alloc(2);
-        seg.writeUInt8(0x01, 0); // Port 1 (Backplane)
+        seg.writeUInt8(port & 0x0F, 0); // Port (e.g. 1 Backplane, 2 Ethernet)
         seg.writeUInt8(slotNum, 1); // Chassis Slot
         segments.push(seg);
       }
@@ -151,12 +145,12 @@ export class CipRoutingEngine {
     const fileTypeLetter = match[1] as 'N' | 'F' | 'B' | 'T' | 'C' | 'S' | 'I' | 'O';
     const fileNumber = match[2] ? parseInt(match[2], 10) : (
       fileTypeLetter === 'N' ? 7 :
-      fileTypeLetter === 'F' ? 8 :
-      fileTypeLetter === 'B' ? 3 :
-      fileTypeLetter === 'T' ? 4 :
-      fileTypeLetter === 'C' ? 5 :
-      fileTypeLetter === 'S' ? 2 :
-      fileTypeLetter === 'I' ? 1 : 0
+        fileTypeLetter === 'F' ? 8 :
+          fileTypeLetter === 'B' ? 3 :
+            fileTypeLetter === 'T' ? 4 :
+              fileTypeLetter === 'C' ? 5 :
+                fileTypeLetter === 'S' ? 2 :
+                  fileTypeLetter === 'I' ? 1 : 0
     );
     const elementNumber = parseInt(match[3], 10) || 0;
     const subField = match[4] || '';

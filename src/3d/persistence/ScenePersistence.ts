@@ -14,7 +14,8 @@ export class ScenePersistence {
       const raw = localStorage.getItem(SCENES_STORAGE_KEY);
       if (!raw) {
         const defaultScene = this.createDefaultDemoScene();
-        this.saveScene(defaultScene);
+        localStorage.setItem(SCENES_STORAGE_KEY, JSON.stringify([defaultScene]));
+        localStorage.setItem(ACTIVE_SCENE_ID_KEY, defaultScene.id);
         return [defaultScene];
       }
 
@@ -24,7 +25,8 @@ export class ScenePersistence {
       }
 
       const defaultScene = this.createDefaultDemoScene();
-      this.saveScene(defaultScene);
+      localStorage.setItem(SCENES_STORAGE_KEY, JSON.stringify([defaultScene]));
+      localStorage.setItem(ACTIVE_SCENE_ID_KEY, defaultScene.id);
       return [defaultScene];
     } catch (err) {
       console.error('[ScenePersistence] Failed to parse saved 3D scenes, creating default:', err);
@@ -34,10 +36,10 @@ export class ScenePersistence {
   }
 
   /**
-   * Saves or updates a 3D scene in storage.
+   * Saves or updates a 3D scene in storage. Returns false on storage error.
    */
-  public static saveScene(scene: Scada3dScene): void {
-    if (typeof localStorage === 'undefined') return;
+  public static saveScene(scene: Scada3dScene): boolean {
+    if (typeof localStorage === 'undefined') return false;
 
     try {
       const scenes = this.loadAllScenes();
@@ -57,8 +59,22 @@ export class ScenePersistence {
 
       localStorage.setItem(SCENES_STORAGE_KEY, JSON.stringify(scenes));
       localStorage.setItem(ACTIVE_SCENE_ID_KEY, updatedScene.id);
+      return true;
     } catch (err) {
       console.error('[ScenePersistence] Failed to save 3D scene:', err);
+      return false;
+    }
+  }
+
+  public static replaceAllScenes(scenes: Scada3dScene[], activeId?: string): boolean {
+    if (typeof localStorage === 'undefined' || !Array.isArray(scenes) || scenes.length === 0) return false;
+    try {
+      localStorage.setItem(SCENES_STORAGE_KEY, JSON.stringify(scenes));
+      localStorage.setItem(ACTIVE_SCENE_ID_KEY, activeId || scenes[0].id);
+      return true;
+    } catch (err) {
+      console.error('[ScenePersistence] Failed to restore scenes:', err);
+      return false;
     }
   }
 
@@ -74,6 +90,9 @@ export class ScenePersistence {
         scenes = [this.createDefaultDemoScene()];
       }
       localStorage.setItem(SCENES_STORAGE_KEY, JSON.stringify(scenes));
+      if (localStorage.getItem(ACTIVE_SCENE_ID_KEY) === sceneId) {
+        localStorage.setItem(ACTIVE_SCENE_ID_KEY, scenes[0].id);
+      }
       return scenes;
     } catch (err) {
       console.error('[ScenePersistence] Failed to delete scene:', err);
@@ -265,12 +284,15 @@ export class ScenePersistence {
               property: 'position',
               targetNodeName: 'Valve_Disc',
               subPartId: 'valve_disc',
+              signalMode: 'analog',
               dataSourceMode: 'mqtt',
               topic: 'plant/valves/valve101',
               jsonPath: '$.position',
               animationType: 'variable_rotation',
               rotationAxis: 'y',
               axis: 'y',
+              minRaw: 0,
+              maxRaw: 100,
               rotationMinDeg: 0,
               rotationMaxDeg: 90
             }
@@ -426,7 +448,7 @@ export class ScenePersistence {
           assetType: 'parametric',
           transform: {
             position: { x: 3.8, y: 0, z: 1.8 },
-            rotation: { x: 0, y: 1.5707963, z: 0 },
+            rotation: { x: 0, y: 90, z: 0 },
             scale: { x: 1, y: 1, z: 1 }
           },
           materialPreset: 'carbon_steel',
@@ -441,7 +463,7 @@ export class ScenePersistence {
           assetType: 'parametric',
           transform: {
             position: { x: 2.1, y: 0, z: 1.8 },
-            rotation: { x: 0, y: 3.1415926, z: 0 },
+            rotation: { x: 0, y: 180, z: 0 },
             scale: { x: 1, y: 1, z: 1 }
           },
           materialPreset: 'carbon_steel',
@@ -456,7 +478,7 @@ export class ScenePersistence {
           assetType: 'parametric',
           transform: {
             position: { x: 3.8, y: 0, z: 3.0 },
-            rotation: { x: 0, y: 1.5707963, z: 0 },
+            rotation: { x: 0, y: 90, z: 0 },
             scale: { x: 1, y: 1, z: 1 }
           },
           materialPreset: 'carbon_steel',

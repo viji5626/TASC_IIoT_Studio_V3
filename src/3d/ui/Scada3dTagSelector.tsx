@@ -3,6 +3,7 @@ import { AppState, DriverTag, DriverProtocol } from '../../types';
 import { useAppContext } from '../../store/AppContext';
 import { scanAppTopics } from '../../utils/topicManager';
 import { scanAppTags } from '../../utils/tagManager';
+import { formatDriverTagAddress } from '../../utils/driverTagManager';
 
 const PROTOCOL_BADGES: Record<DriverProtocol, { label: string; color: string }> = {
   opcua:      { label: 'OPC UA',     color: 'bg-blue-500/20 text-blue-300 border-blue-500/30' },
@@ -95,23 +96,7 @@ export const Scada3dTagSelector: React.FC<Scada3dTagSelectorProps> = ({
     return conn ? conn.connectionName : connId;
   };
 
-  const getDriverAddressPreview = (tag: DriverTag): string => {
-    if (tag.protocol === 'iec61850' || tag.iecPath) {
-      return tag.iecPath || `${tag.logicalDevice || 'LD0'}/${tag.logicalNode || 'MMXU1'}.${tag.dataObject || 'TotW'}.${tag.dataAttribute || 'mag.f'}`;
-    }
-    if (tag.protocol === 's7' || tag.s7Address) {
-      return tag.s7Address || `DB${tag.dbNumber || 1}.DBD${tag.byteOffset || 0}`;
-    }
-    if (tag.protocol === 'melsec' || tag.melsecAddress) {
-      return tag.melsecAddress || `D${tag.address ?? 100}`;
-    }
-    if (tag.nodeId) return tag.nodeId;
-    if (tag.itemId) return tag.itemId;
-    if (tag.address !== undefined) {
-      return `${tag.registerType ? tag.registerType.replace(/_/g, ' ') : ''} ${tag.address}`;
-    }
-    return '';
-  };
+  const getDriverAddressPreview = (tag: DriverTag): string => formatDriverTagAddress(tag);
 
   // Extract MQTT Topics & Tags
   const { mqttTopics, mqttTags } = useMemo(() => {
@@ -129,14 +114,20 @@ export const Scada3dTagSelector: React.FC<Scada3dTagSelectorProps> = ({
         dashboardName: t.occurrences[0]?.dashboardName || 'Dashboard'
       }));
 
-      const tags = (tagSummary.tags || []).map(t => ({
-        tagId: t.tagId,
-        tagName: t.tagName,
-        parsingDefinition: t.parsingDefinition,
-        tagType: t.tagType,
-        sourceType: t.sourceType,
-        widgetsCount: t.widgetsCount
-      }));
+      const tags = (tagSummary.tags || []).map(t => {
+        const panelHit = t.linkedWidgets?.[0]
+          ? appState.panels.find(p => p.panelId === t.linkedWidgets[0].panelId)
+          : undefined;
+        return {
+          tagId: t.tagId,
+          tagName: t.tagName,
+          parsingDefinition: t.parsingDefinition,
+          tagType: t.tagType,
+          sourceType: t.sourceType,
+          widgetsCount: t.widgetsCount,
+          inferredTopic: panelHit?.topic
+        };
+      });
 
       return { mqttTopics: topics, mqttTags: tags };
     } catch {
@@ -209,8 +200,10 @@ export const Scada3dTagSelector: React.FC<Scada3dTagSelectorProps> = ({
     setSearchQuery('');
   };
 
-  const handleSelectMqttTag = (tag: { tagName: string; parsingDefinition: string }) => {
-    // If the tag has a parsing definition (e.g. $.speed or speed), set jsonPath as well
+  const handleSelectMqttTag = (tag: { tagName: string; parsingDefinition: string; inferredTopic?: string }) => {
+    if (tag.inferredTopic && !value.trim()) {
+      onChange(tag.inferredTopic, { jsonPath: tag.parsingDefinition, name: tag.tagName });
+    }
     if (onJsonPathChange && tag.parsingDefinition) {
       onJsonPathChange(tag.parsingDefinition);
     }

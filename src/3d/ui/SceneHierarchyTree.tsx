@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Scada3dObject } from '../types/scene';
 import { ASSET_CATALOG_3D } from '../assets/AssetRegistry';
+import { Ai3dAssetService } from '../../services/Ai3dAssetService';
 
 interface SceneHierarchyTreeProps {
   objects: Scada3dObject[];
@@ -31,6 +32,15 @@ export const SceneHierarchyTree: React.FC<SceneHierarchyTreeProps> = ({
     e.stopPropagation();
     setExpandedObjectIds(prev => ({ ...prev, [id]: !prev[id] }));
   };
+
+  const aiCatalogMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    Ai3dAssetService.loadAssets().forEach(a => {
+      const item = Ai3dAssetService.toCatalogItem(a);
+      if (Array.isArray(item.animatableParts)) map.set(a.id, item.animatableParts);
+    });
+    return map;
+  }, [objects]);
 
   const handleStartRename = (obj: Scada3dObject, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -98,7 +108,7 @@ export const SceneHierarchyTree: React.FC<SceneHierarchyTreeProps> = ({
             const isSelected = obj.id === selectedId && !selectedSubPartId;
             const isEditing = editingId === obj.id;
             const catalogItem = ASSET_CATALOG_3D.find(a => a.id === obj.assetId);
-            const subParts = catalogItem?.animatableParts || [];
+            const subParts = catalogItem?.animatableParts || aiCatalogMap.get(obj.assetId) || [];
             const isExpanded = expandedObjectIds[obj.id] ?? true; // Default expanded
             const hasBindings = obj.bindings && obj.bindings.length > 0;
 

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AppState, DriverTag, DriverProtocol } from '../types';
+import { formatDriverTagAddress } from '../utils/driverTagManager';
 
 const PROTOCOL_BADGES: Record<DriverProtocol, { label: string; color: string }> = {
   opcua:      { label: 'OPC UA',   color: 'bg-blue-500/15 text-blue-300 border-blue-500/25' },
@@ -65,43 +66,7 @@ const DriverTagSelector: React.FC<DriverTagSelectorProps> = ({
     return conn ? conn.connectionName : connId;
   };
 
-  const getAddressPreview = (tag: DriverTag): string => {
-    if (tag.protocol === 'profinet' || (tag.pnSlot !== undefined && tag.protocol !== 'profibus')) {
-      const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
-      const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
-      return `Slot ${tag.pnSlot ?? 1}.${tag.pnSubslot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
-    }
-    if (tag.protocol === 'profibus' || tag.profibusNodeAddress !== undefined) {
-      const dir = tag.pnIoDirection === 'output' ? 'Q' : 'I';
-      const bit = tag.pnBitOffset !== undefined ? `.${tag.pnBitOffset}` : '';
-      return `Node ${tag.profibusNodeAddress ?? 3} Slot ${tag.pnSlot ?? 1} [${dir}${tag.pnByteOffset ?? 0}${bit}]`;
-    }
-    if (tag.protocol === 'ethernet_ip' || tag.cipTagName || tag.cipClass !== undefined) {
-      if (tag.cipTagName) return tag.cipTagName;
-      if (tag.cipClass === 0x04) {
-        return `Assem ${tag.cipInstance || 100} [B${tag.cipByteOffset || 0}.${tag.cipBitOffset || 0}]`;
-      }
-      if (tag.cipClass !== undefined) {
-        return `0x${tag.cipClass.toString(16).toUpperCase()}:${tag.cipInstance || 1}:${tag.cipAttribute || 1}`;
-      }
-      return tag.address?.toString() || '';
-    }
-    if (tag.protocol === 'iec61850' || tag.iecPath) {
-      return tag.iecPath || `${tag.logicalDevice || 'LD0'}/${tag.logicalNode || 'MMXU1'}.${tag.dataObject || 'TotW'}.${tag.dataAttribute || 'mag.f'}`;
-    }
-    if (tag.protocol === 's7' || tag.s7Address) {
-      return tag.s7Address || `DB${tag.dbNumber || 1}.DBD${tag.byteOffset || 0}`;
-    }
-    if (tag.protocol === 'melsec' || tag.melsecAddress) {
-      return tag.melsecAddress || `D${tag.address ?? 100}`;
-    }
-    if (tag.nodeId) return tag.nodeId;
-    if (tag.itemId) return tag.itemId;
-    if (tag.address !== undefined) {
-      return `${tag.registerType ? tag.registerType.replace('_', ' ') : ''} ${tag.address}`;
-    }
-    return '';
-  };
+  const getAddressPreview = (tag: DriverTag): string => formatDriverTagAddress(tag);
 
   const filtered = allTags.filter(t =>
     t.tagName.toLowerCase().includes(query.toLowerCase()) ||

@@ -1,21 +1,6 @@
 {
-  "tags": [],
-  "connections": [
-    {
-      "connectionName": "broker1",
-      "brokerAddress": "broker.emqx.io",
-      "port": 1883,
-      "protocol": "TCP",
-      "clientId": "",
-      "username": "",
-      "password": "",
-      "autoConnect": true,
-      "cleanSession": true,
-      "keepAlive": 60,
-      "enableWillMessage": true,
-      "connectionId": "conn_demo"
-    }
-  ],
+  "tags": {},
+  "connections": [],
   "driverConnections": [],
   "driverTags": []
 }

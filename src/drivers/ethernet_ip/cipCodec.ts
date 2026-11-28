@@ -7,6 +7,8 @@
  * for legacy Allen-Bradley controllers (MicroLogix / SLC 500).
  */
 
+import { parsePlcBool } from '../../utils/plcValueParser';
+
 export enum CipCommand {
   NOP = 0x0000,
   ListServices = 0x0004,
@@ -290,7 +292,7 @@ export class CipCodec {
     switch (dataType) {
       case CipDataType.BOOL:
         buf = Buffer.alloc(1);
-        buf.writeUInt8(Boolean(value) ? 1 : 0, 0);
+        buf.writeUInt8(parsePlcBool(value) ? 1 : 0, 0);
         break;
       case CipDataType.SINT:
       case CipDataType.BYTE:

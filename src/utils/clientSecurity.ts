@@ -1,10 +1,18 @@
-import { MqttConnection, Dashboard, Panel, ClientRuntimeFeatures, ClientSecuritySettings } from '../types';
+import { MqttConnection, Dashboard, Panel, ClientRuntimeFeatures, ClientSecuritySettings, DriverConnection, DriverTag } from '../types';
 import type { PackagedOperatorCredentials } from '../types/auth';
+import type { Scada3dScene } from '../3d/types/scene';
+import type { Scada3dAssembly } from '../3d/library/ProjectLibrary';
 
 export interface ClientPackageData {
   connections: MqttConnection[];
   dashboards: Dashboard[];
   panels: Panel[];
+  driverConnections?: DriverConnection[];
+  driverTags?: DriverTag[];
+  scenes3d?: Scada3dScene[];
+  assemblies3d?: Scada3dAssembly[];
+  ai3dAssets?: any[];
+  cadModels3d?: Array<{ id: string; name: string; format: string; base64: string; createdAt?: number }>;
 }
 
 export interface ClientPackage {
@@ -18,6 +26,12 @@ export interface ClientPackage {
   connections: MqttConnection[];
   dashboards: Dashboard[];
   panels: Panel[];
+  driverConnections?: DriverConnection[];
+  driverTags?: DriverTag[];
+  scenes3d?: Scada3dScene[];
+  assemblies3d?: Scada3dAssembly[];
+  ai3dAssets?: any[];
+  cadModels3d?: Array<{ id: string; name: string; format: string; base64: string; createdAt?: number }>;
   signature: string;
   version: string;
   /** Optional operator credentials block — independently signed. Client Edition imports this on package load. */
@@ -96,7 +110,8 @@ function getCanonicalString(
     panelName: p.panelName,
     type: p.type,
     topic: p.topic || '',
-    publishTopic: p.publishTopic || ''
+    publishTopic: p.publishTopic || '',
+    ...(p.canvas3dAssemblyId ? { canvas3dAssemblyId: p.canvas3dAssemblyId } : {})
   }));
 
   const payloadStr = JSON.stringify(payload);
@@ -149,6 +164,12 @@ export async function generateClientPackage(
     connections: data.connections,
     dashboards: data.dashboards,
     panels: data.panels,
+    driverConnections: data.driverConnections,
+    driverTags: data.driverTags,
+    scenes3d: data.scenes3d,
+    assemblies3d: data.assemblies3d,
+    ai3dAssets: data.ai3dAssets,
+    cadModels3d: data.cadModels3d,
     signature
   };
 
@@ -202,7 +223,13 @@ export async function verifyClientPackage(pkg: any): Promise<{
     const packageData: ClientPackageData = {
       connections: pkg.connections,
       dashboards: pkg.dashboards,
-      panels: pkg.panels
+      panels: pkg.panels,
+      driverConnections: pkg.driverConnections || [],
+      driverTags: pkg.driverTags || [],
+      scenes3d: pkg.scenes3d || [],
+      assemblies3d: pkg.assemblies3d || [],
+      ai3dAssets: pkg.ai3dAssets || [],
+      cadModels3d: pkg.cadModels3d || []
     };
 
     const expectedCanonicalStr = getCanonicalString(

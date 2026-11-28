@@ -19,6 +19,7 @@ import json
 import time
 import socket
 import re
+import logging
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -26,6 +27,8 @@ from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional, Union
 
 from .schema import DecisionSchema, DecisionField
+
+_log = logging.getLogger("Audit")
 
 
 @dataclass
@@ -121,17 +124,44 @@ class JevClient:
         except Exception:
             return False
 
+    _BACKEND_CACHE_SEC = 5.0
+
     @property
     def backend(self) -> str:
-        if getattr(self, "_laya_router", None) is not None:
+        # Laya / local engine are in-process: cheap to check, never cached
+        if getattr(self, "_laya_router", None) is not None or self._laya_available():
             return "laya"
         if getattr(self, "_local_engine", None) is not None:
             return "local_pytorch"
         if getattr(self, "provider", "auto") != "auto":
             return self.provider
-        if hasattr(self, "_is_server_reachable") and self._is_server_reachable():
-            return "native_gguf"
-        return "fallback"
+        # Network probes cost up to ~1.8 s; health checks poll this, so cache briefly
+        import time as _time
+        cached = getattr(self, "_backend_cache", None)
+        now = _time.monotonic()
+        if cached and now - cached[0] < self._BACKEND_CACHE_SEC:
+            return cached[1]
+        if self._is_server_reachable():
+            result = "native_gguf"
+        else:
+            chat_url = self._find_chat_server()
+            result = f"chat-structured({chat_url})" if chat_url else "fallback"
+        self._backend_cache = (now, result)
+        return result
+
+    # Local OpenAI-compatible servers tried (in order) when no decision server is up
+    CHAT_FALLBACK_URLS = ["http://127.0.0.1:11434", "http://127.0.0.1:1234"]
+
+    def _find_chat_server(self) -> Optional[str]:
+        """Return the first reachable local chat server (Ollama, then LM Studio), or None."""
+        for url in self.CHAT_FALLBACK_URLS:
+            try:
+                parsed = urllib.parse.urlparse(url)
+                with socket.create_connection((parsed.hostname, parsed.port), timeout=0.5):
+                    return url
+            except Exception:
+                continue
+        return None
 
     def decide(
         self,
@@ -190,6 +220,16 @@ class JevClient:
             # If server not alive, try local if configured
             if self.local_model_path:
                 return self._decide_local(contexts, decisions, instructions, temperature)
+
+            # Then any running Ollama / LM Studio via structured chat completion
+            chat_url = self._find_chat_server()
+            if chat_url:
+                original_url = self.server_url
+                try:
+                    self.server_url = chat_url
+                    return self._decide_chat_fallback(contexts, decisions, instructions)
+                finally:
+                    self.server_url = original_url
 
             raise ConnectionError(
                 f"No backend available. Server not running at {self.server_url}.\n"
@@ -365,6 +405,7 @@ class JevClient:
     ) -> List[JevResult]:
         endpoint = f"{self.server_url}/v1/chat/completions"
         results = []
+        model_id = self._resolve_model_id()
 
         json_schema = {
             "type": "object",
@@ -389,14 +430,15 @@ class JevClient:
         for ctx in contexts:
             t0 = time.perf_counter()
             payload = {
-                "model": self.model_id,
+                "model": model_id,
                 "messages": [
                     {"role": "system", "content": sys_msg},
                     {"role": "user", "content": ctx},
                 ],
+                # OpenAI-standard structured output; accepted by LM Studio and recent Ollama
                 "response_format": {
-                    "type": "json_object",
-                    "schema": json_schema,
+                    "type": "json_schema",
+                    "json_schema": {"name": "decision", "strict": True, "schema": json_schema},
                 },
                 "temperature": 0.0,
                 "max_tokens": 120,
@@ -418,31 +460,23 @@ class JevClient:
                     clean_content = re.sub(r"\s*```$", "", clean_content)
                 try:
                     answers = json.loads(clean_content)
-                except Exception:
-                    answers = {}
+                except Exception as parse_err:
+                    raise ValueError(f"Decision model returned non-JSON output: {clean_content[:200]!r}") from parse_err
+                if not isinstance(answers, dict):
+                    raise ValueError("Decision model returned JSON that is not an object")
 
-                # Build calibrated probabilities for horizontal bars across all choices
-                probs_map = {}
-                conf_map = {}
-                for fname, fdef in schema.fields.items():
-                    chosen_val = answers.get(fname)
-                    field_probs = {}
-                    choices = fdef.choices or []
-                    if choices:
-                        if chosen_val in choices:
-                            chosen_p = 0.885
-                            rem_p = (1.0 - chosen_p) / max(len(choices) - 1, 1)
-                            for c in choices:
-                                field_probs[c] = chosen_p if c == chosen_val else rem_p
-                            conf_map[fname] = chosen_p
-                        else:
-                            equal_p = 1.0 / len(choices)
-                            for c in choices:
-                                field_probs[c] = equal_p
-                            conf_map[fname] = 0.50
-                    probs_map[fname] = field_probs
+                # Keep only answers that are valid choices. A chat model gives no calibrated
+                # probabilities, so none are reported (previously a fixed 0.885 was invented).
+                answers = {
+                    k: v for k, v in answers.items()
+                    if k in schema.fields and (not schema.fields[k].choices or v in schema.fields[k].choices)
+                }
+                if not answers:
+                    raise ValueError("Decision model returned no valid choices for the schema")
+                probs_map: Dict[str, Dict[str, float]] = {}
+                conf_map: Dict[str, float] = {}
 
-                backend_label = f"{self.provider}-structured" if self.provider != "auto" else "server-chat-fallback"
+                backend_label = f"{self.provider}-structured" if self.provider != "auto" else f"chat-structured({self.server_url})"
 
                 results.append(
                     JevResult(
@@ -456,6 +490,20 @@ class JevClient:
                     )
                 )
         return results
+
+    def _resolve_model_id(self) -> str:
+        """Use the configured model id, or ask the server which model is loaded (Ollama has no model named 'default')."""
+        if self.model_id and self.model_id not in ("default", "auto", "local-model"):
+            return self.model_id
+        try:
+            with urllib.request.urlopen(f"{self.server_url}/v1/models", timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                ids = [m.get("id") for m in data.get("data", []) if m.get("id") and "embed" not in m.get("id", "").lower()]
+                if ids:
+                    return ids[0]
+        except Exception as e:
+            _log.warning(f"Jev: could not list models at {self.server_url}: {e!r}")
+        return self.model_id
 
     # -------------------------------------------------------------------------
     # Backend 4: Laya System-1 Non-Autoregressive Decision Engine
@@ -475,6 +523,7 @@ class JevClient:
         """
         if self._laya_router is not None:
             return
+        self._laya_init_attempted = True
         try:
             import sys
             # Suppress broken optional vision/audio extensions on Windows Python 3.14
@@ -496,20 +545,23 @@ class JevClient:
                     )
                 except Exception:
                     pass  # warmup errors are non-fatal — router is still usable
-        except ImportError:
+        except ImportError as e:
             self._laya_router = None  # laya not installed — skip gracefully in auto mode
-        except Exception:
+            _log.warning(f"Jev: Laya not importable in this interpreter ({sys.executable}): {e!r}. "
+                         f"Install it with: \"{sys.executable}\" -m pip install laya")
+        except Exception as e:
             self._laya_router = None
+            _log.warning(f"Jev: Laya Router init failed: {e!r}")
 
     def _laya_available(self) -> bool:
         """Return True if the laya package is importable (installed)."""
         if self._laya_router is not None:
             return True
-        try:
-            import laya  # noqa: F401  # type: ignore
-            return True
-        except ImportError:
-            return False
+        # Importable is not enough: the router must actually initialise (attempted once)
+        if not getattr(self, "_laya_init_attempted", False):
+            self._laya_init_attempted = True
+            self._init_laya_router()
+        return self._laya_router is not None
 
     def _build_laya_questions(self, schema: DecisionSchema, instructions: str) -> dict:
         """

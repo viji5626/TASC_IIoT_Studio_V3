@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -67,6 +68,7 @@ namespace TascEdgeBridge
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _trayMenu;
         private Process _nodeProcess;
+        private bool _serviceBacked = false;
         private System.Windows.Forms.Timer _healthTimer;
         private System.Windows.Forms.Timer _uptimeTimer;
         private DateTime _startTime;
@@ -100,8 +102,8 @@ namespace TascEdgeBridge
             _healthTimer.Tick += (s, e) => CheckHealth();
             _healthTimer.Start();
 
-            // Ensure clean termination on system shutdown/exit
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => StopBridgeProcess();
+            // Ensure locally spawned fallback child terminates on exit (leave Windows Service running)
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => StopFallbackChildOnly();
         }
 
         private void InitializeWindow()
@@ -133,7 +135,7 @@ namespace TascEdgeBridge
 
             Label titleLabel = new Label
             {
-                Text = "⚡ TASC Edge Bridge v3.0",
+                Text = "⚡ TASC Edge Bridge v3.1",
                 Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(56, 189, 248), // sky-400
                 Location = new Point(18, 12),
@@ -224,16 +226,7 @@ namespace TascEdgeBridge
             this.Controls.Add(_btnOpenLocal);
 
             _btnRestart = CreateStyledButton("🔄 Restart Bridge Engine", new Point(18, 310), new Size(238, 40), Color.FromArgb(51, 65, 85));
-            _btnRestart.Click += (s, e) =>
-            {
-                _btnRestart.Enabled = false;
-                StopBridgeProcess();
-                Thread.Sleep(800);
-                StartBridgeProcess();
-                _startTime = DateTime.Now;
-                _btnRestart.Enabled = true;
-                ShowTrayBalloon("Restarted", "TASC Edge Bridge engine restarted successfully.", ToolTipIcon.Info);
-            };
+            _btnRestart.Click += (s, e) => TriggerAsyncRestart();
             this.Controls.Add(_btnRestart);
 
             _btnMinimize = CreateStyledButton("📥 Hide to System Tray", new Point(270, 310), new Size(238, 40), Color.FromArgb(51, 65, 85));
@@ -323,14 +316,7 @@ namespace TascEdgeBridge
                 OpenBrowser("http://127.0.0.1:3000/api/health");
             }));
 
-            _trayMenu.Items.Add(new ToolStripMenuItem("🔄 Restart Bridge", null, (s, e) =>
-            {
-                StopBridgeProcess();
-                Thread.Sleep(800);
-                StartBridgeProcess();
-                _startTime = DateTime.Now;
-                ShowTrayBalloon("Restarted", "TASC Edge Bridge was restarted.", ToolTipIcon.Info);
-            }));
+            _trayMenu.Items.Add(new ToolStripMenuItem("🔄 Restart Bridge", null, (s, e) => TriggerAsyncRestart()));
 
             _trayMenu.Items.Add(new ToolStripSeparator());
 
@@ -381,10 +367,168 @@ namespace TascEdgeBridge
             this.Activate();
         }
 
+        private bool IsPortListening(int port)
+        {
+            try
+            {
+                using (TcpClient client = new TcpClient())
+                {
+                    IAsyncResult res = client.BeginConnect("127.0.0.1", port, null, null);
+                    bool ok = res.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(350));
+                    if (ok && client.Connected)
+                    {
+                        client.EndConnect(res);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private bool RunScCommand(string arguments)
+        {
+            try
+            {
+                Process p = new Process();
+                p.StartInfo.FileName = "sc.exe";
+                p.StartInfo.Arguments = arguments;
+                p.StartInfo.CreateNoWindow = true;
+                p.StartInfo.UseShellExecute = false;
+                p.Start();
+                p.WaitForExit(5000);
+                return p.ExitCode == 0;
+            }
+            catch { return false; }
+        }
+
+        private string GetWindowsServiceState()
+        {
+            try
+            {
+                Process p = new Process();
+                p.StartInfo.FileName = "sc.exe";
+                p.StartInfo.Arguments = "query TascScadaCore";
+                p.StartInfo.CreateNoWindow = true;
+                p.StartInfo.UseShellExecute = false;
+                p.StartInfo.RedirectStandardOutput = true;
+                p.Start();
+                string output = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(3000);
+                if (p.ExitCode != 0) return "NOT_INSTALLED";
+                if (output.Contains("RUNNING")) return "RUNNING";
+                if (output.Contains("START_PENDING")) return "START_PENDING";
+                if (output.Contains("STOP_PENDING")) return "STOP_PENDING";
+                if (output.Contains("STOPPED")) return "STOPPED";
+                return "OTHER";
+            }
+            catch { return "NOT_INSTALLED"; }
+        }
+
+        private void TriggerAsyncRestart()
+        {
+            if (_btnRestart != null) _btnRestart.Enabled = false;
+            UpdateStatus("🟡 STATUS: RESTARTING...", Color.FromArgb(250, 204, 21));
+
+            Thread t = new Thread(() =>
+            {
+                bool ok = true;
+                string errMsg = null;
+
+                if (_serviceBacked && _nodeProcess == null)
+                {
+                    RunScCommand("stop TascScadaCore");
+                    for (int i = 0; i < 16; i++)
+                    {
+                        if (GetWindowsServiceState() == "STOPPED") break;
+                        Thread.Sleep(500);
+                    }
+                    if (!RunScCommand("start TascScadaCore"))
+                    {
+                        ok = false;
+                        errMsg = "Could not restart TascScadaCore service (run as Administrator or restart via services.msc).";
+                    }
+                    else
+                    {
+                        for (int i = 0; i < 20; i++)
+                        {
+                            if (IsPortListening(3000)) break;
+                            Thread.Sleep(400);
+                        }
+                    }
+                }
+                else
+                {
+                    StopFallbackChildOnly();
+                    Thread.Sleep(500);
+                }
+
+                this.BeginInvoke((Action)(() =>
+                {
+                    if (!_serviceBacked || _nodeProcess != null)
+                    {
+                        StartBridgeProcess();
+                    }
+                    else
+                    {
+                        CheckHealth();
+                    }
+                    _startTime = DateTime.Now;
+                    if (_btnRestart != null) _btnRestart.Enabled = true;
+                    if (ok)
+                    {
+                        ShowTrayBalloon("Restarted", "TASC Edge Bridge engine restarted successfully.", ToolTipIcon.Info);
+                    }
+                    else
+                    {
+                        ShowTrayBalloon("Restart Notice", errMsg, ToolTipIcon.Warning);
+                    }
+                }));
+            }) { IsBackground = true };
+            t.Start();
+        }
+
         private void StartBridgeProcess()
         {
             try
             {
+                _serviceBacked = false;
+
+                // 1. Prefer Native Windows Service (TascScadaCore) if already listening, starting, or installed
+                if (IsPortListening(3000))
+                {
+                    _serviceBacked = true;
+                    _lblPidInfo.Text = "• Daemon Process: Windows Service (TascScadaCore)";
+                    UpdateStatus("🟢 STATUS: ONLINE (Windows Service)", Color.FromArgb(52, 211, 153));
+                    return;
+                }
+
+                string svcState = GetWindowsServiceState();
+                if (svcState == "STOPPED" || svcState == "STOP_PENDING")
+                {
+                    RunScCommand("start TascScadaCore");
+                    svcState = GetWindowsServiceState();
+                }
+
+                if (svcState == "RUNNING" || svcState == "START_PENDING")
+                {
+                    _serviceBacked = true;
+                    for (int i = 0; i < 20; i++)
+                    {
+                        if (IsPortListening(3000))
+                        {
+                            _lblPidInfo.Text = "• Daemon Process: Windows Service (TascScadaCore)";
+                            UpdateStatus("🟢 STATUS: ONLINE (Windows Service)", Color.FromArgb(52, 211, 153));
+                            return;
+                        }
+                        Thread.Sleep(400);
+                    }
+                    _lblPidInfo.Text = "• Daemon Process: Windows Service Starting...";
+                    UpdateStatus("🟡 STATUS: SERVICE WARMING UP", Color.FromArgb(250, 204, 21));
+                    return;
+                }
+
+                // 2. Portable / non-service fallback: spawn bundled node.exe server.cjs
                 string baseDir = AppDomain.CurrentDomain.BaseDirectory;
                 string nodeExe = FindNodeExecutable(baseDir);
                 string serverScript = FindServerScript(baseDir);
@@ -403,6 +547,10 @@ namespace TascEdgeBridge
                     return;
                 }
 
+                string progData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                string tascDataDir = Path.Combine(progData, "TASC IIoT Studio", "data");
+                string tascLogDir = Path.Combine(tascDataDir, "logs");
+
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = nodeExe,
@@ -417,6 +565,9 @@ namespace TascEdgeBridge
 
                 psi.EnvironmentVariables["PORT"] = "3000";
                 psi.EnvironmentVariables["NODE_ENV"] = "production";
+                psi.EnvironmentVariables["TASC_INSTALL_DIR"] = baseDir;
+                psi.EnvironmentVariables["TASC_DATA_DIR"] = tascDataDir;
+                psi.EnvironmentVariables["TASC_LOG_DIR"] = tascLogDir;
 
                 _nodeProcess = Process.Start(psi);
                 _lblPidInfo.Text = "• Daemon Process: Running (PID " + _nodeProcess.Id + ")";
@@ -508,6 +659,21 @@ namespace TascEdgeBridge
 
         private void CheckHealth()
         {
+            if (_serviceBacked)
+            {
+                if (IsPortListening(3000))
+                {
+                    UpdateStatus("🟢 STATUS: ONLINE (Windows Service)", Color.FromArgb(52, 211, 153));
+                    _lblPidInfo.Text = "• Daemon Process: Windows Service (TascScadaCore)";
+                }
+                else
+                {
+                    UpdateStatus("🟡 STATUS: SERVICE WARMING UP", Color.FromArgb(250, 204, 21));
+                    _lblPidInfo.Text = "• Daemon Process: TascScadaCore (reconnecting...)";
+                }
+                return;
+            }
+
             if (_nodeProcess != null && _nodeProcess.HasExited)
             {
                 UpdateStatus("🔴 STATUS: STOPPED (Exited)", Color.FromArgb(248, 113, 113));
@@ -522,14 +688,14 @@ namespace TascEdgeBridge
 
         private void UpdateUptime()
         {
-            if (_nodeProcess != null && !_nodeProcess.HasExited)
+            if (_serviceBacked || (_nodeProcess != null && !_nodeProcess.HasExited))
             {
                 TimeSpan diff = DateTime.Now - _startTime;
                 _lblUptime.Text = string.Format("• Bridge Uptime: {0:D2}:{1:D2}:{2:D2}", diff.Hours, diff.Minutes, diff.Seconds);
             }
         }
 
-        private void StopBridgeProcess()
+        private void StopFallbackChildOnly()
         {
             if (_nodeProcess != null)
             {
@@ -589,7 +755,8 @@ namespace TascEdgeBridge
             _allowExit = true;
             if (_healthTimer != null) _healthTimer.Stop();
             if (_uptimeTimer != null) _uptimeTimer.Stop();
-            StopBridgeProcess();
+            // Only terminate locally-spawned child processes; leave 24/7 Windows Service running
+            StopFallbackChildOnly();
             if (_trayIcon != null)
             {
                 _trayIcon.Visible = false;

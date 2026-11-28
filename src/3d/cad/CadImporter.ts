@@ -41,10 +41,40 @@ export class CadImporter {
     return null;
   }
 
+  public static readonly MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB guard
+
+  private createSandboxedLoadingManager(): THREE.LoadingManager {
+    const manager = new THREE.LoadingManager();
+    manager.setURLModifier(url => {
+      if (url.startsWith('data:') || url.startsWith('blob:')) return url;
+      console.warn('[CadImporter] Blocked external URI fetch inside imported CAD file:', url);
+      return '';
+    });
+    return manager;
+  }
+
+  public static regroundGroup(rootGroup: THREE.Object3D): void {
+    rootGroup.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(rootGroup);
+    if (box.isEmpty() || !Number.isFinite(box.min.y)) return;
+    const center = new THREE.Vector3();
+    box.getCenter(center);
+    rootGroup.children.forEach(child => {
+      child.position.x -= center.x;
+      child.position.y -= box.min.y;
+      child.position.z -= center.z;
+    });
+    rootGroup.updateMatrixWorld(true);
+  }
+
   /**
    * Parses and loads a CAD file from File / ArrayBuffer / Text into a clean Three.js Group.
    */
   public async loadCadFile(file: File): Promise<CadImportResult> {
+    if (file.size > CadImporter.MAX_FILE_BYTES) {
+      throw new Error(`CAD file is too large (${(file.size / (1024 * 1024)).toFixed(1)} MB). Max allowed is 50 MB.`);
+    }
+
     const format = CadImporter.detectFormat(file.name);
     if (!format) {
       throw new Error(`Unsupported CAD format: .${file.name.split('.').pop()}. Supported: .stl, .obj, .gltf, .glb, .dae, .json`);
@@ -81,7 +111,9 @@ export class CadImporter {
             if (!child.material || (Array.isArray(child.material) && child.material.length === 0)) {
               child.material = defaultMat;
             }
-            if (child.geometry) child.geometry.computeVertexNormals();
+            if (child.geometry && !child.geometry.attributes.normal) {
+              child.geometry.computeVertexNormals();
+            }
             child.castShadow = true;
             child.receiveShadow = true;
           }
@@ -93,7 +125,7 @@ export class CadImporter {
       case 'glb':
       case 'gltf': {
         const buffer = await file.arrayBuffer();
-        const loader = new GLTFLoader();
+        const loader = new GLTFLoader(this.createSandboxedLoadingManager());
         const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
           loader.parse(buffer, '', resolve, reject);
         });
@@ -103,7 +135,7 @@ export class CadImporter {
 
       case 'dae': {
         const text = await file.text();
-        const loader = new ColladaLoader();
+        const loader = new ColladaLoader(this.createSandboxedLoadingManager());
         const collada = loader.parse(text, '');
         loadedObject = collada.scene;
         break;
@@ -118,6 +150,18 @@ export class CadImporter {
       }
     }
 
+    // Strip embedded cameras/lights and enforce shadows across all imported meshes
+    const toRemove: THREE.Object3D[] = [];
+    loadedObject.traverse(child => {
+      if (child instanceof THREE.Camera || child instanceof THREE.Light) {
+        toRemove.push(child);
+      } else if (child instanceof THREE.Mesh) {
+        child.castShadow = true;
+        child.receiveShadow = true;
+      }
+    });
+    toRemove.forEach(node => node.parent?.remove(node));
+
     // Wrap in top-level Group
     const rootGroup = new THREE.Group();
     rootGroup.name = file.name.replace(/\.[^/.]+$/, '');
@@ -125,6 +169,9 @@ export class CadImporter {
 
     // Compute bounding statistics
     const box = new THREE.Box3().setFromObject(rootGroup);
+    if (box.isEmpty()) {
+      throw new Error('CAD file parsed successfully but contains no valid 3D mesh geometry.');
+    }
     const size = new THREE.Vector3();
     box.getSize(size);
     const center = new THREE.Vector3();
@@ -144,8 +191,12 @@ export class CadImporter {
       suggestedScale = 2.5 / maxDim;
     }
 
-    // Auto-center geometry to bottom plant base (Y = 0)
-    loadedObject.position.set(-center.x, -box.min.y, -center.z);
+    // Auto-center geometry relative to existing transform offset onto floor Y = 0
+    loadedObject.position.set(
+      loadedObject.position.x - center.x,
+      loadedObject.position.y - box.min.y,
+      loadedObject.position.z - center.z
+    );
 
     // Count triangles and vertices
     let triangleCount = 0;

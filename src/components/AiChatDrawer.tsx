@@ -9,6 +9,7 @@ interface Props {
   latestValues: Record<string, { val: any; time: string; timestampMs?: number; quality?: string }>;
   appState: AppState;
   activeAlarms: ActiveAlarm[];
+  activeDashboardId?: string;
   onOpenFullAssistant?: () => void;
 }
 
@@ -18,6 +19,7 @@ export const AiChatDrawer: React.FC<Props> = ({
   latestValues,
   appState,
   activeAlarms,
+  activeDashboardId,
   onOpenFullAssistant
 }) => {
   return (
@@ -44,6 +46,7 @@ export const AiChatDrawer: React.FC<Props> = ({
                 latestValues={latestValues}
                 appState={appState}
                 activeAlarms={activeAlarms}
+                activeDashboardId={activeDashboardId}
                 initialTab="chat"
                 isDrawer={true}
                 onClose={onClose}

@@ -4,7 +4,7 @@
     "chapter": 1,
     "title": "System Architecture & Offline Execution",
     "keywords": ["architecture", "offline", "indexeddb", "localstorage", "scada", "hmi", "zero database", "browser"],
-    "summary": "TASC IIoT Studio operates 100% inside modern web browsers with zero desktop installation or SQL server requirements. Utilizes high-performance IndexedDB for multi-year time-series telemetry logging and localStorage for project configurations.",
+    "summary": "TASC IIoT Studio runs as a desktop/web app: a Node.js server plus an optional Python AI daemon for local models and the Jev decision engine. Project configuration is stored in localStorage and historian telemetry in IndexedDB; SQL Server is optional through SQL Studio.",
     "vector": [0.082, 0.142, -0.054, 0.231, 0.015, -0.118, 0.092, 0.174, -0.043, 0.088, 0.112, -0.031, 0.198, 0.065, -0.142, 0.076]
   },
   {

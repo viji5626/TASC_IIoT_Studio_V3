@@ -22,6 +22,7 @@ export function useAlarmEngine({ panels, latestValues }: UseAlarmEngineProps) {
 
   const prevAlarmKeysRef = useRef<string[]>([]);
   const prevAlarmCountRef = useRef<number>(0);
+  const audioCtxRef = useRef<AudioContext | null>(null);
 
   // Live Alarm Evaluation Loop
   useEffect(() => {
@@ -29,8 +30,14 @@ export function useAlarmEngine({ panels, latestValues }: UseAlarmEngineProps) {
 
     setActiveAlarms(newAlarmsList);
 
-    // 1. Record triggered events into Historian Engine
-    newAlarmsList.forEach(alarm => {
+    const currentAlarmKeys = newAlarmsList.map(a => a.alarmKey);
+    const clearedKeys = prevAlarmKeysRef.current.filter(k => !currentAlarmKeys.includes(k));
+    const newKeysFound = currentAlarmKeys.filter(k => !prevAlarmKeysRef.current.includes(k));
+
+    // 1. Record newly triggered events into Historian Engine (avoid re-logging on every telemetry tick)
+    newKeysFound.forEach(key => {
+      const alarm = newAlarmsList.find(a => a.alarmKey === key);
+      if (!alarm) return;
       const panelObj = panels.find(p => p.panelId === alarm.panelId);
       recordAlarmTriggerEvent({
         alarmKey: alarm.alarmKey,
@@ -49,20 +56,30 @@ export function useAlarmEngine({ panels, latestValues }: UseAlarmEngineProps) {
       });
     });
 
-    // 2. Detect cleared alarms and record resolution in Historian Engine & Server
-    const currentAlarmKeys = newAlarmsList.map(a => a.alarmKey);
-    const clearedKeys = prevAlarmKeysRef.current.filter(k => !currentAlarmKeys.includes(k));
-    clearedKeys.forEach(key => {
-      recordAlarmResolvedEvent(key);
-      fetch('/api/alarms/clear', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ alarmKey: key })
-      }).catch(() => {});
-    });
+    // 2. Detect cleared alarms, reset prior ack state so recurring alarms alert properly, and notify Server
+    if (clearedKeys.length > 0) {
+      setAcknowledgedAlarms(prev => {
+        let changed = false;
+        const next = { ...prev };
+        for (const k of clearedKeys) {
+          if (next[k]) {
+            delete next[k];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      clearedKeys.forEach(key => {
+        recordAlarmResolvedEvent(key);
+        fetch('/api/alarms/clear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alarmKey: key })
+        }).catch(() => {});
+      });
+    }
 
     // Check if new alarm triggered or alarm count changed
-    const newKeysFound = currentAlarmKeys.filter(k => !prevAlarmKeysRef.current.includes(k));
     const countChanged = newAlarmsList.length !== prevAlarmCountRef.current;
 
     if (newKeysFound.length > 0 || (countChanged && newAlarmsList.length > prevAlarmCountRef.current)) {
@@ -110,14 +127,17 @@ export function useAlarmEngine({ panels, latestValues }: UseAlarmEngineProps) {
         triggerHaptic([400, 150, 400, 150, 400]);
       }
 
-      // 2. Web Audio Dual-Tone Industrial Alarm Siren Sound Pulse (if sound enabled)
+      // 2. Web Audio Dual-Tone Industrial Alarm Siren Sound Pulse (reuse AudioContext to avoid leak)
       if (isSoundEnabled) {
         try {
           const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
           if (AudioContextClass) {
-            const ctx = new AudioContextClass();
+            if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+              audioCtxRef.current = new AudioContextClass();
+            }
+            const ctx = audioCtxRef.current;
             if (ctx.state === 'suspended') {
-              ctx.resume();
+              ctx.resume().catch(() => {});
             }
             const now = ctx.currentTime;
             const osc = ctx.createOscillator();
@@ -149,10 +169,23 @@ export function useAlarmEngine({ panels, latestValues }: UseAlarmEngineProps) {
     };
   }, [activeAlarms, isVibrateEnabled, isSoundEnabled]);
 
+  useEffect(() => {
+    return () => {
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+      }
+    };
+  }, []);
+
   const handleAcknowledgeAlarm = (alarmKey: string) => {
     triggerAckHaptic();
     setAcknowledgedAlarms(prev => ({ ...prev, [alarmKey]: true }));
     recordAlarmAckEvent(alarmKey);
+    fetch('/api/alarms/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ alarmKey, acknowledgedBy: 'Operator' })
+    }).catch(() => {});
   };
 
   const handleAcknowledgeAllAlarms = () => {
@@ -161,6 +194,11 @@ export function useAlarmEngine({ panels, latestValues }: UseAlarmEngineProps) {
     activeAlarms.forEach(a => {
       updated[a.alarmKey] = true;
       recordAlarmAckEvent(a.alarmKey);
+      fetch('/api/alarms/ack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alarmKey: a.alarmKey, acknowledgedBy: 'Operator' })
+      }).catch(() => {});
     });
     setAcknowledgedAlarms(prev => ({ ...prev, ...updated }));
   };

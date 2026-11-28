@@ -1,7 +1,71 @@
-import React, { useState } from 'react';
-import { Panel, SmartObjectTemplate } from '../types';
+import React, { useState, useMemo } from 'react';
+import { AppState, Panel, SmartObjectTemplate } from '../types';
 import { generateCanvasFromPrompt, CanvasGenerationResult } from '../services/ai/textToCanvasEngine';
+import { planHmiScreen, suggestTagsForQuery } from '../services/ai/hmiScreenBuilder';
 import { SmartRootSourceType } from '../utils/smartObjectResolver';
+import { useAppStore } from '../store/useAppStore';
+
+interface BuilderPreview extends CanvasGenerationResult {
+  /** true when widgets are bound to real project tags (driver tag source). */
+  boundToRealTags: boolean;
+  warning?: string;
+}
+
+/**
+ * Driver-tag faceplates use the shared HMI screen builder: real tags under the prefix
+ * (or matching the description) → widgets chosen by data type and access → packed layout.
+ * MQTT / asset-path sources keep the template engine (their topics may not exist yet).
+ */
+function buildPreview(appState: AppState | undefined, prompt: string, source: SmartRootSourceType, rootPath: string, dashboardId: string): BuilderPreview {
+  if (appState && source === 'driver_tag') {
+    const prefix = rootPath.trim().toLowerCase();
+    const all = (appState.driverTags || []).filter(t => t.enabled !== false);
+    let tags = prefix ? all.filter(t => t.tagName.toLowerCase().startsWith(prefix) || t.tagName.toLowerCase().includes(prefix.replace(/[_/.\s]+$/, ''))) : [];
+    if (!tags.length) tags = suggestTagsForQuery(appState, prompt, 16);
+    if (tags.length) {
+      const smartObjectId = `smart_obj_${Date.now()}`;
+      const res = planHmiScreen(appState, {
+        title: prompt,
+        tags: tags.slice(0, 16).map(t => ({ tag: t.tagName, label: prefix && t.tagName.toLowerCase().startsWith(prefix) ? t.tagName.slice(prefix.length).replace(/^[_.\s/-]+/, '') || t.tagName : t.tagName })),
+        target: 'current_screen',
+        currentDashboardId: dashboardId,
+        includeTrends: /trend|chart|graph|history/i.test(prompt),
+        compact: true,
+        groupId: smartObjectId
+      });
+      if (res.ok && res.plan) {
+        const panels = res.plan.panels.map(p => ({
+          ...p,
+          smartObjectId,
+          rootTagSource: source,
+          rootTagPath: rootPath,
+          relativeTagBinding: p.panelName
+        }));
+        const names = tags.slice(0, 16).map(t => t.tagName);
+        return {
+          title: `${rootPath.replace(/[_/]+$/, '') || 'Smart'} Faceplate`,
+          theme: 'dark_industrial',
+          panels,
+          connectionsSummary: `Bound to ${names.length} real driver tag${names.length === 1 ? '' : 's'}`,
+          tagsSummary: names,
+          smartObjectId,
+          rootSourceType: source,
+          rootPath,
+          boundToRealTags: true
+        };
+      }
+      return { ...generateCanvasFromPrompt({ prompt, dashboardId, rootSourceType: source, rootPath }), boundToRealTags: false, warning: res.error };
+    }
+  }
+  const tpl = generateCanvasFromPrompt({ prompt, dashboardId, rootSourceType: source, rootPath });
+  return {
+    ...tpl,
+    boundToRealTags: false,
+    warning: source === 'driver_tag'
+      ? `No driver tags match "${rootPath}" or the description, so these widgets use placeholder tag names. Create the tags first, or change the prefix.`
+      : undefined
+  };
+}
 
 interface AiCanvasBuilderModalProps {
   isOpen: boolean;
@@ -18,33 +82,29 @@ export const AiCanvasBuilderModal: React.FC<AiCanvasBuilderModalProps> = ({
   onSaveTemplate,
   activeDashboardId = 'dashboard-1'
 }) => {
+  const store = useAppStore();
+  const appState: AppState | undefined = store?.appState;
   const [prompt, setPrompt] = useState('Create a faceplate for a motor with start stop button, speed input, speed reference PV, and trip indicator');
   const [rootSourceType, setRootSourceType] = useState<SmartRootSourceType>('driver_tag');
   const [rootPath, setRootPath] = useState('Motor_01_');
+  // Bumped by "Generate" so the preview is rebuilt (new ids) on demand
+  const [generation, setGeneration] = useState(0);
 
-  const [previewResult, setPreviewResult] = useState<CanvasGenerationResult>(() =>
-    generateCanvasFromPrompt({
-      prompt: 'Create a faceplate for a motor with start stop button, speed input, speed reference PV, and trip indicator',
-      dashboardId: activeDashboardId,
-      rootSourceType: 'driver_tag',
-      rootPath: 'Motor_01_'
-    })
+  // Only the inputs drive the preview; live value updates don't re-plan it
+  const driverTags = appState?.driverTags;
+  const previewResult = useMemo<BuilderPreview>(
+    () => buildPreview(appState, prompt, rootSourceType, rootPath, activeDashboardId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [driverTags, prompt, rootSourceType, rootPath, activeDashboardId, generation, isOpen]
   );
 
   if (!isOpen) return null;
 
   const handleGenerate = (customPrompt?: string, customSource?: SmartRootSourceType, customRoot?: string) => {
-    const activePrompt = customPrompt !== undefined ? customPrompt : prompt;
-    const activeSource = customSource !== undefined ? customSource : rootSourceType;
-    const activeRoot = customRoot !== undefined ? customRoot : rootPath;
-
-    const res = generateCanvasFromPrompt({
-      prompt: activePrompt,
-      dashboardId: activeDashboardId,
-      rootSourceType: activeSource,
-      rootPath: activeRoot
-    });
-    setPreviewResult(res);
+    if (customPrompt !== undefined) setPrompt(customPrompt);
+    if (customSource !== undefined) setRootSourceType(customSource);
+    if (customRoot !== undefined) setRootPath(customRoot);
+    setGeneration(g => g + 1);
   };
 
   const handleApply = () => {
@@ -209,10 +269,16 @@ export const AiCanvasBuilderModal: React.FC<AiCanvasBuilderModalProps> = ({
                 <i className="fas fa-layer-group text-sky-400" />
                 <span>Generated Smart Components ({previewResult.panels.length} controls)</span>
               </span>
-              <span className="font-mono text-[11px] text-emerald-400">
+              <span className={`font-mono text-[11px] ${previewResult.boundToRealTags ? 'text-emerald-400' : 'text-amber-400'}`}>
                 {previewResult.connectionsSummary}
               </span>
             </div>
+            {previewResult.warning && (
+              <div className="px-3 py-2 rounded-xl bg-amber-950/40 border border-amber-600/40 text-[11px] text-amber-200 flex items-start gap-2">
+                <i className="fas fa-triangle-exclamation mt-0.5" />
+                <span>{previewResult.warning}</span>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-3.5 bg-slate-950/80 border border-slate-800 rounded-2xl">
               {previewResult.panels.map((p, idx) => (
@@ -233,7 +299,10 @@ export const AiCanvasBuilderModal: React.FC<AiCanvasBuilderModalProps> = ({
                       </div>
                     )}
                     <div className="text-[10px] text-slate-400 font-mono truncate">
-                      Resolved: <span className="text-emerald-400">{p.topic}</span>
+                      {previewResult.boundToRealTags ? 'Tag: ' : 'Placeholder: '}
+                      <span className={previewResult.boundToRealTags ? 'text-emerald-400' : 'text-amber-400'}>
+                        {(p.driverTagId && appState?.driverTags?.find(t => t.tagId === p.driverTagId)?.tagName) || p.topic || '—'}
+                      </span>
                     </div>
                   </div>
                 </div>

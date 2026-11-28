@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Scada3dObject } from '../types/scene';
 import { ObjectTransformData } from '../types/transform';
 import { INDUSTRIAL_MATERIAL_PRESETS } from '../core/MaterialManager';
 import { Scada3dBinding, Scada3dThresholdRule } from '../types/bindings';
 import { ASSET_CATALOG_3D } from '../assets/AssetRegistry';
+import { Ai3dAssetService } from '../../services/Ai3dAssetService';
 import { Scada3dTagSelector } from './Scada3dTagSelector';
 
 interface PropertyPanel3dProps {
@@ -29,6 +30,26 @@ export const PropertyPanel3d: React.FC<PropertyPanel3dProps> = ({
   const [testValues, setTestValues] = useState<Record<string, any>>({});
   const [activePresetNotification, setActivePresetNotification] = useState<string | null>(null);
 
+  // Continuously drive active in-editor previews so continuous_spin rotates smoothly during test
+  useEffect(() => {
+    if (!selectedObject || !onPreviewDynamic) return;
+    const activeEntries = (selectedObject.bindings || []).filter(b => testValues[b.id] !== undefined && testValues[b.id] !== false && testValues[b.id] !== 0);
+    if (activeEntries.length === 0) return;
+
+    const timer = setInterval(() => {
+      activeEntries.forEach(b => {
+        onPreviewDynamic(selectedObject.id, b, testValues[b.id]);
+      });
+    }, 33);
+    return () => clearInterval(timer);
+  }, [selectedObject, testValues, onPreviewDynamic]);
+
+  const aiAssetParts = useMemo(() => {
+    if (!selectedObject) return [];
+    const hit = Ai3dAssetService.loadAssets().find(a => a.id === selectedObject.assetId);
+    return hit ? Ai3dAssetService.toCatalogItem(hit).animatableParts || [] : [];
+  }, [selectedObject?.assetId]);
+
   if (!selectedObject) {
     return (
       <div 
@@ -48,7 +69,7 @@ export const PropertyPanel3d: React.FC<PropertyPanel3dProps> = ({
 
   const transform = selectedObject.transform;
   const catalogItem = ASSET_CATALOG_3D.find(a => a.id === selectedObject.assetId);
-  const animatableParts = catalogItem?.animatableParts || [];
+  const animatableParts = catalogItem?.animatableParts || aiAssetParts;
 
   const handlePositionChange = (axis: 'x' | 'y' | 'z', val: number) => {
     const updated: ObjectTransformData = {
@@ -375,7 +396,12 @@ export const PropertyPanel3d: React.FC<PropertyPanel3dProps> = ({
                       step="0.1"
                       min="0.01"
                       value={transform.scale[axis]}
-                      onChange={e => handleScaleChange(axis, parseFloat(e.target.value) || 1)}
+                      onChange={e => {
+                        const raw = e.target.value;
+                        if (raw === '') return;
+                        const parsed = parseFloat(raw);
+                        if (!isNaN(parsed) && parsed > 0) handleScaleChange(axis, parsed);
+                      }}
                       className="w-full bg-slate-950 text-slate-200 pl-5 pr-1 py-1 rounded-lg border border-slate-700 outline-none focus:border-sky-500 text-xs font-mono text-right"
                     />
                   </div>

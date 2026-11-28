@@ -25,7 +25,7 @@ export const ASSET_CATALOG_3D: AssetCatalogItem3D[] = [
     name: 'Centrifugal End-Suction Pump & Motor Skid',
     sector: 'Pumps & Compressors',
     category: 'End-Suction Pumps',
-    tags: ['pump', 'centrifugal', 'volute', 'motor', 'skid', 'process', '3d'],
+    tags: ['pump', 'centrifugal', 'volute', 'motor', 'skid', 'process', 'water', 'cooling water', 'water pump', '3d'],
     assetType: 'parametric',
     symbolId: 'pumps.centrifugal.end_suction.3d',
     description: 'Heavy duty ANSI/ISO horizontal end-suction process pump with electric drive motor and baseplate skid.',

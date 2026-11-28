@@ -8,7 +8,15 @@
  *  - Exposes unified tag search and path resolution.
  */
 
-import { AppState, AssetNode, AssetTagDefinition, EquipmentClass, HistorianTag } from '../../types';
+import {
+  AppState,
+  AssetEquipmentLevel,
+  AssetNode,
+  AssetPollingGroup,
+  AssetTagDefinition,
+  EquipmentClass,
+  HistorianTag
+} from '../../types';
 
 export class AssetSyncService {
   /**
@@ -58,6 +66,7 @@ export class AssetSyncService {
         const existing = existingHistorianTags.find(ht => ht.id === item.tag.tagId);
 
         const newHistTag: HistorianTag = {
+          ...existing,
           id: item.tag.tagId,
           name: item.fullPath,
           sourceType: 'driver',
@@ -68,8 +77,7 @@ export class AssetSyncService {
           enabled: true,
           useCustomInterval: true,
           customIntervalSeconds: histConfig.intervalMs ? Math.max(1, Math.round(histConfig.intervalMs / 1000)) : 1,
-          deadband: histConfig.deadband || 0,
-          ...existing
+          deadband: histConfig.deadband || 0
         };
         updatedHistorianTags.push(newHistTag);
       }
@@ -222,19 +230,49 @@ export class AssetSyncService {
       {
         id: 'class-vfd-motor',
         name: 'VFD Motor Station Class',
+        folder: 'Drives & Motors',
         category: 'Rotating Machinery',
         description: 'Standard 3-Phase Induction Motor with VFD Drive Control & Inverter',
+        defaultPollingGroupId: 'pg-fast',
+        parameters: [
+          { name: 'UnitPrefix', defaultValue: 'MTR01', description: 'Equipment prefix for topic/tag naming' },
+          { name: 'BaseReg', defaultValue: '400', description: 'Base Modbus holding register offset' }
+        ],
+        commands: [
+          {
+            id: 'cmd-vfd-start',
+            name: 'Start_Motor',
+            displayName: 'Start Motor (<<UnitPrefix>>)',
+            description: 'Sends Start coil command to VFD',
+            type: 'write_value',
+            target: '<<UnitPrefix>>/Start',
+            value: '1',
+            inherit: true
+          },
+          {
+            id: 'cmd-vfd-stop',
+            name: 'Stop_Motor',
+            displayName: 'Stop Motor (<<UnitPrefix>>)',
+            description: 'Sends Stop coil command to VFD',
+            type: 'write_value',
+            target: '<<UnitPrefix>>/Stop',
+            value: '1',
+            inherit: true
+          }
+        ],
         tags: [
           {
             tagId: 'tpl_vfd_start',
             tagName: 'Start',
             dataType: 'Boolean',
+            pollingGroupId: 'pg-fast',
             source: { protocol: 'modbus', address: '00001', access: 'write' }
           },
           {
             tagId: 'tpl_vfd_stop',
             tagName: 'Stop',
             dataType: 'Boolean',
+            pollingGroupId: 'pg-fast',
             source: { protocol: 'modbus', address: '00002', access: 'write' }
           },
           {
@@ -242,7 +280,10 @@ export class AssetSyncService {
             tagName: 'Speed_SP',
             dataType: 'Float',
             unit: 'RPM',
-            source: { protocol: 'modbus', address: '40001', access: 'read_write' },
+            rangeMin: 0,
+            rangeMax: 3000,
+            pollingGroupId: 'pg-normal',
+            source: { protocol: 'modbus', address: '<<BaseReg>>01', access: 'read_write' },
             sourceType: 'static',
             staticConfig: { initialValue: 1450, persisted: true, storageTarget: 'local_storage' }
           },
@@ -251,7 +292,10 @@ export class AssetSyncService {
             tagName: 'Speed_PV',
             dataType: 'Float',
             unit: 'RPM',
-            source: { protocol: 'modbus', address: '40002', access: 'read' },
+            rangeMin: 0,
+            rangeMax: 3000,
+            pollingGroupId: 'pg-fast',
+            source: { protocol: 'modbus', address: '<<BaseReg>>02', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 1000, deadband: 1 },
             alarms: {
               enabled: true,
@@ -264,13 +308,17 @@ export class AssetSyncService {
             tagName: 'Current',
             dataType: 'Float',
             unit: 'A',
-            source: { protocol: 'modbus', address: '40003', access: 'read' },
+            rangeMin: 0,
+            rangeMax: 250,
+            pollingGroupId: 'pg-normal',
+            source: { protocol: 'modbus', address: '<<BaseReg>>03', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 2000 }
           },
           {
             tagId: 'tpl_vfd_trip',
             tagName: 'Trip_Fault',
             dataType: 'Boolean',
+            pollingGroupId: 'pg-fast',
             source: { protocol: 'modbus', address: '10001', access: 'read' },
             alarms: {
               enabled: true,
@@ -283,13 +331,20 @@ export class AssetSyncService {
       {
         id: 'class-centrifugal-pump',
         name: 'Centrifugal Pump Class',
+        folder: 'Fluid & Pumping',
         category: 'Fluid Handling',
         description: 'Heavy-Duty Industrial Centrifugal Water / Chemical Pump',
+        defaultPollingGroupId: 'pg-normal',
+        parameters: [
+          { name: 'PumpCode', defaultValue: 'PMP01', description: 'Pump asset identifier' },
+          { name: 'BaseReg', defaultValue: '401', description: 'Base Modbus register prefix' }
+        ],
         tags: [
           {
             tagId: 'tpl_pump_run_status',
             tagName: 'Run_Status',
             dataType: 'Boolean',
+            pollingGroupId: 'pg-fast',
             source: { protocol: 'modbus', address: '10001', access: 'read' }
           },
           {
@@ -297,7 +352,10 @@ export class AssetSyncService {
             tagName: 'Flow_Rate',
             dataType: 'Float',
             unit: 'm³/h',
-            source: { protocol: 'modbus', address: '40011', access: 'read' },
+            rangeMin: 0,
+            rangeMax: 500,
+            pollingGroupId: 'pg-normal',
+            source: { protocol: 'modbus', address: '<<BaseReg>>11', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 1000 }
           },
           {
@@ -305,7 +363,10 @@ export class AssetSyncService {
             tagName: 'Discharge_Pressure',
             dataType: 'Float',
             unit: 'bar',
-            source: { protocol: 'modbus', address: '40012', access: 'read' },
+            rangeMin: 0,
+            rangeMax: 16,
+            pollingGroupId: 'pg-normal',
+            source: { protocol: 'modbus', address: '<<BaseReg>>12', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 1000 },
             alarms: {
               enabled: true,
@@ -319,7 +380,10 @@ export class AssetSyncService {
             tagName: 'Bearing_Vibration',
             dataType: 'Float',
             unit: 'mm/s',
-            source: { protocol: 'modbus', address: '40013', access: 'read' },
+            rangeMin: 0,
+            rangeMax: 25,
+            pollingGroupId: 'pg-slow',
+            source: { protocol: 'modbus', address: '<<BaseReg>>13', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 5000 }
           }
         ]
@@ -327,14 +391,22 @@ export class AssetSyncService {
       {
         id: 'class-chiller-unit',
         name: 'Centrifugal Chiller Unit Class',
+        folder: 'HVAC & Utilities',
         category: 'HVAC & Utilities',
         description: 'Central HVAC Refrigeration Chiller with Evaporator & Condenser telemetry',
+        defaultPollingGroupId: 'pg-normal',
+        parameters: [
+          { name: 'ChillerNo', defaultValue: '01', description: 'Chiller unit number' }
+        ],
         tags: [
           {
             tagId: 'tpl_chiller_evap_temp',
             tagName: 'Evap_Supply_Temp',
             dataType: 'Float',
             unit: '°C',
+            rangeMin: -10,
+            rangeMax: 50,
+            pollingGroupId: 'pg-normal',
             source: { protocol: 'modbus', address: '40021', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 1000 }
           },
@@ -343,6 +415,9 @@ export class AssetSyncService {
             tagName: 'Evap_Return_Temp',
             dataType: 'Float',
             unit: '°C',
+            rangeMin: -10,
+            rangeMax: 50,
+            pollingGroupId: 'pg-normal',
             source: { protocol: 'modbus', address: '40022', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 1000 }
           },
@@ -351,20 +426,126 @@ export class AssetSyncService {
             tagName: 'Chilled_Water_SP',
             dataType: 'Float',
             unit: '°C',
+            rangeMin: 2,
+            rangeMax: 18,
             sourceType: 'static',
             staticConfig: { initialValue: 6.5, persisted: true, storageTarget: 'local_storage' },
-            source: { protocol: 'memory', address: 'CHILLER_SP', access: 'read_write' }
+            source: { protocol: 'memory', address: 'CHILLER_<<ChillerNo>>_SP', access: 'read_write' }
           },
           {
             tagId: 'tpl_chiller_power_kw',
             tagName: 'Compressor_Power_kW',
             dataType: 'Float',
             unit: 'kW',
+            rangeMin: 0,
+            rangeMax: 2000,
+            pollingGroupId: 'pg-normal',
             source: { protocol: 'modbus', address: '40025', access: 'read' },
             historian: { enabled: true, logMode: 'periodic', intervalMs: 2000 }
           }
         ]
       }
     ];
+  }
+
+  /**
+   * Default TASC Asset Engine Polling Groups (TASC Polling Group).
+   */
+  public static getDefaultPollingGroups(): AssetPollingGroup[] {
+    return [
+      { id: 'pg-fast', name: 'Fast (250ms)', description: 'High-speed interlocks & drive feedback', scanRateMs: 250, timeoutMs: 2000, groupSize: 64 },
+      { id: 'pg-normal', name: 'Normal (1000ms)', description: 'Standard process telemetry', scanRateMs: 1000, timeoutMs: 5000, groupSize: 128 },
+      { id: 'pg-slow', name: 'Slow (5000ms)', description: 'Temperatures, tank levels & vibration', scanRateMs: 5000, timeoutMs: 10000, groupSize: 256 },
+      { id: 'pg-archive', name: 'Archive (60s)', description: 'Energy totals & daily batch counters', scanRateMs: 60000, timeoutMs: 15000, groupSize: 256 }
+    ];
+  }
+
+  /**
+   * Default TASC Asset Engine Equipment Levels (TASC Equipment Level).
+   */
+  public static getDefaultEquipmentLevels(): AssetEquipmentLevel[] {
+    return [
+      { id: 'lvl-enterprise', name: 'Enterprise', description: 'Top-level organization or corporation', enableNested: false, icon: 'fa-globe', sortOrder: 1 },
+      { id: 'lvl-site', name: 'Site', description: 'Physical plant, campus, or facility', enableNested: false, icon: 'fa-industry', sortOrder: 2 },
+      { id: 'lvl-area', name: 'Area', description: 'Production zone, utility bay, or floor', enableNested: true, icon: 'fa-cubes', sortOrder: 3 },
+      { id: 'lvl-line', name: 'Line / Cell', description: 'Process line or assembly cell', enableNested: true, icon: 'fa-network-wired', sortOrder: 4 },
+      { id: 'lvl-equipment', name: 'Equipment', description: 'Machine, pump, chiller, or PLC station', enableNested: true, icon: 'fa-gears', sortOrder: 5 }
+    ];
+  }
+
+  /**
+   * Substitutes TASC <<ParamName>> tokens in a template string.
+   */
+  public static resolveParameterTokens(template: string | undefined, params: Record<string, string> = {}): string {
+    if (!template) return '';
+    return template.replace(/<<([^>]+)>>/g, (_, key) => {
+      const trimmed = key.trim();
+      return params[trimmed] !== undefined && params[trimmed] !== '' ? params[trimmed] : `<<${trimmed}>>`;
+    });
+  }
+
+  /**
+   * Builds canonical TASC Asset Engine path: ac:Enterprise/Site/Area/Equipment(/Property)
+   */
+  public static buildAcPath(nodes: AssetNode[], targetNodeId: string, propertyName?: string): string {
+    const findPath = (list: AssetNode[], trail: string[]): string[] | null => {
+      for (const n of list) {
+        const nextTrail = [...trail, n.name];
+        if (n.id === targetNodeId) return nextTrail;
+        if (n.children) {
+          const found = findPath(n.children, nextTrail);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
+    const segments = findPath(nodes, []) || [];
+    if (propertyName) segments.push(propertyName);
+    return `ac:${segments.join('/')}`;
+  }
+
+  /**
+   * Propagates Equipment Class property/command updates to all linked Equipment instances
+   * using each instance's stored parameter values (TASC Instantiation Engine).
+   */
+  public static propagateClassToInstances(nodes: AssetNode[], eqClass: EquipmentClass): { updatedNodes: AssetNode[]; count: number } {
+    let count = 0;
+    const walk = (list: AssetNode[], parentPath: string): AssetNode[] =>
+      list.map(node => {
+        const currentPath = parentPath ? `${parentPath}/${node.name}` : node.name;
+        let nextNode = node;
+        if (node.equipmentClassId === eqClass.id) {
+          count += 1;
+          const params = node.parameters || {};
+          const resolvedTags: AssetTagDefinition[] = eqClass.tags.map(t => ({
+            ...t,
+            tagId: `${node.id}_${t.tagName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
+            path: `${currentPath}/${t.tagName}`,
+            source: {
+              ...t.source,
+              address: this.resolveParameterTokens(t.source.address, params)
+            }
+          }));
+          const resolvedCommands = (eqClass.commands || []).map(c => ({
+            ...c,
+            id: `${node.id}_cmd_${c.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
+            displayName: this.resolveParameterTokens(c.displayName || c.name, params),
+            target: this.resolveParameterTokens(c.target, params),
+            value: this.resolveParameterTokens(c.value, params)
+          }));
+          nextNode = {
+            ...node,
+            tags: resolvedTags,
+            commands: resolvedCommands,
+            pollingGroupId: node.pollingGroupId || eqClass.defaultPollingGroupId
+          };
+        }
+        if (nextNode.children && nextNode.children.length > 0) {
+          nextNode = { ...nextNode, children: walk(nextNode.children, currentPath) };
+        }
+        return nextNode;
+      });
+
+    return { updatedNodes: walk(nodes, ''), count };
   }
 }

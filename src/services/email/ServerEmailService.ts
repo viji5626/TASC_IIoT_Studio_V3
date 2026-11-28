@@ -1,7 +1,7 @@
 import fs from 'fs';
-import path from 'path';
 import nodemailer from 'nodemailer';
 import type { SmtpServerConfig } from '../../types/reporting';
+import { getTascDataDir, getTascDataFile } from '../../utils/appPaths';
 
 export interface EmailAttachment {
   filename: string;
@@ -24,7 +24,7 @@ export interface EmailSendResult {
   error?: string;
 }
 
-const CONFIG_FILE = path.join(process.cwd(), 'data', 'tasc_smtp_config.json');
+const CONFIG_FILE = getTascDataFile('tasc_smtp_config.json');
 
 export class ServerEmailService {
   private config: SmtpServerConfig | null = null;
@@ -53,10 +53,7 @@ export class ServerEmailService {
   }
 
   public saveConfig(newConfig: SmtpServerConfig): void {
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
+    getTascDataDir();
 
     // Preserve existing password if placeholder was sent
     let passwordToSave = newConfig.password;
@@ -157,7 +154,8 @@ export class ServerEmailService {
 
       if (context) {
         for (const [key, val] of Object.entries(context)) {
-          const regex = new RegExp(`{{${key}}}`, 'g');
+          const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const regex = new RegExp(`{{${escapedKey}}}`, 'g');
           subject = subject.replace(regex, String(val));
           html = html.replace(regex, String(val));
         }

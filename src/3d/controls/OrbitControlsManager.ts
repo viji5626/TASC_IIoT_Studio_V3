@@ -29,6 +29,7 @@ export class OrbitControlsManager {
   public updateCamera(camera: THREE.Camera): void {
     if (!camera) return;
     const prevTarget = this.controls.target.clone();
+    const prevEnabled = this.controls.enabled;
     this.controls.dispose();
 
     this.camera = camera;
@@ -37,6 +38,9 @@ export class OrbitControlsManager {
     this.controls.dampingFactor = 0.08;
     this.controls.screenSpacePanning = true;
     this.controls.maxPolarAngle = Math.PI / 2 + 0.02;
+    this.controls.minDistance = 0.5;
+    this.controls.maxDistance = 500;
+    this.controls.enabled = prevEnabled;
     if (Number.isFinite(prevTarget.x)) {
       this.controls.target.copy(prevTarget);
     }

@@ -21,6 +21,8 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { unlockUserAccount } from './rateLimiterService';
+import { getTascDataDir } from '../../utils/appPaths';
 import type {
   OperatorUser,
   OperatorCredentialsStore,
@@ -41,7 +43,7 @@ import { DEFAULT_SECURITY_POLICY, OPERATOR_PERMISSION_PRESETS } from '../../type
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = getTascDataDir();
 const CREDENTIALS_FILE = path.join(DATA_DIR, 'operator_credentials.json');
 const AUDIT_FILE = path.join(DATA_DIR, 'operator_audit.json');
 const AUDIT_MAX_RECORDS = 10_000;
@@ -151,8 +153,15 @@ function computeCredentialSignature(users: OperatorUser[]): string {
 }
 
 function verifyCredentialSignature(users: OperatorUser[], signature: string): boolean {
-  const expected = computeCredentialSignature(users);
-  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(signature, 'hex'));
+  if (!signature || typeof signature !== 'string' || !/^[0-9a-fA-F]+$/.test(signature)) {
+    return false;
+  }
+  const expectedBuf = Buffer.from(computeCredentialSignature(users), 'hex');
+  const sigBuf = Buffer.from(signature, 'hex');
+  if (expectedBuf.length !== sigBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(expectedBuf, sigBuf);
 }
 
 function generateSessionToken(userId: string): string {
@@ -636,6 +645,7 @@ export const operatorAuthService = {
     if (!user) return { success: false, error: 'User not found.' };
 
     clearFailedAttempts(user.username);
+    unlockUserAccount(user.username);
     user.failedLoginCount = 0;
     user.lockedUntil = null;
     writeCredentials(store);
@@ -765,7 +775,15 @@ export const operatorAuthService = {
     to?: string,
     forPdf: boolean = false
   ): string {
-    const dateRange = from || to ? `${from ?? 'start'} → ${to ?? 'now'}` : 'All Time';
+    const escHtml = (val: unknown): string =>
+      String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const dateRange = from || to ? `${escHtml(from ?? 'start')} → ${escHtml(to ?? 'now')}` : 'All Time';
     const genTime = new Date().toLocaleString();
 
     const colorMap: Record<string, string> = {
@@ -784,15 +802,15 @@ export const operatorAuthService = {
 
     const rows = events.map(e => {
       const color = colorMap[e.action] ?? '#94a3b8';
-      const details = JSON.stringify(e.details);
+      const details = escHtml(JSON.stringify(e.details));
       return `
       <tr>
-        <td>${new Date(e.timestamp).toLocaleString()}</td>
-        <td><span class="badge" style="background:${color}20;color:${color};border:1px solid ${color}40">${e.action}</span></td>
-        <td>${e.displayName}</td>
-        <td><code>${e.username}</code></td>
+        <td>${escHtml(new Date(e.timestamp).toLocaleString())}</td>
+        <td><span class="badge" style="background:${color}20;color:${color};border:1px solid ${color}40">${escHtml(e.action)}</span></td>
+        <td>${escHtml(e.displayName)}</td>
+        <td><code>${escHtml(e.username)}</code></td>
         <td><span class="${e.success ? 'ok' : 'fail'}">${e.success ? '✅ OK' : '❌ Failed'}</span></td>
-        <td>${e.ip ?? '—'}</td>
+        <td>${escHtml(e.ip ?? '—')}</td>
         <td class="details">${details}</td>
       </tr>`;
     }).join('');

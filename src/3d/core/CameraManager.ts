@@ -78,7 +78,8 @@ export class CameraManager {
       newCam.updateProjectionMatrix();
     } else if (newCam instanceof THREE.OrthographicCamera) {
       const aspect = this.getAspect();
-      const frustumSize = 15;
+      const dist = Math.max(oldCam.position.distanceTo(this.target), 1);
+      const frustumSize = Math.max(4, Math.min(120, 2 * dist * Math.tan(THREE.MathUtils.degToRad(this.perspectiveCamera.fov / 2))));
       newCam.left = (-frustumSize * aspect) / 2;
       newCam.right = (frustumSize * aspect) / 2;
       newCam.top = frustumSize / 2;

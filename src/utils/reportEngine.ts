@@ -71,6 +71,21 @@ export function getRowCap(bypassCap: boolean = false): number {
  * Collects data points for a list of tags over [fromMs, toMs], downsamples/aggregates,
  * and computes statistics. Also fetches alarms and FDD faults within the period if requested.
  */
+function resolutionToBucketMs(resolution: ReportDataResolution): number | undefined {
+  switch (resolution) {
+    case '1sec': return 1000;
+    case '1min': return 60000;
+    case '5min': return 300000;
+    case '15min': return 900000;
+    case '30min': return 1800000;
+    case '1hour': return 3600000;
+    case '1day': return 86400000;
+    case 'raw':
+    default:
+      return undefined;
+  }
+}
+
 export async function collectHistorianData(
   penIds: string[],
   fromMs: number,
@@ -83,13 +98,54 @@ export async function collectHistorianData(
   const cap = getRowCap(bypassCap);
   const tagResults: HistorianTagResult[] = [];
   let rowLimitApplied = false;
+  const bucketMs = resolutionToBucketMs(resolution);
 
   for (const pen of penIds) {
     try {
-      const raw: any[] = await queryHistoricalRange(pen, fromMs, toMs);
-      let points: Array<{ ts: number; val: number }> = (raw || [])
-        .map((p: any) => ({ ts: p.ts || p.timestamp || p.timestampMs || 0, val: Number(p.val ?? p.value ?? 0) }))
-        .filter(p => p.ts > 0);
+      // 1. Query browser IndexedDB historian (TrendLogPoint uses { t, v })
+      const rawLocal: any[] = await queryHistoricalRange(pen, fromMs, toMs);
+      const localPoints: Array<{ ts: number; val: number }> = (rawLocal || [])
+        .map((p: any) => ({
+          ts: Number(p.ts || p.timestamp || p.timestampMs || p.t || 0),
+          val: Number(p.val ?? p.value ?? p.v ?? 0)
+        }))
+        .filter(p => p.ts > 0 && isFinite(p.val));
+
+      // 2. Also query server SQLite historian (/api/historian/query)
+      let serverPoints: Array<{ ts: number; val: number }> = [];
+      try {
+        const params = new URLSearchParams({
+          tagId: pen,
+          startTime: String(fromMs),
+          endTime: String(toMs),
+          limit: String(cap)
+        });
+        if (bucketMs) params.set('bucketMs', String(bucketMs));
+        const res = await fetch(`/api/historian/query?${params.toString()}`);
+        if (res.ok) {
+          const json = await res.json();
+          if (json.success && Array.isArray(json.data)) {
+            serverPoints = json.data
+              .map((d: any) => {
+                const ts = Number(d.timestamp || d.ts || 0);
+                const rawV = d.avgValue !== undefined ? d.avgValue : d.value;
+                const val = rawV !== null && rawV !== undefined ? Number(rawV) : NaN;
+                return { ts, val };
+              })
+              .filter((p: any) => p.ts > 0 && isFinite(p.val));
+          }
+        }
+      } catch {
+        // Offline or server unavailable — rely on localPoints
+      }
+
+      // Prefer serverPoints when available (supports bucket downsampling & SQLite tags); merge any unique localPoints
+      const mergedMap = new Map<number, number>();
+      for (const p of localPoints) mergedMap.set(p.ts, p.val);
+      for (const p of serverPoints) mergedMap.set(p.ts, p.val);
+      let points = Array.from(mergedMap.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([ts, val]) => ({ ts, val }));
 
       // Apply row cap per tag
       if (points.length > cap) {
@@ -111,11 +167,27 @@ export async function collectHistorianData(
   let alarms: any[] = [];
   if (includeAlarms) {
     try {
-      const allAlarms = getAlarmHistory();
-      alarms = (allAlarms || []).filter((a: any) => {
-        const t = new Date(a.triggerTime).getTime();
-        return t >= fromMs && t <= toMs;
-      });
+      const localAlarms = getAlarmHistory() || [];
+      let serverAlarms: any[] = [];
+      try {
+        const res = await fetch('/api/alarms/history?limit=500');
+        if (res.ok) {
+          const j = await res.json();
+          const alarmList = Array.isArray(j.history) ? j.history : (Array.isArray(j.alarms) ? j.alarms : null);
+          if (j.success && alarmList) serverAlarms = alarmList;
+        }
+      } catch {}
+      const byId = new Map<string, any>();
+      for (const a of [...localAlarms, ...serverAlarms]) {
+        const t = typeof a.triggerTime === 'number' ? a.triggerTime : new Date(a.triggerTime).getTime();
+        if (t >= fromMs && t <= toMs) {
+          byId.set(a.id || `${a.tagId}_${t}`, {
+            ...a,
+            panelName: a.panelName || a.tagName || a.tagId || '-'
+          });
+        }
+      }
+      alarms = Array.from(byId.values()).sort((a, b) => Number(b.triggerTime) - Number(a.triggerTime));
     } catch {
       alarms = [];
     }
@@ -170,6 +242,7 @@ export async function collectHistorianData(
     resolution,
     tags: tagResults,
     alarms,
+    fddFaults,
     includedSuggestions: [],
     rowLimitApplied,
     actualRowCount: totalRows
@@ -289,7 +362,6 @@ export function buildAiHtmlReport(
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>${escHtml(dataset.title)} — TASC IIoT Studio Report</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"><\/script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
@@ -346,7 +418,7 @@ export function buildAiHtmlReport(
 <body>
 
 <div class="no-print" style="display:flex;justify-content:flex-end;gap:10px;margin-bottom:16px;">
-  <button onclick="window.print()" style="background:#0284c7;color:#ffffff;border:none;padding:8px 18px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 2px 4px rgba(0,0,0,0.2);">
+  <button id="tascPrintReportBtn" type="button" style="background:#0284c7;color:#ffffff;border:none;padding:8px 18px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;box-shadow:0 2px 4px rgba(0,0,0,0.2);">
     Print / Save to PDF
   </button>
 </div>
@@ -481,83 +553,251 @@ ${dataset.fddFaults && dataset.fddFaults.length > 0 ? `
 </div>
 
 <script>
-// ─── Line Trend Chart ─────────────────────────────────────────────────────────
-${chartTags.length > 0 ? `
-const lineCtx = document.getElementById('lineChart').getContext('2d');
-new Chart(lineCtx, {
-  type: 'line',
-  data: {
-    datasets: ${JSON.stringify(chartDatasets)}
-  },
-  options: {
-    responsive: true,
-    maintainAspectRatio: false,
-    interaction: { mode: 'index', intersect: false },
-    plugins: {
-      legend: { labels: { color: '#94a3b8', font: { size: 11 } } },
-      tooltip: { backgroundColor: '#1e293b', borderColor: '#334155', borderWidth: 1, titleColor: '#f8fafc', bodyColor: '#94a3b8' }
-    },
-    scales: {
-      x: {
-        type: 'linear',
-        ticks: { color: '#64748b', font: { size: 10 }, callback: function(v) { return new Date(v).toLocaleTimeString(); }, maxTicksLimit: 12 },
-        grid: { color: '#1e293b' }
-      },
-      y: {
-        ticks: { color: '#64748b', font: { size: 10 } },
-        grid: { color: '#1e293b' }
+(function() {
+  // CSP-safe print button binding (no inline onclick attributes)
+  var printBtn = document.getElementById('tascPrintReportBtn');
+  if (printBtn) {
+    printBtn.addEventListener('click', function() {
+      window.focus();
+      window.print();
+    });
+  }
+
+  var lineDatasets = ${chartTags.length > 0 ? JSON.stringify(chartDatasets) : '[]'};
+  var barLabels = ${dataset.tags.length > 0 ? JSON.stringify(barLabels) : '[]'};
+  var barAvgs = ${dataset.tags.length > 0 ? JSON.stringify(barAvgs) : '[]'};
+  var barMins = ${dataset.tags.length > 0 ? JSON.stringify(barMins) : '[]'};
+  var barMaxs = ${dataset.tags.length > 0 ? JSON.stringify(barMaxs) : '[]'};
+  var palette = ['#3b82f6','#10b981','#f59e0b','#ef4444','#8b5cf6','#06b6d4','#f97316'];
+
+  function setupCanvas(id) {
+    var canvas = document.getElementById(id);
+    if (!canvas || !canvas.parentElement) return null;
+    var rect = canvas.parentElement.getBoundingClientRect();
+    var w = Math.max(320, Math.floor(rect.width || 640));
+    var h = Math.max(180, Math.floor(rect.height || 260));
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx: ctx, w: w, h: h };
+  }
+
+  function fmtNum(v) {
+    if (!isFinite(v)) return '0';
+    var abs = Math.abs(v);
+    if (abs >= 1000) return v.toFixed(0);
+    if (abs >= 10) return v.toFixed(1);
+    return v.toFixed(2);
+  }
+
+  function theme(isPrint) {
+    return isPrint
+      ? { text: '#334155', subtext: '#475569', grid: '#cbd5e1', axis: '#64748b' }
+      : { text: '#cbd5e1', subtext: '#94a3b8', grid: '#334155', axis: '#64748b' };
+  }
+
+  function drawLineChart(isPrint) {
+    if (!lineDatasets.length) return;
+    var s = setupCanvas('lineChart');
+    if (!s) return;
+    var ctx = s.ctx, w = s.w, h = s.h, t = theme(isPrint);
+    ctx.clearRect(0, 0, w, h);
+
+    var allPts = [];
+    lineDatasets.forEach(function(ds) {
+      (ds.data || []).forEach(function(p) {
+        if (isFinite(p.x) && isFinite(p.y)) allPts.push(p);
+      });
+    });
+    if (!allPts.length) return;
+
+    var minX = allPts[0].x, maxX = allPts[0].x;
+    var minY = allPts[0].y, maxY = allPts[0].y;
+    allPts.forEach(function(p) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    });
+    if (maxX === minX) maxX = minX + 60000;
+    if (maxY === minY) { minY -= 1; maxY += 1; }
+    var yPad = (maxY - minY) * 0.08;
+    minY -= yPad;
+    maxY += yPad;
+
+    var pad = { top: 34, right: 18, bottom: 34, left: 56 };
+    var pw = Math.max(60, w - pad.left - pad.right);
+    var ph = Math.max(60, h - pad.top - pad.bottom);
+
+    // Legend
+    var lx = pad.left;
+    ctx.font = '11px Segoe UI, Arial, sans-serif';
+    lineDatasets.forEach(function(ds) {
+      var label = String(ds.label || '').slice(0, 28);
+      var tw = ctx.measureText(label).width;
+      if (lx + tw + 26 > w - pad.right) return;
+      ctx.fillStyle = ds.borderColor || '#3b82f6';
+      ctx.fillRect(lx, 10, 14, 4);
+      ctx.fillStyle = t.text;
+      ctx.textAlign = 'left';
+      ctx.fillText(label, lx + 18, 15);
+      lx += tw + 30;
+    });
+
+    // Horizontal gridlines & Y labels
+    var ySteps = 5;
+    ctx.font = '10px Segoe UI, Arial, sans-serif';
+    for (var i = 0; i <= ySteps; i++) {
+      var frac = i / ySteps;
+      var val = maxY - frac * (maxY - minY);
+      var y = pad.top + frac * ph;
+      ctx.strokeStyle = t.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(w - pad.right, y);
+      ctx.stroke();
+      ctx.fillStyle = t.axis;
+      ctx.textAlign = 'right';
+      ctx.fillText(fmtNum(val), pad.left - 8, y + 3);
+    }
+
+    // X time ticks
+    var xSteps = Math.min(6, Math.max(2, Math.floor(pw / 110)));
+    for (var xi = 0; xi <= xSteps; xi++) {
+      var xf = xi / xSteps;
+      var ts = minX + xf * (maxX - minX);
+      var xx = pad.left + xf * pw;
+      ctx.fillStyle = t.axis;
+      ctx.textAlign = xi === 0 ? 'left' : xi === xSteps ? 'right' : 'center';
+      ctx.fillText(new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), xx, h - 10);
+    }
+
+    // Series lines
+    lineDatasets.forEach(function(ds) {
+      var pts = (ds.data || []).filter(function(p) { return isFinite(p.x) && isFinite(p.y); });
+      if (!pts.length) return;
+      ctx.strokeStyle = ds.borderColor || '#3b82f6';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      pts.forEach(function(p, idx) {
+        var px = pad.left + ((p.x - minX) / (maxX - minX)) * pw;
+        var py = pad.top + (1 - (p.y - minY) / (maxY - minY)) * ph;
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      if (pts.length <= 24) {
+        ctx.fillStyle = ds.borderColor || '#3b82f6';
+        pts.forEach(function(p) {
+          var px = pad.left + ((p.x - minX) / (maxX - minX)) * pw;
+          var py = pad.top + (1 - (p.y - minY) / (maxY - minY)) * ph;
+          ctx.beginPath();
+          ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        });
       }
-    }
+    });
   }
-});
-` : ''}
 
-// ─── Average Bar Chart ───────────────────────────────────────────────────────
-${dataset.tags.length > 0 ? `
-const barAvgCtx = document.getElementById('barAvgChart').getContext('2d');
-new Chart(barAvgCtx, {
-  type: 'bar',
-  data: {
-    labels: ${JSON.stringify(barLabels)},
-    datasets: [{
-      label: 'Average',
-      data: ${JSON.stringify(barAvgs)},
-      backgroundColor: ['#3b82f6','#10b981','#f59e0b','#ef4444','#8b5cf6','#06b6d4','#f97316'].slice(0, ${barLabels.length}),
-      borderRadius: 4
-    }]
-  },
-  options: {
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: { legend: { display: false } },
-    scales: {
-      x: { ticks: { color: '#64748b', font: { size: 10 }, maxRotation: 30 }, grid: { display: false } },
-      y: { ticks: { color: '#64748b', font: { size: 10 } }, grid: { color: '#1e293b' } }
-    }
-  }
-});
+  function drawBars(canvasId, seriesList, usePerBarColor, isPrint) {
+    if (!barLabels.length || !seriesList.length) return;
+    var s = setupCanvas(canvasId);
+    if (!s) return;
+    var ctx = s.ctx, w = s.w, h = s.h, t = theme(isPrint);
+    ctx.clearRect(0, 0, w, h);
 
-const barMinMaxCtx = document.getElementById('barMinMaxChart').getContext('2d');
-new Chart(barMinMaxCtx, {
-  type: 'bar',
-  data: {
-    labels: ${JSON.stringify(barLabels)},
-    datasets: [
-      { label: 'Min', data: ${JSON.stringify(barMins)}, backgroundColor: '#1d4ed8', borderRadius: 4 },
-      { label: 'Max', data: ${JSON.stringify(barMaxs)}, backgroundColor: '#dc2626', borderRadius: 4 }
-    ]
-  },
-  options: {
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: { legend: { labels: { color: '#94a3b8', font: { size: 11 } } } },
-    scales: {
-      x: { ticks: { color: '#64748b', font: { size: 10 }, maxRotation: 30 }, grid: { display: false } },
-      y: { ticks: { color: '#64748b', font: { size: 10 } }, grid: { color: '#1e293b' } }
+    var vals = [];
+    seriesList.forEach(function(sr) {
+      sr.data.forEach(function(v) { if (isFinite(v)) vals.push(v); });
+    });
+    if (!vals.length) return;
+
+    var minY = Math.min(0, Math.min.apply(null, vals));
+    var maxY = Math.max(0, Math.max.apply(null, vals));
+    if (maxY === minY) maxY = minY + 1;
+    maxY += (maxY - minY) * 0.1;
+
+    var pad = { top: seriesList.length > 1 ? 30 : 16, right: 16, bottom: 42, left: 52 };
+    var pw = Math.max(60, w - pad.left - pad.right);
+    var ph = Math.max(60, h - pad.top - pad.bottom);
+
+    if (seriesList.length > 1) {
+      var lx = pad.left;
+      ctx.font = '11px Segoe UI, Arial, sans-serif';
+      seriesList.forEach(function(sr) {
+        ctx.fillStyle = sr.color;
+        ctx.fillRect(lx, 8, 12, 8);
+        ctx.fillStyle = t.text;
+        ctx.textAlign = 'left';
+        ctx.fillText(sr.name, lx + 16, 16);
+        lx += ctx.measureText(sr.name).width + 32;
+      });
     }
+
+    var ySteps = 4;
+    ctx.font = '10px Segoe UI, Arial, sans-serif';
+    for (var i = 0; i <= ySteps; i++) {
+      var frac = i / ySteps;
+      var val = maxY - frac * (maxY - minY);
+      var y = pad.top + frac * ph;
+      ctx.strokeStyle = t.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(w - pad.right, y);
+      ctx.stroke();
+      ctx.fillStyle = t.axis;
+      ctx.textAlign = 'right';
+      ctx.fillText(fmtNum(val), pad.left - 8, y + 3);
+    }
+
+    var groupW = pw / barLabels.length;
+    var barAreaW = groupW * 0.72;
+    var singleW = Math.max(8, Math.min(44, barAreaW / seriesList.length - 3));
+    var zeroY = pad.top + (1 - (0 - minY) / (maxY - minY)) * ph;
+
+    barLabels.forEach(function(lbl, idx) {
+      var groupCenter = pad.left + (idx + 0.5) * groupW;
+      var totalBarsW = seriesList.length * singleW + (seriesList.length - 1) * 4;
+      var startX = groupCenter - totalBarsW / 2;
+
+      seriesList.forEach(function(sr, sIdx) {
+        var val = Number(sr.data[idx] || 0);
+        var valY = pad.top + (1 - (val - minY) / (maxY - minY)) * ph;
+        var topY = Math.min(zeroY, valY);
+        var barH = Math.max(2, Math.abs(zeroY - valY));
+        var bx = startX + sIdx * (singleW + 4);
+        ctx.fillStyle = usePerBarColor ? palette[idx % palette.length] : sr.color;
+        ctx.fillRect(bx, topY, singleW, barH);
+      });
+
+      var shortLbl = String(lbl).length > 14 ? String(lbl).slice(0, 12) + '..' : String(lbl);
+      ctx.fillStyle = t.axis;
+      ctx.textAlign = 'center';
+      ctx.fillText(shortLbl, groupCenter, h - 14);
+    });
   }
-});
-` : ''}
+
+  function renderAllCharts(isPrint) {
+    drawLineChart(isPrint);
+    drawBars('barAvgChart', [{ name: 'Average', data: barAvgs, color: '#3b82f6' }], true, isPrint);
+    drawBars('barMinMaxChart', [
+      { name: 'Min', data: barMins, color: '#1d4ed8' },
+      { name: 'Max', data: barMaxs, color: '#dc2626' }
+    ], false, isPrint);
+  }
+
+  renderAllCharts(false);
+  window.addEventListener('resize', function() { renderAllCharts(false); });
+  window.addEventListener('beforeprint', function() { renderAllCharts(true); });
+  window.addEventListener('afterprint', function() { renderAllCharts(false); });
+})();
 <\/script>
 </body>
 </html>`;

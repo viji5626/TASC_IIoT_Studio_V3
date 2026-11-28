@@ -3,6 +3,7 @@ import path from 'path';
 import { serverEmailService } from '../email/ServerEmailService';
 import type { SmtpServerConfig } from '../../types/reporting';
 import type { ServerAlarm } from './ServerAlarmEngine';
+import { getTascDataFile } from '../../utils/appPaths';
 
 export interface AlarmEmailRecipient {
   id: string;
@@ -22,7 +23,7 @@ export interface AlarmEmailConfig {
   recipients: AlarmEmailRecipient[];
 }
 
-const CONFIG_FILE = path.join(process.cwd(), 'data', 'tasc_alarm_email_config.json');
+const CONFIG_FILE = getTascDataFile('tasc_alarm_email_config.json');
 
 const DEFAULT_CONFIG: AlarmEmailConfig = {
   enabled: false,

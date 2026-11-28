@@ -23,22 +23,10 @@ export const AssetLibrary3dPanel: React.FC<AssetLibrary3dPanelProps> = ({
   }, []);
 
   // Map AI Assets into standard 3D Catalog items
-  const aiCatalogItems: AssetCatalogItem3D[] = useMemo(() => {
-    return aiAssets.map(a => ({
-      id: a.id,
-      name: a.name,
-      sector: 'AI Generated Assets',
-      category: a.category,
-      tags: a.tags || ['ai', 'custom'],
-      assetType: 'parametric',
-      description: a.description,
-      defaultW: a.dimensions.width,
-      defaultH: a.dimensions.height,
-      defaultD: a.dimensions.depth,
-      animatableParts: a.telemetryHooks.map(h => `${h.displayName} (${h.channelType})`),
-      icon: a.icon || 'fa-cubes'
-    }));
-  }, [aiAssets]);
+  const aiCatalogItems: AssetCatalogItem3D[] = useMemo(
+    () => aiAssets.map(a => Ai3dAssetService.toCatalogItem(a)),
+    [aiAssets]
+  );
 
   // Combined asset catalog
   const allAssets = useMemo(() => {

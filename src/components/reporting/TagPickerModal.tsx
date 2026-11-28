@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useAppStore } from '../../store/useAppStore';
 
 interface Props {
@@ -24,6 +24,29 @@ export const TagPickerModal: React.FC<Props> = ({
 
   const [search, setSearch] = useState('');
   const [selectedProtocol, setSelectedProtocol] = useState<string>('all');
+  const [serverTagCatalog, setServerTagCatalog] = useState<{
+    historianTags: string[];
+    staticTags: Array<{ tagId: string; path: string; value: string; dataType: string; unit?: string; description?: string }>;
+    registers: Array<{ id: string; name: string; path: string; currentValue: string; dataType: string; description?: string }>;
+  }>({ historianTags: [], staticTags: [], registers: [] });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetch('/api/historian/tags')
+      .then(r => r.json())
+      .then(data => {
+        if (!cancelled && data.success) {
+          setServerTagCatalog({
+            historianTags: Array.isArray(data.historianTags) ? data.historianTags : [],
+            staticTags: Array.isArray(data.staticTags) ? data.staticTags : [],
+            registers: Array.isArray(data.registers) ? data.registers : []
+          });
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isOpen]);
 
   const connectionMap = useMemo(() => {
     const map = new Map<string, any>();
@@ -88,8 +111,59 @@ export const TagPickerModal: React.FC<Props> = ({
     };
 
     extractFromNodes(assetHierarchy);
+
+    // Track already-seen tagIds so SQLite / Historian additions deduplicate cleanly
+    const seenIds = new Set(list.map(t => t.tagId));
+
+    // 3. SQLite Static Tags (/api/udm/static-tags via /api/historian/tags)
+    for (const st of serverTagCatalog.staticTags) {
+      if (seenIds.has(st.tagId)) continue;
+      seenIds.add(st.tagId);
+      const shortName = st.path ? st.path.split(/[/.]/).pop() || st.tagId : st.tagId;
+      list.push({
+        tagId: st.tagId,
+        tagName: shortName,
+        description: st.description || `SQLite Static Tag (${st.dataType})`,
+        address: st.path || `Val: ${st.value}`,
+        unit: st.unit,
+        protocol: 'SQLITE STATIC',
+        connectionName: 'TASC SQLite Tag Store',
+        isAsset: true
+      });
+    }
+
+    // 4. UDM / Data Registers
+    for (const reg of serverTagCatalog.registers) {
+      if (seenIds.has(reg.id)) continue;
+      seenIds.add(reg.id);
+      list.push({
+        tagId: reg.id,
+        tagName: reg.name || reg.id,
+        description: reg.description || reg.path,
+        address: reg.path || `Val: ${reg.currentValue}`,
+        protocol: 'DATA REGISTER',
+        connectionName: 'TASC Data Registers',
+        isAsset: true
+      });
+    }
+
+    // 5. Server Historian Configured Tags (persisted from drivers/projects even if offline)
+    for (const hTagId of serverTagCatalog.historianTags) {
+      if (seenIds.has(hTagId)) continue;
+      seenIds.add(hTagId);
+      list.push({
+        tagId: hTagId,
+        tagName: hTagId,
+        description: 'Recorded in Server SQLite Historian',
+        address: hTagId,
+        protocol: 'HISTORIAN',
+        connectionName: 'Server Historian DB',
+        isAsset: false
+      });
+    }
+
     return list;
-  }, [rawDriverTags, assetHierarchy, connectionMap]);
+  }, [rawDriverTags, assetHierarchy, connectionMap, serverTagCatalog]);
 
   const protocols = useMemo(() => {
     const set = new Set<string>();

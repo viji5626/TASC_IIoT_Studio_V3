@@ -30,8 +30,6 @@ interface SqlDataSourcesModalProps {
 }
 
 export const SqlDataSourcesModal: React.FC<SqlDataSourcesModalProps> = ({ isOpen, onClose }) => {
-  if (!isOpen) return null;
-
   const store = useAppStore();
   const editionMgr = EditionManager.fromState(store.appState);
   const isCommunity = editionMgr.IsCommunity();
@@ -80,14 +78,16 @@ export const SqlDataSourcesModal: React.FC<SqlDataSourcesModalProps> = ({ isOpen
   const [isTesting, setIsTesting] = useState(false);
 
   useEffect(() => {
-    loadAll();
-  }, []);
+    if (isOpen) {
+      loadAll();
+    }
+  }, [isOpen]);
 
   useEffect(() => {
-    if (sourceForm.database) {
+    if (isOpen && sourceForm.database) {
       fetchTables(sourceForm.database);
     }
-  }, [sourceForm.database]);
+  }, [isOpen, sourceForm.database]);
 
   const loadAll = async () => {
     setIsLoading(true);
@@ -214,6 +214,8 @@ export const SqlDataSourcesModal: React.FC<SqlDataSourcesModalProps> = ({ isOpen
       setIsTesting(false);
     }
   };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-[220] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 animate-in fade-in duration-150">

@@ -239,6 +239,10 @@ export const ReportDesignerStudio: React.FC<Props> = ({ initialReport, onSave, o
   // ─── Save & Export ─────────────────────────────────────────────────────────
 
   const handleSaveReport = () => {
+    // Sync timestamp column resolution with defaultResolution and reset nextRunAt so backend recalculates cleanly
+    const syncedSchedule: ReportSchedule = schedule.enabled
+      ? { ...schedule, nextRunAt: undefined }
+      : { ...schedule, nextRunAt: undefined };
     const def: CustomReportDefinition = {
       reportId: initialReport?.reportId || genId('rep'),
       reportName: reportName.trim() || 'Untitled Report',
@@ -255,7 +259,7 @@ export const ReportDesignerStudio: React.FC<Props> = ({ initialReport, onSave, o
       columns,
       defaultResolution,
       delivery,
-      schedule,
+      schedule: syncedSchedule,
       trigger,
       createdAt: initialReport?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
@@ -548,7 +552,10 @@ export const ReportDesignerStudio: React.FC<Props> = ({ initialReport, onSave, o
                           <i className="fas fa-chevron-down" />
                         </button>
                       </div>
-                      <span className="text-[10px] font-mono text-slate-500 font-bold ml-1">#{index + 1}</span>
+                      <div className="flex flex-col ml-1 min-w-0">
+                        <span className="text-[10px] font-mono text-slate-500 font-bold">#{index + 1}</span>
+                        <span className="text-[9px] font-mono text-sky-400/80 truncate" title={`Column variable ID for formulas: ${col.columnId}`}>{col.columnId}</span>
+                      </div>
                     </div>
 
                     {/* Column Header Name */}
@@ -582,8 +589,12 @@ export const ReportDesignerStudio: React.FC<Props> = ({ initialReport, onSave, o
                         <div>
                           <label className="text-[10px] text-slate-400 font-semibold block mb-0.5">Time Interval</label>
                           <select
-                            value={col.resolution || '1hour'}
-                            onChange={e => updateColumn(col.columnId, { resolution: e.target.value as any })}
+                            value={col.resolution || defaultResolution}
+                            onChange={e => {
+                              const nextRes = e.target.value as any;
+                              updateColumn(col.columnId, { resolution: nextRes });
+                              setDefaultResolution(nextRes);
+                            }}
                             className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
                           >
                             <option value="raw">Raw (Every Sample)</option>
@@ -655,7 +666,22 @@ export const ReportDesignerStudio: React.FC<Props> = ({ initialReport, onSave, o
                     ) : (
                       <div className="col-span-6 grid grid-cols-2 gap-2">
                         <div>
-                          <label className="text-[10px] text-slate-400 font-semibold block mb-0.5">Math Formula (Safe Expression)</label>
+                          <div className="flex items-center justify-between mb-0.5">
+                            <label className="text-[10px] text-slate-400 font-semibold">Math Formula (Safe Expression)</label>
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {columns.filter(c => c.columnType === 'tag').slice(0, 4).map(c => (
+                                <button
+                                  key={c.columnId}
+                                  type="button"
+                                  onClick={() => updateColumn(col.columnId, { formula: `${col.formula ? col.formula + ' ' : ''}${c.columnId}` })}
+                                  className="px-1 py-0.2 rounded bg-slate-900 hover:bg-sky-900/50 text-[9px] font-mono text-sky-400 border border-slate-700"
+                                  title={`Insert ${c.columnHeader} (${c.columnId})`}
+                                >
+                                  +{c.columnId}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
                           <input
                             type="text"
                             value={col.formula || ''}
@@ -1070,7 +1096,7 @@ Please find attached the official shift telemetry and quality audit report."
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                     <div>
                       <label className="text-xs font-semibold text-slate-300 block mb-1">Frequency</label>
                       <select
@@ -1080,38 +1106,85 @@ Please find attached the official shift telemetry and quality audit report."
                       >
                         <option value="daily">Daily (At specific hour)</option>
                         <option value="weekly">Weekly (Specific day of week)</option>
-                        <option value="monthly">Monthly (1st of month)</option>
+                        <option value="monthly">Monthly (Specific day of month)</option>
                         <option value="interval">Interval (Every N minutes)</option>
                       </select>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2">
+                    {schedule.frequency === 'interval' ? (
                       <div>
-                        <label className="text-xs font-semibold text-slate-300 block mb-1">Hour (0-23)</label>
+                        <label className="text-xs font-semibold text-slate-300 block mb-1">Interval (Minutes)</label>
                         <input
                           type="number"
-                          min={0}
-                          max={23}
-                          value={schedule.hour ?? 6}
-                          onChange={e => setSchedule({ ...schedule, hour: Number(e.target.value) })}
+                          min={1}
+                          max={1440}
+                          value={schedule.intervalMinutes ?? 60}
+                          onChange={e => setSchedule({ ...schedule, intervalMinutes: Math.max(1, Number(e.target.value)) })}
                           className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
                         />
                       </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-xs font-semibold text-slate-300 block mb-1">Hour (0-23)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={23}
+                            value={schedule.hour ?? 6}
+                            onChange={e => setSchedule({ ...schedule, hour: Number(e.target.value) })}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-xs font-semibold text-slate-300 block mb-1">Minute (0-59)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={59}
+                            value={schedule.minute ?? 0}
+                            onChange={e => setSchedule({ ...schedule, minute: Number(e.target.value) })}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {schedule.frequency === 'weekly' && (
                       <div>
-                        <label className="text-xs font-semibold text-slate-300 block mb-1">Minute (0-59)</label>
+                        <label className="text-xs font-semibold text-slate-300 block mb-1">Day of Week</label>
+                        <select
+                          value={schedule.weekday ?? 1}
+                          onChange={e => setSchedule({ ...schedule, weekday: Number(e.target.value) })}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                        >
+                          <option value={0}>Sunday</option>
+                          <option value={1}>Monday</option>
+                          <option value={2}>Tuesday</option>
+                          <option value={3}>Wednesday</option>
+                          <option value={4}>Thursday</option>
+                          <option value={5}>Friday</option>
+                          <option value={6}>Saturday</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {schedule.frequency === 'monthly' && (
+                      <div>
+                        <label className="text-xs font-semibold text-slate-300 block mb-1">Day of Month (1-28)</label>
                         <input
                           type="number"
-                          min={0}
-                          max={59}
-                          value={schedule.minute ?? 0}
-                          onChange={e => setSchedule({ ...schedule, minute: Number(e.target.value) })}
+                          min={1}
+                          max={28}
+                          value={schedule.dayOfMonth ?? 1}
+                          onChange={e => setSchedule({ ...schedule, dayOfMonth: Math.max(1, Math.min(28, Number(e.target.value))) })}
                           className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
                         />
                       </div>
-                    </div>
+                    )}
 
                     <div>
-                      <label className="text-xs font-semibold text-slate-300 block mb-1">Lookback Query Window</label>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">Lookback Window (Hours)</label>
                       <input
                         type="number"
                         min={1}
@@ -1162,23 +1235,36 @@ Please find attached the official shift telemetry and quality audit report."
                       >
                         <option value="tag_edge">Digital Bit Rising Edge (e.g. BATCH_COMPLETE = 1)</option>
                         <option value="tag_threshold">Analog Value Threshold (e.g. TEMP &gt; 85)</option>
-                        <option value="alarm_event">Critical Alarm Triggered</option>
+                        <option value="alarm_event">Critical / High Alarm Triggered</option>
                       </select>
                     </div>
 
-                    <div>
-                      <label className="text-xs font-semibold text-slate-300 block mb-1">Trigger Tag</label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTagPickerTarget({ type: 'trigger' });
-                          setIsTagPickerOpen(true);
-                        }}
-                        className="w-full bg-slate-800 border border-slate-700 hover:border-amber-500/60 rounded-xl px-3 py-2 text-left text-xs text-amber-400 font-mono truncate"
-                      >
-                        {trigger.edgeTagId || trigger.thresholdTagId || 'Select Trigger Tag...'}
-                      </button>
-                    </div>
+                    {trigger.type !== 'alarm_event' ? (
+                      <div>
+                        <label className="text-xs font-semibold text-slate-300 block mb-1">Trigger Tag</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTagPickerTarget({ type: 'trigger' });
+                            setIsTagPickerOpen(true);
+                          }}
+                          className="w-full bg-slate-800 border border-slate-700 hover:border-amber-500/60 rounded-xl px-3 py-2 text-left text-xs text-amber-400 font-mono truncate"
+                        >
+                          {trigger.edgeTagId || trigger.thresholdTagId || 'Select Trigger Tag...'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="text-xs font-semibold text-slate-300 block mb-1">Alarm Key Filter (Optional)</label>
+                        <input
+                          type="text"
+                          value={trigger.alarmKey || 'any_critical'}
+                          onChange={e => setTrigger({ ...trigger, alarmKey: e.target.value })}
+                          placeholder="any_critical or TagID_HH"
+                          className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                    )}
 
                     <div>
                       <label className="text-xs font-semibold text-slate-300 block mb-1">Storm Cooldown (Minutes) *</label>
@@ -1188,6 +1274,61 @@ Please find attached the official shift telemetry and quality audit report."
                         max={1440}
                         value={trigger.cooldownMinutes ?? 15}
                         onChange={e => setTrigger({ ...trigger, cooldownMinutes: Number(e.target.value) })}
+                        className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {trigger.type === 'tag_edge' && (
+                      <div>
+                        <label className="text-xs font-semibold text-slate-300 block mb-1">Target Edge Value</label>
+                        <input
+                          type="number"
+                          value={trigger.edgeExpectedValue ?? 1}
+                          onChange={e => setTrigger({ ...trigger, edgeExpectedValue: Number(e.target.value) })}
+                          className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                    )}
+
+                    {trigger.type === 'tag_threshold' && (
+                      <>
+                        <div>
+                          <label className="text-xs font-semibold text-slate-300 block mb-1">Operator</label>
+                          <select
+                            value={trigger.thresholdOperator || '>'}
+                            onChange={e => setTrigger({ ...trigger, thresholdOperator: e.target.value as any })}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                          >
+                            <option value=">">&gt; (Greater Than)</option>
+                            <option value=">=">&gt;= (Greater or Equal)</option>
+                            <option value="<">&lt; (Less Than)</option>
+                            <option value="<=">&lt;= (Less or Equal)</option>
+                            <option value="==">== (Equals)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-xs font-semibold text-slate-300 block mb-1">Threshold Value</label>
+                          <input
+                            type="number"
+                            step="any"
+                            value={trigger.thresholdValue ?? 0}
+                            onChange={e => setTrigger({ ...trigger, thresholdValue: Number(e.target.value) })}
+                            className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    <div>
+                      <label className="text-xs font-semibold text-slate-300 block mb-1">Capture Lookback (Hours)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={720}
+                        value={trigger.lookbackHours ?? 8}
+                        onChange={e => setTrigger({ ...trigger, lookbackHours: Number(e.target.value) })}
                         className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                       />
                     </div>

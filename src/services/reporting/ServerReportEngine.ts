@@ -16,6 +16,8 @@ import type {
 import { serverEmailService } from '../email/ServerEmailService';
 import { ServerHistorian } from '../historian/ServerHistorian';
 import { pollingManager } from '../pollingManager';
+import { UdmSqliteEngine } from '../udm/UdmSqliteEngine';
+import { getTascConfigPath, getTascDataDir } from '../../utils/appPaths';
 
 // Standard PDF 14 fonts for pdfmake (zero external font files required)
 const PDF_FONTS = {
@@ -52,17 +54,15 @@ export class ServerReportEngine {
   private db: DatabaseSync;
   private serverHistorian: ServerHistorian;
   private schedulerTimer: NodeJS.Timeout | null = null;
-  private triggersByTag: Map<string, { reportId: string; trigger: ReportTriggerConfig; prevVal: number; lastTriggeredMs: number }[]> = new Map();
+  private triggersByTag: Map<string, { reportId: string; trigger: ReportTriggerConfig; prevVal: number; hasPrevVal: boolean; lastTriggeredMs: number }[]> = new Map();
+  private alarmTriggers: Array<{ reportId: string; trigger: ReportTriggerConfig; lastTriggeredMs: number }> = [];
   private isProcessingQueue = false;
   private executedSchedulePeriods = new Set<string>();
 
   constructor(serverHistorian: ServerHistorian) {
     this.serverHistorian = serverHistorian;
 
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
+    const dataDir = getTascDataDir();
 
     const dbPath = path.join(dataDir, 'tasc_reports.db');
     this.db = new DatabaseSync(dbPath);
@@ -100,6 +100,7 @@ export class ServerReportEngine {
         is_scheduled INTEGER DEFAULT 0,
         trigger_type TEXT DEFAULT 'manual',
         unread INTEGER DEFAULT 1,
+        html_content TEXT,
         created_at TEXT NOT NULL,
         completed_at TEXT
       );
@@ -107,6 +108,21 @@ export class ServerReportEngine {
       CREATE INDEX IF NOT EXISTS idx_jobs_created ON report_jobs(created_at);
       CREATE INDEX IF NOT EXISTS idx_jobs_report ON report_jobs(report_id);
     `);
+
+    try {
+      this.db.exec(`ALTER TABLE report_jobs ADD COLUMN html_content TEXT`);
+    } catch {
+      // Column already exists
+    }
+
+    // Recover any stale 'generating' jobs left behind by an unexpected server restart
+    try {
+      this.db.prepare(`
+        UPDATE report_jobs
+        SET status = 'error', error_message = COALESCE(error_message, 'Interrupted by server restart')
+        WHERE status = 'generating'
+      `).run();
+    } catch {}
   }
 
   // ─── CRUD Report Configurations ─────────────────────────────────────────────
@@ -179,11 +195,20 @@ export class ServerReportEngine {
 
   private reloadTriggers(): void {
     this.triggersByTag.clear();
+    this.alarmTriggers = [];
     const configs = this.getAllConfigs();
 
     for (const cfg of configs) {
       if (cfg.trigger?.enabled) {
         const t = cfg.trigger;
+        if (t.type === 'alarm_event') {
+          this.alarmTriggers.push({
+            reportId: cfg.reportId,
+            trigger: t,
+            lastTriggeredMs: t.lastTriggeredAt ? new Date(t.lastTriggeredAt).getTime() : 0
+          });
+          continue;
+        }
         const tagId = t.edgeTagId || t.thresholdTagId;
         if (tagId) {
           const list = this.triggersByTag.get(tagId) || [];
@@ -191,6 +216,7 @@ export class ServerReportEngine {
             reportId: cfg.reportId,
             trigger: t,
             prevVal: 0,
+            hasPrevVal: false,
             lastTriggeredMs: t.lastTriggeredAt ? new Date(t.lastTriggeredAt).getTime() : 0
           });
           this.triggersByTag.set(tagId, list);
@@ -199,15 +225,44 @@ export class ServerReportEngine {
     }
   }
 
-  public evaluateTagChange(tagId: string, value: number, quality: number): void {
+  private coerceNumeric(raw: any): number | null {
+    if (typeof raw === 'number') return isFinite(raw) ? raw : null;
+    if (typeof raw === 'boolean') return raw ? 1 : 0;
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (s === 'true') return 1;
+      if (s === 'false') return 0;
+      if (s !== '' && !isNaN(Number(s))) return Number(s);
+    }
+    return null;
+  }
+
+  private isGoodQuality(quality: string | number | boolean | undefined): boolean {
+    if (quality === undefined || quality === null) return true;
+    if (typeof quality === 'number') return quality === 192 || quality === 0;
+    if (typeof quality === 'boolean') return quality;
+    const q = String(quality).trim().toLowerCase();
+    return q === 'good' || q === '192' || q === 'ok' || q === 'true';
+  }
+
+  public evaluateTagChange(tagId: string, rawValue: any, quality: string | number): void {
     const triggers = this.triggersByTag.get(tagId);
     if (!triggers || triggers.length === 0) return;
-    if (quality !== 192 /* GOOD quality */) return;
+    if (!this.isGoodQuality(quality)) return;
+
+    const value = this.coerceNumeric(rawValue);
+    if (value === null) return;
 
     const now = Date.now();
 
     for (const item of triggers) {
-      const cooldownMs = (item.trigger.cooldownMinutes || 15) * 60000;
+      if (!item.hasPrevVal) {
+        item.prevVal = value;
+        item.hasPrevVal = true;
+        continue;
+      }
+
+      const cooldownMs = Math.max(1, item.trigger.cooldownMinutes || 15) * 60000;
       if (now - item.lastTriggeredMs < cooldownMs) {
         item.prevVal = value;
         continue;
@@ -215,7 +270,7 @@ export class ServerReportEngine {
 
       let shouldFire = false;
 
-      // 1. Digital Edge Trigger (0 -> expectedValue)
+      // 1. Digital Edge Trigger (prevVal != expectedValue -> expectedValue)
       if (item.trigger.type === 'tag_edge') {
         const expected = item.trigger.edgeExpectedValue ?? 1;
         if (item.prevVal !== expected && value === expected) {
@@ -246,6 +301,38 @@ export class ServerReportEngine {
             console.error(`[ServerReportEngine] Trigger execution error for ${config.reportName}:`, err.message);
           });
         }
+      }
+    }
+  }
+
+  public evaluateAlarmEvent(eventData: { event?: string; alarm?: any }): void {
+    if (!eventData || eventData.event !== 'TRIGGERED' || !eventData.alarm) return;
+    if (this.alarmTriggers.length === 0) return;
+
+    const alarm = eventData.alarm;
+    const now = Date.now();
+
+    for (const item of this.alarmTriggers) {
+      const cooldownMs = Math.max(1, item.trigger.cooldownMinutes || 15) * 60000;
+      if (now - item.lastTriggeredMs < cooldownMs) continue;
+
+      const alarmKeyFilter = item.trigger.alarmKey;
+      const matchesFilter =
+        !alarmKeyFilter ||
+        alarmKeyFilter === 'any_critical'
+          ? (alarm.severity === 'critical' || alarm.severity === 'high' || !alarmKeyFilter)
+          : (alarm.alarmKey === alarmKeyFilter || alarm.tagId === alarmKeyFilter);
+
+      if (!matchesFilter) continue;
+
+      item.lastTriggeredMs = now;
+      const config = this.getConfigById(item.reportId);
+      if (config) {
+        const lookbackHours = item.trigger.lookbackHours || 8;
+        const fromMs = now - lookbackHours * 3600000;
+        this.executeReport(config, fromMs, now, { isScheduled: true, triggerType: 'alarm' }).catch(err => {
+          console.error(`[ServerReportEngine] Alarm trigger execution error for ${config.reportName}:`, err.message);
+        });
       }
     }
   }
@@ -344,7 +431,8 @@ export class ServerReportEngine {
     fromMs: number,
     toMs: number
   ): Promise<UnifiedReportDataset> {
-    const resolution = config.defaultResolution || '1hour';
+    const tsColumn = config.columns.find(c => c.columnType === 'timestamp');
+    const resolution = config.defaultResolution || tsColumn?.resolution || '1hour';
     const bucketSeconds = this.resolutionToSeconds(resolution);
 
     // Collect all tag IDs needed for columns and KPIs
@@ -356,28 +444,122 @@ export class ServerReportEngine {
       if (kpi.tagId) tagIds.add(kpi.tagId);
     });
 
-    // Query historian for each tag
-    const tagDataMap: Record<string, Array<{ ts: number; val: number }>> = {};
+    // Query historian for each tag (preserving bucket stats so per-column aggregation is respected)
+    interface TagBucketOrPoint {
+      ts: number;
+      val: number | null;
+      avg?: number | null;
+      min?: number | null;
+      max?: number | null;
+      sum?: number | null;
+      last?: number | null;
+    }
+    const tagDataMap: Record<string, TagBucketOrPoint[]> = {};
+    const tagLookupByCol: Record<string, Map<number, number | null>> = {};
 
     for (const tagId of tagIds) {
       if (bucketSeconds > 0) {
         const rawBuckets = this.serverHistorian.queryTagHistory(tagId, fromMs, toMs, bucketSeconds * 1000);
-        tagDataMap[tagId] = rawBuckets.map((b: any) => ({ ts: b.timestamp, val: b.avgValue ?? 0 }));
+        tagDataMap[tagId] = rawBuckets.map((b: any) => ({
+          ts: b.timestamp,
+          val: b.avgValue ?? null,
+          avg: b.avgValue ?? null,
+          min: b.minValue ?? null,
+          max: b.maxValue ?? null,
+          sum: b.sumValue ?? null,
+          last: b.lastValue ?? b.avgValue ?? null
+        }));
       } else {
-        const rawPoints = this.serverHistorian.queryTagHistory(tagId, fromMs, toMs);
-        tagDataMap[tagId] = rawPoints.map((p: any) => ({ ts: p.timestamp, val: p.value ?? 0 }));
+        const rawPoints = this.serverHistorian.queryTagHistory(tagId, fromMs, toMs, undefined, 50000);
+        tagDataMap[tagId] = rawPoints.map((p: any) => ({
+          ts: p.timestamp,
+          val: p.value ?? null
+        }));
       }
     }
 
-    // Generate continuous timestamp axis
-    const allTimestamps = new Set<number>();
-    Object.values(tagDataMap).forEach(pts => pts.forEach(p => allTimestamps.add(p.ts)));
+    // Coalesce nearly-simultaneous raw timestamps (e.g. scheduler logging 5 tags a few ms apart)
+    const rawTimestamps = new Set<number>();
+    Object.values(tagDataMap).forEach(pts => pts.forEach(p => rawTimestamps.add(p.ts)));
+    const sortedRawTs = Array.from(rawTimestamps).sort((a, b) => a - b);
 
-    // If downsampled, fill any gaps so rows are aligned
-    let sortedTs = Array.from(allTimestamps).sort((a, b) => a - b);
-    if (sortedTs.length === 0) {
-      // Create at least one point if no data
-      sortedTs = [fromMs, toMs];
+    let sortedTs: number[] = sortedRawTs;
+    const remappedTagLookup = new Map<string, Map<number, TagBucketOrPoint>>();
+
+    if (bucketSeconds === 0 && sortedRawTs.length > 0 && tagIds.size > 1) {
+      // Cluster multi-tag samples within 250ms unless the same tag already occupies the cluster
+      const clusters: Array<{ anchor: number; usedTags: Set<string> }> = [];
+      const rawTsToAnchor = new Map<number, number>();
+      const tagByTs = new Map<number, string[]>();
+      for (const [tid, pts] of Object.entries(tagDataMap)) {
+        for (const pt of pts) {
+          const arr = tagByTs.get(pt.ts) || [];
+          arr.push(tid);
+          tagByTs.set(pt.ts, arr);
+        }
+      }
+
+      for (const ts of sortedRawTs) {
+        const tagsAtTs = tagByTs.get(ts) || [];
+        const lastCluster = clusters[clusters.length - 1];
+        const canMerge =
+          lastCluster &&
+          ts - lastCluster.anchor <= 250 &&
+          tagsAtTs.every(tid => !lastCluster.usedTags.has(tid));
+
+        if (canMerge) {
+          tagsAtTs.forEach(tid => lastCluster.usedTags.add(tid));
+          rawTsToAnchor.set(ts, lastCluster.anchor);
+        } else {
+          const newCluster = { anchor: ts, usedTags: new Set(tagsAtTs) };
+          clusters.push(newCluster);
+          rawTsToAnchor.set(ts, ts);
+        }
+      }
+      sortedTs = clusters.map(c => c.anchor);
+      for (const [tid, pts] of Object.entries(tagDataMap)) {
+        const m = new Map<number, TagBucketOrPoint>();
+        for (const pt of pts) {
+          const anchor = rawTsToAnchor.get(pt.ts) ?? pt.ts;
+          m.set(anchor, pt);
+        }
+        remappedTagLookup.set(tid, m);
+      }
+    } else {
+      for (const [tid, pts] of Object.entries(tagDataMap)) {
+        const m = new Map<number, TagBucketOrPoint>();
+        for (const pt of pts) {
+          m.set(pt.ts, pt);
+        }
+        remappedTagLookup.set(tid, m);
+      }
+    }
+
+    // Pre-build O(1) value lookup per column applying each column's aggregation mode
+    for (const col of config.columns) {
+      if (col.columnType === 'tag' && col.tagId) {
+        const ptMap = remappedTagLookup.get(col.tagId);
+        const colMap = new Map<number, number | null>();
+        if (ptMap) {
+          for (const [ts, pt] of ptMap.entries()) {
+            let picked: number | null = pt.val;
+            if (bucketSeconds > 0) {
+              switch (col.aggregation) {
+                case 'min': picked = pt.min ?? pt.val; break;
+                case 'max': picked = pt.max ?? pt.val; break;
+                case 'sum': picked = pt.sum ?? pt.val; break;
+                case 'last':
+                case 'delta': picked = pt.last ?? pt.val; break;
+                case 'avg':
+                case 'raw':
+                default: picked = pt.avg ?? pt.val; break;
+              }
+            }
+            colMap.set(ts, picked);
+          }
+        }
+        tagLookupByCol[col.columnId] = colMap;
+      }
     }
 
     // Build unified rows with counter rollover protection & safe formula evaluation
@@ -385,18 +567,18 @@ export class ServerReportEngine {
     const prevValues: Record<string, number> = {};
 
     for (const ts of sortedTs) {
-      const formattedTime = this.formatTimestamp(ts, config.columns.find(c => c.columnType === 'timestamp')?.dateFormat);
+      const formattedTime = this.formatTimestamp(ts, tsColumn?.dateFormat);
       const values: Record<string, number | null> = {};
 
       for (const col of config.columns) {
         if (col.columnType === 'timestamp') {
           continue;
         } else if (col.columnType === 'tag' && col.tagId) {
-          const rawVal = tagDataMap[col.tagId]?.find(p => p.ts === ts)?.val ?? null;
+          const rawVal = tagLookupByCol[col.columnId]?.get(ts) ?? null;
 
           if (rawVal !== null && isFinite(rawVal)) {
             if (col.aggregation === 'delta') {
-              const prev = prevValues[col.tagId];
+              const prev = prevValues[col.columnId];
               if (prev !== undefined) {
                 if (rawVal < prev) {
                   // Totalizer rollover or reset
@@ -408,7 +590,7 @@ export class ServerReportEngine {
               } else {
                 values[col.columnId] = 0;
               }
-              prevValues[col.tagId] = rawVal;
+              prevValues[col.columnId] = rawVal;
             } else {
               values[col.columnId] = rawVal;
             }
@@ -420,8 +602,8 @@ export class ServerReportEngine {
 
       // Second pass for computed formula columns
       for (const col of config.columns) {
-        if (col.columnType === 'computed' && col.formula) {
-          values[col.columnId] = this.evaluateSafeFormula(col.formula, values);
+        if (col.columnType === 'computed' && (col.formula || col.customFormula)) {
+          values[col.columnId] = this.evaluateSafeFormula(col.formula || col.customFormula || '', values);
         }
       }
 
@@ -432,26 +614,38 @@ export class ServerReportEngine {
     const kpiResults: Array<{ title: string; value: number | string; unit?: string }> = [];
     for (const kpi of config.kpis) {
       const pts = tagDataMap[kpi.tagId] || [];
-      const vals = pts.map(p => p.val).filter(v => isFinite(v));
-      let kpiVal = 0;
+      let kpiVal: number | null = null;
 
-      if (vals.length > 0) {
-        if (kpi.aggregation === 'sum') kpiVal = vals.reduce((a, b) => a + b, 0);
-        else if (kpi.aggregation === 'avg') kpiVal = vals.reduce((a, b) => a + b, 0) / vals.length;
-        else if (kpi.aggregation === 'min') kpiVal = Math.min(...vals);
-        else if (kpi.aggregation === 'max') kpiVal = Math.max(...vals);
-        else if (kpi.aggregation === 'last') kpiVal = vals[vals.length - 1];
-        else if (kpi.aggregation === 'delta') {
-          const first = vals[0];
-          const last = vals[vals.length - 1];
-          kpiVal = last >= first ? last - first : last;
+      if (pts.length > 0) {
+        if (kpi.aggregation === 'sum') {
+          const vals = pts.map(p => (bucketSeconds > 0 ? p.sum : p.val)).filter((v): v is number => v !== null && isFinite(v));
+          if (vals.length > 0) kpiVal = vals.reduce((a, b) => a + b, 0);
+        } else if (kpi.aggregation === 'avg') {
+          const vals = pts.map(p => (bucketSeconds > 0 ? p.avg : p.val)).filter((v): v is number => v !== null && isFinite(v));
+          if (vals.length > 0) kpiVal = vals.reduce((a, b) => a + b, 0) / vals.length;
+        } else if (kpi.aggregation === 'min') {
+          const vals = pts.map(p => (bucketSeconds > 0 ? p.min : p.val)).filter((v): v is number => v !== null && isFinite(v));
+          if (vals.length > 0) kpiVal = Math.min(...vals);
+        } else if (kpi.aggregation === 'max') {
+          const vals = pts.map(p => (bucketSeconds > 0 ? p.max : p.val)).filter((v): v is number => v !== null && isFinite(v));
+          if (vals.length > 0) kpiVal = Math.max(...vals);
+        } else if (kpi.aggregation === 'last') {
+          const vals = pts.map(p => (bucketSeconds > 0 ? p.last : p.val)).filter((v): v is number => v !== null && isFinite(v));
+          if (vals.length > 0) kpiVal = vals[vals.length - 1];
+        } else if (kpi.aggregation === 'delta') {
+          const vals = pts.map(p => (bucketSeconds > 0 ? p.last : p.val)).filter((v): v is number => v !== null && isFinite(v));
+          if (vals.length > 0) {
+            const first = vals[0];
+            const last = vals[vals.length - 1];
+            kpiVal = last >= first ? last - first : last;
+          }
         }
       }
 
       const dec = kpi.decimals !== undefined ? kpi.decimals : 2;
       kpiResults.push({
         title: kpi.title,
-        value: Number(kpiVal.toFixed(dec)),
+        value: kpiVal !== null && isFinite(kpiVal) ? Number(kpiVal.toFixed(dec)) : '-',
         unit: kpi.unit
       });
     }
@@ -492,39 +686,46 @@ export class ServerReportEngine {
 
   private evaluateSafeFormula(formula: string, values: Record<string, number | null>): number | null {
     try {
-      // Replace column IDs like col_1 with their numeric values
+      // Replace longer column IDs first so e.g. col_10 is not clobbered by col_1
       let expr = formula;
-      for (const [colId, val] of Object.entries(values)) {
+      const entries = Object.entries(values).sort((a, b) => b[0].length - a[0].length);
+      for (const [colId, val] of entries) {
         const numVal = val !== null && isFinite(val) ? val : 0;
-        const regex = new RegExp(`\\b${colId}\\b`, 'g');
-        expr = expr.replace(regex, String(numVal));
+        const escaped = colId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const regex = new RegExp(`\\b${escaped}\\b`, 'g');
+        expr = expr.replace(regex, `(${numVal})`);
       }
 
-      // Security check: only allow numbers, whitespace, and math operators + - * / ( ) .
+      // Security check: only allow numbers, whitespace, and math operators + - * / ( ) . ^
       if (!/^[0-9+\-*/().\s^]+$/.test(expr)) {
         return null;
       }
 
       // Safe arithmetic evaluation using simple tokenized evaluator
-      return this.tokenizeAndEvaluateMath(expr);
+      const res = this.tokenizeAndEvaluateMath(expr);
+      return isFinite(res) ? res : null;
     } catch {
       return null;
     }
   }
 
   private tokenizeAndEvaluateMath(expr: string): number {
-    // Simple recursive-descent math evaluator
+    // Recursive-descent math evaluator with unary +/- and ^ exponentiation
     let pos = 0;
     const clean = expr.replace(/\s+/g, '');
 
     function parsePrimary(): number {
+      if (clean[pos] === '+' || clean[pos] === '-') {
+        const sign = clean[pos++] === '-' ? -1 : 1;
+        return sign * parsePrimary();
+      }
       if (clean[pos] === '(') {
         pos++;
         const val = parseAddSub();
         if (clean[pos] === ')') pos++;
         return val;
       }
-      const match = clean.slice(pos).match(/^([0-9]+(\.[0-9]+)?)/);
+      const match = clean.slice(pos).match(/^([0-9]+(\.[0-9]+)?|\.[0-9]+)/);
       if (match) {
         pos += match[0].length;
         return parseFloat(match[0]);
@@ -532,11 +733,21 @@ export class ServerReportEngine {
       return 0;
     }
 
+    function parsePower(): number {
+      const base = parsePrimary();
+      if (pos < clean.length && clean[pos] === '^') {
+        pos++;
+        const exp = parsePower();
+        return Math.pow(base, exp);
+      }
+      return base;
+    }
+
     function parseMulDiv(): number {
-      let val = parsePrimary();
+      let val = parsePower();
       while (pos < clean.length && (clean[pos] === '*' || clean[pos] === '/')) {
         const op = clean[pos++];
-        const next = parsePrimary();
+        const next = parsePower();
         if (op === '*') val *= next;
         else if (op === '/') val = next !== 0 ? val / next : 0;
       }
@@ -566,18 +777,21 @@ export class ServerReportEngine {
       views: [{ state: 'frozen', ySplit: 6 }]
     });
 
+    const mergeSpan = Math.max(4, dataset.columns.length, dataset.kpis.length);
+
     // 1. Title & Header Block
-    ws.mergeCells('A1:F1');
+    ws.mergeCells(1, 1, 1, mergeSpan);
     const titleCell = ws.getCell('A1');
     titleCell.value = dataset.title;
     titleCell.font = { name: 'Segoe UI', size: 16, bold: true, color: { argb: 'FF0F172A' } };
     titleCell.alignment = { vertical: 'middle' };
     ws.getRow(1).height = 30;
 
+    ws.mergeCells(2, 1, 2, mergeSpan);
     ws.getCell('A2').value = `Facility: ${dataset.facility} | Period: ${new Date(dataset.fromMs).toLocaleString()} to ${new Date(dataset.toMs).toLocaleString()} | Generated: ${new Date().toLocaleString()}`;
     ws.getCell('A2').font = { name: 'Segoe UI', size: 9, color: { argb: 'FF64748B' } };
 
-    // 2. KPI Summary Cards (Row 4)
+    // 2. KPI Summary Cards (Row 4-5)
     if (dataset.kpis.length > 0) {
       let kpiCol = 1;
       dataset.kpis.forEach(kpi => {
@@ -614,30 +828,39 @@ export class ServerReportEngine {
 
     // 4. Data Rows
     let currentRowIdx = 7;
-    for (const row of dataset.rows) {
-      const dataRow = ws.getRow(currentRowIdx);
-      dataset.columns.forEach((col, cIdx) => {
-        const cell = dataRow.getCell(cIdx + 1);
-        if (col.columnType === 'timestamp') {
-          cell.value = row.formattedTime;
-          cell.alignment = { horizontal: 'left' };
-        } else {
-          const val = row.values[col.columnId];
-          if (val !== null && isFinite(val)) {
-            cell.value = val;
-            cell.numFmt = col.decimals !== undefined ? (col.decimals === 0 ? '#,##0' : `#,##0.${'0'.repeat(col.decimals)}`) : '#,##0.00';
-            cell.alignment = { horizontal: 'right' };
-          } else {
-            cell.value = '-';
-            cell.alignment = { horizontal: 'center' };
-          }
-        }
-      });
+    if (dataset.rows.length === 0) {
+      ws.mergeCells(currentRowIdx, 1, currentRowIdx, Math.max(1, dataset.columns.length));
+      const emptyCell = ws.getRow(currentRowIdx).getCell(1);
+      emptyCell.value = 'No historian data recorded in the selected time range.';
+      emptyCell.font = { italic: true, color: { argb: 'FF64748B' } };
+      emptyCell.alignment = { horizontal: 'center' };
       currentRowIdx++;
+    } else {
+      for (const row of dataset.rows) {
+        const dataRow = ws.getRow(currentRowIdx);
+        dataset.columns.forEach((col, cIdx) => {
+          const cell = dataRow.getCell(cIdx + 1);
+          if (col.columnType === 'timestamp') {
+            cell.value = row.formattedTime;
+            cell.alignment = { horizontal: 'left' };
+          } else {
+            const val = row.values[col.columnId];
+            if (val !== null && val !== undefined && isFinite(val)) {
+              cell.value = val;
+              cell.numFmt = col.decimals !== undefined ? (col.decimals === 0 ? '#,##0' : `#,##0.${'0'.repeat(col.decimals)}`) : '#,##0.00';
+              cell.alignment = { horizontal: 'right' };
+            } else {
+              cell.value = '-';
+              cell.alignment = { horizontal: 'center' };
+            }
+          }
+        });
+        currentRowIdx++;
+      }
     }
 
     // 5. Footer Summary Row
-    if (Object.keys(dataset.footerSummary).length > 0) {
+    if (Object.keys(dataset.footerSummary).length > 0 && dataset.columns.length > 0) {
       const footerRow = ws.getRow(currentRowIdx);
       footerRow.height = 22;
       dataset.columns.forEach((col, cIdx) => {
@@ -660,9 +883,10 @@ export class ServerReportEngine {
 
     // Auto-fit column widths
     ws.columns.forEach(col => {
-      let maxLen = 12;
+      let maxLen = 14;
       col.eachCell?.({ includeEmpty: true }, cell => {
-        const len = String(cell.value || '').length;
+        if (cell.row === '1' || cell.row === '2') return;
+        const len = String(cell.value ?? '').length;
         if (len > maxLen) maxLen = Math.min(len + 4, 40);
       });
       col.width = maxLen;
@@ -673,11 +897,15 @@ export class ServerReportEngine {
   }
 
   public async renderPdf(dataset: UnifiedReportDataset): Promise<Buffer> {
+    const safeColumns = dataset.columns.length > 0
+      ? dataset.columns
+      : [{ columnId: 'col_empty', columnType: 'timestamp' as const, columnHeader: 'Timestamp', aggregation: 'raw' as const }];
+
     const tableBody: any[] = [];
 
     // Header row
     tableBody.push(
-      dataset.columns.map(col => ({
+      safeColumns.map(col => ({
         text: col.unitSuffix ? `${col.columnHeader}\n(${col.unitSuffix})` : col.columnHeader,
         bold: true,
         fillColor: '#1e293b',
@@ -687,43 +915,100 @@ export class ServerReportEngine {
       }))
     );
 
-    // Data rows (cap at 2,000 for PDF readability)
-    const pdfRows = dataset.rows.slice(0, 2000);
-    pdfRows.forEach((row, rIdx) => {
-      const rowData = dataset.columns.map(col => {
-        if (col.columnType === 'timestamp') {
-          return { text: row.formattedTime, fontSize: 8, alignment: 'left' };
-        }
-        const val = row.values[col.columnId];
-        const text = val !== null && isFinite(val)
-          ? val.toFixed(col.decimals !== undefined ? col.decimals : 2)
-          : '-';
-        return {
-          text,
-          fontSize: 8,
-          alignment: 'right',
-          fillColor: rIdx % 2 === 1 ? '#f8fafc' : undefined
-        };
+    if (dataset.rows.length === 0) {
+      tableBody.push(
+        safeColumns.map((_, idx) => ({
+          text: idx === 0 ? 'No historian data recorded in the selected time range.' : '',
+          colSpan: idx === 0 ? safeColumns.length : undefined,
+          italics: true,
+          color: '#64748b',
+          alignment: 'center',
+          fontSize: 9,
+          margin: [0, 8, 0, 8]
+        }))
+      );
+    } else {
+      // Data rows (cap at 2,000 for PDF readability)
+      const pdfRows = dataset.rows.slice(0, 2000);
+      pdfRows.forEach((row, rIdx) => {
+        const rowData = safeColumns.map(col => {
+          if (col.columnType === 'timestamp') {
+            return { text: row.formattedTime, fontSize: 8, alignment: 'left' };
+          }
+          const val = row.values[col.columnId];
+          const text = val !== null && val !== undefined && isFinite(val)
+            ? val.toFixed(col.decimals !== undefined ? col.decimals : 2)
+            : '-';
+          return {
+            text,
+            fontSize: 8,
+            alignment: 'right',
+            fillColor: rIdx % 2 === 1 ? '#f8fafc' : undefined
+          };
+        });
+        tableBody.push(rowData);
       });
-      tableBody.push(rowData);
-    });
+    }
 
     // Footer row
     if (Object.keys(dataset.footerSummary).length > 0) {
       tableBody.push(
-        dataset.columns.map((col, idx) => ({
-          text: idx === 0 ? 'Summary' : String(dataset.footerSummary[col.columnId] || ''),
-          bold: true,
-          fillColor: '#e2e8f0',
-          alignment: idx === 0 ? 'left' : 'right',
-          fontSize: 8
-        }))
+        safeColumns.map((col, idx) => {
+          const val = dataset.footerSummary[col.columnId];
+          return {
+            text: idx === 0 ? 'Summary' : (val !== undefined && val !== null ? String(val) : ''),
+            bold: true,
+            fillColor: '#e2e8f0',
+            alignment: idx === 0 ? 'left' : 'right',
+            fontSize: 8
+          };
+        })
       );
     }
 
+    const content: any[] = [
+      { text: dataset.title, fontSize: 16, bold: true, color: '#0f172a', margin: [0, 0, 0, 4] },
+      {
+        text: `Facility: ${dataset.facility} | Period: ${new Date(dataset.fromMs).toLocaleString()} - ${new Date(dataset.toMs).toLocaleString()} | Rows: ${dataset.rows.length}`,
+        fontSize: 9,
+        color: '#64748b',
+        margin: [0, 0, 0, 12]
+      }
+    ];
+
+    // Render KPI Summary Cards in PDF
+    if (dataset.kpis.length > 0) {
+      content.push({
+        table: {
+          widths: dataset.kpis.map(() => '*'),
+          body: [
+            dataset.kpis.map(kpi => ({
+              stack: [
+                { text: kpi.title.toUpperCase(), fontSize: 7, bold: true, color: '#64748b' },
+                { text: `${kpi.value}${kpi.unit ? ' ' + kpi.unit : ''}`, fontSize: 12, bold: true, color: '#0284c7', margin: [0, 3, 0, 0] }
+              ],
+              fillColor: '#f1f5f9',
+              margin: [6, 6, 6, 6]
+            }))
+          ]
+        },
+        layout: 'noBorders',
+        margin: [0, 0, 0, 14]
+      });
+    }
+
+    content.push({
+      table: {
+        headerRows: 1,
+        widths: safeColumns.map(c => c.columnType === 'timestamp' ? 'auto' : '*'),
+        body: tableBody
+      },
+      layout: 'lightHorizontalLines'
+    });
+
     const docDefinition: any = {
       defaultStyle: { font: 'Helvetica' },
-      pageOrientation: dataset.columns.length > 5 ? 'landscape' : 'portrait',
+      pageOrientation: safeColumns.length > 5 ? 'landscape' : 'portrait',
       pageSize: 'A4',
       pageMargins: [30, 40, 30, 40],
       header: (currentPage: number, pageCount: number) => ({
@@ -733,23 +1018,7 @@ export class ServerReportEngine {
         color: '#94a3b8',
         margin: [30, 15, 30, 0]
       }),
-      content: [
-        { text: dataset.title, fontSize: 16, bold: true, color: '#0f172a', margin: [0, 0, 0, 4] },
-        {
-          text: `Facility: ${dataset.facility} | Period: ${new Date(dataset.fromMs).toLocaleString()} - ${new Date(dataset.toMs).toLocaleString()}`,
-          fontSize: 9,
-          color: '#64748b',
-          margin: [0, 0, 0, 15]
-        },
-        {
-          table: {
-            headerRows: 1,
-            widths: dataset.columns.map(c => c.columnType === 'timestamp' ? 'auto' : '*'),
-            body: tableBody
-          },
-          layout: 'lightHorizontalLines'
-        }
-      ]
+      content
     };
 
     const doc = (pdfmake as any).createPdf(docDefinition);
@@ -796,18 +1065,30 @@ export class ServerReportEngine {
       </th>
     `).join('');
 
-    const rowsHtml = dataset.rows.map((row, idx) => `
+    const rowsHtml = dataset.rows.length === 0
+      ? `<tr><td colspan="${Math.max(1, dataset.columns.length)}" style="padding: 20px; text-align: center; color: #64748b; font-style: italic;">No historian data recorded in the selected time range.</td></tr>`
+      : dataset.rows.map((row, idx) => `
       <tr style="background: ${idx % 2 === 1 ? '#f8fafc' : '#ffffff'}; border-bottom: 1px solid #f1f5f9;">
         ${dataset.columns.map(col => {
           if (col.columnType === 'timestamp') {
             return `<td style="padding: 8px 12px; font-size: 11px; color: #334155;">${this.escHtml(row.formattedTime)}</td>`;
           }
           const val = row.values[col.columnId];
-          const text = val !== null && isFinite(val) ? val.toFixed(col.decimals !== undefined ? col.decimals : 2) : '-';
+          const text = val !== null && val !== undefined && isFinite(val) ? val.toFixed(col.decimals !== undefined ? col.decimals : 2) : '-';
           return `<td style="padding: 8px 12px; font-size: 11px; text-align: right; font-family: monospace; color: #0f172a;">${text}</td>`;
         }).join('')}
       </tr>
     `).join('');
+
+    const footerHtml = Object.keys(dataset.footerSummary).length > 0 && dataset.columns.length > 0
+      ? `<tfoot><tr style="background: #e2e8f0; border-top: 2px solid #0f172a; font-weight: 700;">
+          ${dataset.columns.map((col, idx) => {
+            if (idx === 0) return `<td style="padding: 9px 12px; font-size: 11px; color: #0f172a;">Summary</td>`;
+            const val = dataset.footerSummary[col.columnId];
+            return `<td style="padding: 9px 12px; font-size: 11px; text-align: right; font-family: monospace; color: #0284c7;">${val !== undefined && val !== null ? this.escHtml(String(val)) : ''}</td>`;
+          }).join('')}
+        </tr></tfoot>`
+      : '';
 
     return `
       <!DOCTYPE html>
@@ -816,7 +1097,7 @@ export class ServerReportEngine {
         <meta charset="utf-8" />
         <title>${this.escHtml(dataset.title)}</title>
         <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; color: #0f172a; }
+          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 24px; color: #0f172a; background: #ffffff; }
           @media print {
             body { padding: 0; }
             .no-print { display: none; }
@@ -827,6 +1108,11 @@ export class ServerReportEngine {
         </style>
       </head>
       <body>
+        <div class="no-print" style="display:flex;justify-content:flex-end;margin-bottom:14px;">
+          <button id="tascPrintReportBtn" type="button" style="background:#0284c7;color:#ffffff;border:none;padding:8px 16px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;">
+            Print / Save to PDF
+          </button>
+        </div>
         <div style="border-bottom: 2px solid #0284c7; padding-bottom: 12px; margin-bottom: 20px;">
           <h1 style="margin: 0; font-size: 20px; color: #0f172a;">${this.escHtml(dataset.title)}</h1>
           <p style="margin: 4px 0 0; font-size: 12px; color: #64748b;">
@@ -841,7 +1127,19 @@ export class ServerReportEngine {
         <table style="width: 100%; border-collapse: collapse; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
           <thead><tr>${headersHtml}</tr></thead>
           <tbody>${rowsHtml}</tbody>
+          ${footerHtml}
         </table>
+        <script>
+          (function() {
+            var btn = document.getElementById('tascPrintReportBtn');
+            if (btn) {
+              btn.addEventListener('click', function() {
+                window.focus();
+                window.print();
+              });
+            }
+          })();
+        <\/script>
       </body>
       </html>
     `;
@@ -880,9 +1178,12 @@ export class ServerReportEngine {
       const dataset = await this.buildUnifiedDataset(config, fromMs, toMs);
       job.rowCount = dataset.rows.length;
 
-      // 2. Render requested formats
-      const delivery = config.delivery;
-      const formatsNeeded = new Set<string>();
+      // 2. Render all standard downloadable & preview formats so XLSX, PDF, CSV, and HTML View always work
+      const delivery = config.delivery || {
+        email: { enabled: false, recipients: [], subjectTemplate: '', bodyTemplate: '', attachFormats: ['xlsx'] },
+        localSave: { enabled: false, directoryPath: '', formats: ['xlsx'] }
+      };
+      const formatsNeeded = new Set<string>(['xlsx', 'pdf', 'csv', 'html']);
 
       if (delivery.email?.enabled) {
         (delivery.email.attachFormats || ['xlsx']).forEach(f => formatsNeeded.add(f));
@@ -890,8 +1191,6 @@ export class ServerReportEngine {
       if (delivery.localSave?.enabled) {
         (delivery.localSave.formats || ['xlsx']).forEach(f => formatsNeeded.add(f));
       }
-      // Always generate xlsx by default for direct download
-      formatsNeeded.add('xlsx');
 
       const renderedBuffers: Record<string, Buffer> = {};
       const generatedFiles: Array<{ format: string; filename: string; path?: string; sizeBytes?: number }> = [];
@@ -927,7 +1226,7 @@ export class ServerReportEngine {
       }
 
       // Save generated files into server data/reports/ cache directory for web downloads
-      const reportsDir = path.join(process.cwd(), 'data', 'reports', jobId);
+      const reportsDir = path.join(getTascDataDir(), 'reports', jobId);
       fs.mkdirSync(reportsDir, { recursive: true });
 
       for (const file of generatedFiles) {
@@ -1047,10 +1346,36 @@ export class ServerReportEngine {
             }
           }
 
+          // 3b. Check SQLite static tags & UDM registers (tasc_scada.sqlite)
+          if (!prefix || prefix === 'tag' || prefix === 'asset' || prefix === 'sql') {
+            try {
+              const udm = UdmSqliteEngine.getInstance();
+              const staticMatch = udm.getAllStaticTags().find(t =>
+                t.tagId.toLowerCase() === tokenKey.toLowerCase() ||
+                t.path.toLowerCase() === tokenKey.toLowerCase() ||
+                t.path.toLowerCase().endsWith('/' + tokenKey.toLowerCase()) ||
+                t.path.toLowerCase().endsWith('.' + tokenKey.toLowerCase())
+              );
+              if (staticMatch) {
+                dynamicContext[rawKey] = staticMatch.value;
+                continue;
+              }
+              const regMatch = udm.getAllRegisters().find(r =>
+                r.id.toLowerCase() === tokenKey.toLowerCase() ||
+                r.name.toLowerCase() === tokenKey.toLowerCase() ||
+                r.path.toLowerCase() === tokenKey.toLowerCase()
+              );
+              if (regMatch) {
+                dynamicContext[rawKey] = regMatch.currentValue;
+                continue;
+              }
+            } catch {}
+          }
+
           // 4. Check tasc_core_config.json for tags, static values, or asset hierarchy
           if (!prefix || prefix === 'asset' || prefix === 'tag' || prefix === 'sql') {
             try {
-              const cfgPath = path.join(process.cwd(), 'tasc_core_config.json');
+              const cfgPath = getTascConfigPath();
               if (fs.existsSync(cfgPath)) {
                 const coreCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 
@@ -1158,8 +1483,8 @@ export class ServerReportEngine {
         job_id, report_id, title, type, status, from_ms, to_ms, row_count,
         error_message, generated_files_json, email_status, email_error,
         local_save_status, local_save_paths_json, is_scheduled, trigger_type,
-        unread, created_at, completed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        unread, html_content, created_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(job_id) DO UPDATE SET
         status = excluded.status,
         row_count = excluded.row_count,
@@ -1170,6 +1495,7 @@ export class ServerReportEngine {
         local_save_status = excluded.local_save_status,
         local_save_paths_json = excluded.local_save_paths_json,
         unread = excluded.unread,
+        html_content = COALESCE(excluded.html_content, report_jobs.html_content),
         completed_at = excluded.completed_at
     `);
 
@@ -1191,6 +1517,7 @@ export class ServerReportEngine {
       job.isScheduled ? 1 : 0,
       job.triggerType || 'manual',
       job.unread ? 1 : 0,
+      job.htmlContent || null,
       job.createdAt,
       job.completedAt || null
     );
@@ -1201,9 +1528,41 @@ export class ServerReportEngine {
       const stmt = this.db.prepare(`SELECT * FROM report_jobs WHERE job_id = ?`);
       const row = stmt.get(jobId) as any;
       if (!row) return null;
-      return this.mapJobRow(row);
+      const mapped = this.mapJobRow(row);
+      if (!mapped.htmlContent && mapped.generatedFiles) {
+        const htmlMeta = mapped.generatedFiles.find(f => f.format === 'html');
+        if (htmlMeta?.path && fs.existsSync(htmlMeta.path)) {
+          mapped.htmlContent = fs.readFileSync(htmlMeta.path, 'utf8');
+        }
+      }
+      return mapped;
     } catch {
       return null;
+    }
+  }
+
+  public deleteJob(jobId: string): boolean {
+    try {
+      const job = this.getJobById(jobId);
+      const res: any = this.db.prepare(`DELETE FROM report_jobs WHERE job_id = ?`).run(jobId);
+      if (job?.generatedFiles?.length) {
+        const jobDir = path.join(getTascDataDir(), 'reports', jobId);
+        if (fs.existsSync(jobDir)) {
+          fs.rmSync(jobDir, { recursive: true, force: true });
+        }
+      }
+      return Number(res?.changes || 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  public markAllRead(): number {
+    try {
+      const res: any = this.db.prepare(`UPDATE report_jobs SET unread = 0 WHERE unread = 1`).run();
+      return Number(res?.changes || 0);
+    } catch {
+      return 0;
     }
   }
 
@@ -1219,6 +1578,16 @@ export class ServerReportEngine {
   }
 
   private mapJobRow(row: any): ReportJob {
+    const generatedFiles = row.generated_files_json ? JSON.parse(row.generated_files_json) : [];
+    let htmlContent: string | undefined = row.html_content || undefined;
+    if (!htmlContent && Array.isArray(generatedFiles)) {
+      const htmlMeta = generatedFiles.find((f: any) => f.format === 'html');
+      if (htmlMeta?.path && fs.existsSync(htmlMeta.path)) {
+        try {
+          htmlContent = fs.readFileSync(htmlMeta.path, 'utf8');
+        } catch {}
+      }
+    }
     return {
       jobId: row.job_id,
       reportId: row.report_id || undefined,
@@ -1229,7 +1598,8 @@ export class ServerReportEngine {
       toMs: Number(row.to_ms),
       rowCount: row.row_count !== null ? Number(row.row_count) : undefined,
       errorMessage: row.error_message || undefined,
-      generatedFiles: row.generated_files_json ? JSON.parse(row.generated_files_json) : [],
+      htmlContent,
+      generatedFiles,
       emailStatus: row.email_status,
       emailError: row.email_error || undefined,
       localSaveStatus: row.local_save_status,

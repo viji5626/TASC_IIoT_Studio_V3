@@ -110,6 +110,7 @@ export interface AppContextType {
   setHistoryValues: React.Dispatch<React.SetStateAction<Record<string, { value: number; time: string; timestampMs?: number }[]>>>;
   mqttLogs: MqttMessageLog[];
   mqttConnected: boolean;
+  brokerStatusMap: Record<string, 'connected' | 'connecting' | 'disconnected'>;
   isSimulated: boolean;
   setIsSimulated: (v: boolean) => void;
   nowMs: number;
@@ -160,6 +161,8 @@ export interface AppContextType {
   // Handlers
   handlePublish: (topic: string, payload: string | number) => void;
   executePublish: (topic: string, payload: string | number) => void;
+  /** Live driver bridge (PLC read/write socket). Used for writes that must be confirmed by the server. */
+  driverBridgeClientRef: React.MutableRefObject<any>;
   handleAddPanelSelect: (type: string) => void;
   handleSavePanel: (panelData: any) => void;
   handleDeletePanel: (panelId: string) => void;
@@ -357,8 +360,8 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     return getAppTheme(appState.appTheme);
   }, [appState.appTheme]);
 
-  // Driver Engine placeholder ref passed to MQTT engine
-  const driverEngineRef = React.useRef<any>(null);
+  // Shared Driver Bridge Client Ref
+  const driverBridgeClientRef = React.useRef<any>(null);
 
   // MQTT Engine
   const mqttEngine = useMqttEngine({
@@ -366,7 +369,7 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     activeConnection,
     activeDashboard,
     activePanels,
-    driverBridgeClientRef: driverEngineRef.current?.driverBridgeClientRef,
+    driverBridgeClientRef,
     onResetRuntimeTimeout: resetRuntimeTimeoutTimer
   });
 
@@ -377,6 +380,7 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     setHistoryValues,
     mqttLogs,
     mqttConnected,
+    brokerStatusMap,
     isSimulated,
     setIsSimulated,
     nowMs,
@@ -389,9 +393,9 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     setAppState,
     activePanels,
     setLatestValues,
-    setHistoryValues
+    setHistoryValues,
+    driverBridgeClientRef
   });
-  driverEngineRef.current = driverEngine;
 
   // Alarm Engine
   const alarmEngine = useAlarmEngine({
@@ -571,19 +575,23 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
       setActiveDashboardId(targetDashId);
     }
 
-    const isTableOrGraph = type === 'tasc_grid' || type === 'line_graph' || type === 'alarm_log';
+    const isTableOrGraph = type === 'tasc_grid' || type === 'line_graph' || type === 'alarm_log' || type === 'canvas_3d';
 
     setEditingPanel({
       type,
       dashboardId: targetDashId,
       connectionId: targetConnId,
-      panelName: type === 'tasc_grid' ? 'SQL Telemetry Table' : `New ${type.toUpperCase()}`,
-      topic: `sensors/${type}`,
+      panelName: type === 'tasc_grid' ? 'SQL Telemetry Table' : type === 'canvas_3d' ? '3D Viewport' : `New ${type.toUpperCase()}`,
+      topic: type === 'canvas_3d' ? '' : `sensors/${type}`,
       qos: 0,
       colSpan: isTableOrGraph ? 2 : 1,
       rowSpan: isTableOrGraph ? 2 : 1,
-      w: type === 'tasc_grid' ? 640 : undefined,
-      h: type === 'tasc_grid' ? 320 : undefined,
+      w: type === 'tasc_grid' ? 640 : type === 'canvas_3d' ? 400 : undefined,
+      h: (type === 'tasc_grid' || type === 'canvas_3d') ? 320 : undefined,
+      canvas3dCameraPreset: type === 'canvas_3d' ? 'isometric' : undefined,
+      canvas3dShowGrid: type === 'canvas_3d' ? true : undefined,
+      canvas3dShowAxes: type === 'canvas_3d' ? true : undefined,
+      canvas3dBgAlpha: type === 'canvas_3d' ? 0 : undefined,
       sqlDatabase: 'DAIKIN_EMS',
       sqlTableName: 'MeterName',
       sqlSchema: 'dbo',
@@ -1303,6 +1311,7 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     setHistoryValues,
     mqttLogs,
     mqttConnected,
+    brokerStatusMap,
     isSimulated,
     setIsSimulated,
     nowMs,
@@ -1350,6 +1359,7 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
 
     handlePublish,
     executePublish,
+    driverBridgeClientRef,
     handleAddPanelSelect,
     handleSavePanel,
     handleDeletePanel,
@@ -1450,6 +1460,7 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     setHistoryValues,
     mqttLogs,
     mqttConnected,
+    brokerStatusMap,
     isSimulated,
     setIsSimulated,
     nowMs,
@@ -1493,6 +1504,7 @@ export function AppContextProvider({ children }: { children: React.ReactNode }) 
     setIsAiDrawerOpen,
     handlePublish,
     executePublish,
+    driverBridgeClientRef,
     handleAddPanelSelect,
     handleSavePanel,
     handleDeletePanel,

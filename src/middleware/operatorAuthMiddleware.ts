@@ -29,7 +29,15 @@ declare global {
  * Returns 401 if token is missing or invalid/expired.
  */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const isEnggAdmin = req.headers['x-tasc-engineering-admin'] === 'true' || req.headers['x-tasc-role'] === 'admin';
+  const remoteIp = req.ip || req.socket?.remoteAddress || '';
+  const isLoopback =
+    remoteIp === '127.0.0.1' ||
+    remoteIp === '::1' ||
+    remoteIp === '::ffff:127.0.0.1';
+
+  // Only allow the local Engineering Studio header shortcut on same-host loopback connections;
+  // remote requests MUST present a valid server-issued Bearer session token.
+  const isEnggAdmin = isLoopback && req.headers['x-tasc-engineering-admin'] === 'true';
   if (isEnggAdmin) {
     req.operatorUser = {
       token: 'engg_admin_token',

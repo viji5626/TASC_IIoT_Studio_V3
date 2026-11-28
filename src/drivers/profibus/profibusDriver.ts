@@ -1,4 +1,5 @@
 import { DriverConnection, DriverTag, DriverTagValue, DriverTagQuality } from '../../types/driver';
+import { parsePlcBool } from '../../utils/plcValueParser';
 
 export interface ProfibusNodeState {
   connectionId: string;
@@ -133,7 +134,7 @@ export class ProfibusDriver {
       if (tag.dataType === 'boolean') {
         const bitOffset = tag.pnBitOffset ?? 0;
         let currentByte = view.getUint8(byteOffset);
-        if (Boolean(value)) {
+        if (parsePlcBool(value)) {
           currentByte |= (1 << bitOffset);
         } else {
           currentByte &= ~(1 << bitOffset);

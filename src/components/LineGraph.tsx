@@ -97,6 +97,11 @@ function formatTimeTick(ts: number, spanMs: number): string {
   return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+const formatLocalDateTimeInput = (d: Date): string => {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
 // Generate Monotone Cubic Spline curve path (Fritsch-Carlson algorithm — zero overshoot / no false spikes)
 const getSplinePath = (coords: { x: number; y: number }[]): string => {
   if (!coords || coords.length === 0) return '';
@@ -236,11 +241,10 @@ export const LineGraph: React.FC<LineGraphProps> = ({
   const [selectedTimeRange, setSelectedTimeRange] = useState<'1M' | '10M' | '30M' | '1H' | '8H' | '1D' | '1W' | '1MO' | '1Y' | '5Y' | 'ALL' | 'CUSTOM'>('1M');
   const [showCustomDatePicker, setShowCustomDatePicker] = useState(false);
   const [customFrom, setCustomFrom] = useState(() => {
-    const d = new Date(Date.now() - 30 * 60 * 1000);
-    return d.toISOString().slice(0, 16);
+    return formatLocalDateTimeInput(new Date(Date.now() - 30 * 60 * 1000));
   });
   const [customTo, setCustomTo] = useState(() => {
-    return new Date().toISOString().slice(0, 16);
+    return formatLocalDateTimeInput(new Date());
   });
   const [cursor1Idx, setCursor1Idx] = useState<number | null>(null);
   const [cursor2Idx, setCursor2Idx] = useState<number | null>(null);
@@ -252,11 +256,10 @@ export const LineGraph: React.FC<LineGraphProps> = ({
   const [, setGapZones] = useState<{ gapStartMs: number; gapEndMs: number }[]>([]);
   const [histLoading, setHistLoading] = useState(false);
   const [histQueryStart, setHistQueryStart] = useState(() => {
-    const d = new Date(Date.now() - 3600 * 1000);
-    return d.toISOString().slice(0, 16);
+    return formatLocalDateTimeInput(new Date(Date.now() - 3600 * 1000));
   });
   const [histQueryEnd, setHistQueryEnd] = useState(() => {
-    return new Date().toISOString().slice(0, 16);
+    return formatLocalDateTimeInput(new Date());
   });
 
   const graphContainerRef = useRef<HTMLDivElement>(null);
@@ -358,13 +361,15 @@ export const LineGraph: React.FC<LineGraphProps> = ({
   }, [effectivePens, selectedTimeRange]);
 
   const handleHistoricalQuery = useCallback(async () => {
-    if (!panel?.pens && !panel?.topic) return;
+    if (!panel?.pens && !panel?.topic && !panel?.driverTagId) return;
     setHistLoading(true);
     const startMs = new Date(histQueryStart).getTime();
     const endMs = new Date(histQueryEnd).getTime();
     const topics: string[] = [];
     if (panel?.pens && panel.pens.length > 0) {
-      panel.pens.forEach(p => topics.push(p.id || p.topic));
+      panel.pens.forEach(p => topics.push(p.id || p.driverTagId || p.topic));
+    } else if (panel?.driverTagId) {
+      topics.push(panel.driverTagId);
     } else if (panel?.topic) {
       topics.push(panel.topic);
     }
@@ -398,7 +403,9 @@ export const LineGraph: React.FC<LineGraphProps> = ({
     setHistLoading(true);
     const topics: string[] = [];
     if (panel?.pens && panel.pens.length > 0) {
-      panel.pens.forEach(p => topics.push(p.id || p.topic));
+      panel.pens.forEach(p => topics.push(p.id || p.driverTagId || p.topic));
+    } else if (panel?.driverTagId) {
+      topics.push(panel.driverTagId);
     } else if (panel?.topic) {
       topics.push(panel.topic);
     }
@@ -648,7 +655,8 @@ export const LineGraph: React.FC<LineGraphProps> = ({
 
       const lastPointTimestampMs = liveVal?.timestampMs || (pts.length > 0 ? pts[pts.length - 1].timestampMs : undefined);
       const timeoutSec = panel?.staleTimeoutSeconds !== undefined ? panel.staleTimeoutSeconds : 5;
-      const isPenBad = liveVal?.quality === 'bad' || (lastPointTimestampMs ? ((Date.now() - lastPointTimestampMs) / 1000 > timeoutSec) : false);
+      const staleEnabled = panel?.enableStaleTimeout !== false;
+      const isPenBad = liveVal?.quality === 'bad' || (staleEnabled && lastPointTimestampMs ? ((Date.now() - lastPointTimestampMs) / 1000 > timeoutSec) : false);
 
       if (pts.length === 0) {
         const norm = Math.max(0, Math.min(1, (lVal - globalMin) / rangeY));
@@ -744,6 +752,20 @@ export const LineGraph: React.FC<LineGraphProps> = ({
         type: string
       ): string => {
         if (segs.length === 0) return '';
+        if (type === 'curve') {
+          const chains: Array<Array<{ x: number; y: number }>> = [];
+          for (let i = 0; i < segs.length; i++) {
+            const { p1, p2 } = segs[i];
+            const prevChain = chains[chains.length - 1];
+            const prevEnd = prevChain ? prevChain[prevChain.length - 1] : null;
+            if (!prevChain || !prevEnd || Math.abs(prevEnd.x - p1.x) > 0.1 || Math.abs(prevEnd.y - p1.y) > 0.1) {
+              chains.push([p1, p2]);
+            } else {
+              prevChain.push(p2);
+            }
+          }
+          return chains.map(c => getSplinePath(c)).join(' ');
+        }
         let d = '';
         for (let i = 0; i < segs.length; i++) {
           const { p1, p2 } = segs[i];

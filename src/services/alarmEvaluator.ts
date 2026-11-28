@@ -54,7 +54,10 @@ export function evaluateAlarms(
 
     if (!isOutputPanel) return;
 
-    const panelValObj = latestValues[panel.panelId] || (panel.topic ? latestValues[panel.topic] : undefined);
+    const panelValObj =
+      latestValues[panel.panelId] ||
+      (panel.driverTagId ? latestValues[panel.driverTagId] : undefined) ||
+      (panel.topic ? latestValues[panel.topic] : undefined);
     if (!panelValObj) return;
 
     const rawVal = panelValObj.val;
