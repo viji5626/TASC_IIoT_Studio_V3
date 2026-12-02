@@ -436,6 +436,38 @@ def handle_client(conn, addr):
                                 "executionTimeMs": round((time.time() - t0) * 1000, 2)
                             }
 
+                    elif cmd == "JEV_MAINTENANCE_ROUTING":
+                        telemetry = payload.get("telemetry", "")
+                        t0 = time.time()
+                        try:
+                            engine = get_jev_engine(payload)
+                            maint = engine.schedule_maintenance(telemetry)
+                            res = _format_jev_daemon_response(req_id, maint)
+                        except Exception as err:
+                            audit_logger.error(f"JEV_MAINTENANCE_ROUTING error: {err}")
+                            res = {
+                                "requestId": req_id,
+                                "status": "FALLBACK",
+                                "error": str(err),
+                                "executionTimeMs": round((time.time() - t0) * 1000, 2)
+                            }
+
+                    elif cmd == "JEV_PREDICTIVE_ALERT":
+                        telemetry = payload.get("telemetry", "")
+                        t0 = time.time()
+                        try:
+                            engine = get_jev_engine(payload)
+                            pred = engine.predict_early_warning(telemetry)
+                            res = _format_jev_daemon_response(req_id, pred)
+                        except Exception as err:
+                            audit_logger.error(f"JEV_PREDICTIVE_ALERT error: {err}")
+                            res = {
+                                "requestId": req_id,
+                                "status": "FALLBACK",
+                                "error": str(err),
+                                "executionTimeMs": round((time.time() - t0) * 1000, 2)
+                            }
+
                     elif cmd == "JEV_CALIBRATION_FEEDBACK":
                         try:
                             from jev_decision import get_calibration_memory

@@ -1,6 +1,13 @@
 import { FddActiveFault, FddAiDiagnosticReport, FddState } from './fddTypes';
 import { queryHistoricalRange } from './trendHistorianEngine';
 import { getCurrencySymbol } from './currencyManager';
+import { pythonBridge } from '../services/ai/pythonBridgeClient';
+
+export interface FddJevOptions {
+  provider?: string;
+  server_url?: string;
+  model_id?: string;
+}
 
 /**
  * Pre-processes 30-minute historical telemetry into a compact statistical feature matrix
@@ -23,7 +30,7 @@ export async function extractFaultStatisticalFeatures(
           const min = Math.min(...values);
           const max = Math.max(...values);
           const avg = values.reduce((a, b) => a + b, 0) / values.length;
-          
+
           // Compute linear regression slope (rate of change per hour)
           const firstVal = values[0];
           const lastVal = values[values.length - 1];
@@ -45,16 +52,17 @@ export async function extractFaultStatisticalFeatures(
 }
 
 /**
- * Generates an automated Rule-Based and AI-Augmented Root Cause Analysis (RCA) Report
- * for an active fault.
+ * Generates a JEV / Laya calibrated Root Cause Analysis + Maintenance Routing report
+ * from live fault telemetry and 30-min statistical slope features, falling back cleanly
+ * to rule-based heuristics when local JEV providers are offline.
  */
 export async function runFddRootCauseAnalysis(
-  fault: FddActiveFault
+  fault: FddActiveFault,
+  jevOptions: FddJevOptions = { provider: 'auto', model_id: 'auto' }
 ): Promise<FddAiDiagnosticReport> {
   const statFeatures = await extractFaultStatisticalFeatures(fault);
   const nowIso = new Date().toISOString();
 
-  // Rule-based deterministic baseline RCA matching industrial failure modes
   const report: FddAiDiagnosticReport = {
     reportId: `rca_${fault.faultId}_${Date.now()}`,
     faultId: fault.faultId,
@@ -65,6 +73,86 @@ export async function runFddRootCauseAnalysis(
     preventiveRecommendations: [],
     estimatedCostAvoidance: Math.round(fault.costPerHour * 24 * 100) / 100
   };
+
+  // Format deterministic telemetry + 30-min slope packet for JEV/Laya
+  const statLines = Object.entries(statFeatures)
+    .map(([tag, s]) => `${tag}: avg=${s.avg}, min=${s.min}, max=${s.max}, slope=${s.slopePerHour}/hr (${s.sampleCount} pts)`)
+    .join('; ');
+  const fddTelemetry = [
+    `FDD FAULT EVALUATION: Asset="${fault.assetName}" (Category: ${fault.category})`,
+    `RULE: "${fault.ruleName}" | Severity: ${fault.severity} | Duration: ${Math.round(fault.durationSeconds / 60)} min | Waste: ${fault.energyWasteKw} kW`,
+    `TRIGGER VALUES: ${JSON.stringify(fault.triggerValues || {})}`,
+    statLines ? `30M TREND SLOPES: ${statLines}` : '30M TREND SLOPES: No multi-point historian window available'
+  ].join('\n');
+
+  try {
+    const isRealJev = (b?: string) => Boolean(b) && !/fallback|unknown|none/i.test(String(b));
+    const [rca, maint, pred] = await Promise.all([
+      pythonBridge.runRootCauseAnalysis(fddTelemetry, jevOptions).catch(() => null),
+      pythonBridge.scheduleMaintenance(fddTelemetry, jevOptions).catch(() => null),
+      pythonBridge.predictEarlyWarning(fddTelemetry, jevOptions).catch(() => null),
+    ]);
+
+    if (rca && isRealJev(rca.backend) && rca.answers) {
+      const dist = rca.probabilities?.primary_root_cause || {};
+      const sortedCauses = Object.entries(dist)
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .slice(0, 3);
+
+      const evidenceLine = statLines
+        ? `30m Slopes: ${statLines} | Trigger: ${JSON.stringify(fault.triggerValues)}`
+        : `Initiating event: ${rca.initiating_event.replace(/_/g, ' ')} | Target: ${rca.subsystem_target.replace(/_/g, ' ')} | Values: ${JSON.stringify(fault.triggerValues)}`;
+
+      report.probableCauses = (sortedCauses.length > 0
+        ? sortedCauses
+        : [[rca.primary_root_cause, rca.confidence ?? 0.8]]
+      ).map(([cause, prob], idx) => ({
+        cause: String(cause).replace(/_/g, ' '),
+        confidence: Math.round(Number(prob) * 1000) / 10,
+        evidence: idx === 0
+          ? evidenceLine
+          : `Calibrated runner-up (${Math.round(Number(prob) * 1000) / 10}% via ${rca.backend})`
+      }));
+
+      report.immediateActions = [
+        `[${rca.severity_badge}] ${rca.immediate_rec_safety_action.replace(/_/g, ' ')} on ${rca.subsystem_target.replace(/_/g, ' ')}`,
+        `Mitigate collateral 60s risk: ${rca.secondary_damage_risk.replace(/_/g, ' ')}`
+      ];
+
+      if (maint && maint.answers) {
+        const wear = maint.answers.wear_status || 'MODERATE_WEAR';
+        const win = maint.answers.maintenance_window || 'NEXT_SHIFT';
+        const part = maint.answers.part_dispatch || 'NONE';
+        report.preventiveRecommendations.push(
+          `Wear Stage: ${wear.replace(/_/g, ' ')} (${Math.round((maint.confidence?.wear_status ?? 0.7) * 100)}%)`,
+          `Service Window: ${win.replace(/_/g, ' ')} | Spare Part Kit: ${part.replace(/_/g, ' ')}`
+        );
+      }
+      if (pred && pred.answers) {
+        report.preventiveRecommendations.push(
+          `Trend Trajectory: ${pred.answers.degradation_trend?.replace(/_/g, ' ') || 'N/A'} | Action: ${(pred.answers.early_warning_action || '').replace(/_/g, ' ')}`
+        );
+      }
+
+      report.jevMeta = {
+        backend: rca.backend || 'jev',
+        latencyMs: Math.round(((rca.latencyMs || 0) + (maint?.executionTimeMs || 0)) * 10) / 10,
+        overallRoute: rca.overallRoute,
+        predictionSet: rca.predictionSets?.primary_root_cause,
+        jevConfidence: rca.jevConfidence,
+        wearStatus: maint?.answers?.wear_status,
+        maintenanceWindow: maint?.answers?.maintenance_window,
+        partDispatch: maint?.answers?.part_dispatch,
+        trendPrediction: pred?.answers?.degradation_trend,
+        failureHorizon: pred?.answers?.failure_horizon,
+      };
+      return report;
+    }
+  } catch (err) {
+    console.warn('[FDD] JEV RCA failed, using deterministic baseline:', err);
+  }
+
+  // Deterministic rule-based baseline when local JEV providers are unavailable
 
   const cat = fault.category.toLowerCase();
   const ruleName = fault.ruleName.toLowerCase();

@@ -122,6 +122,18 @@ export interface FddAiDiagnosticReport {
   immediateActions: string[];
   preventiveRecommendations: string[];
   estimatedCostAvoidance: number;
+  jevMeta?: {
+    backend: string;
+    latencyMs?: number;
+    overallRoute?: 'auto' | 'review';
+    predictionSet?: string[];
+    jevConfidence?: number;
+    wearStatus?: string;
+    maintenanceWindow?: string;
+    partDispatch?: string;
+    trendPrediction?: string;
+    failureHorizon?: string;
+  };
 }
 
 export interface FddKpis {

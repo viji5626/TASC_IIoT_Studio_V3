@@ -816,6 +816,26 @@ async function startServer() {
     }
   });
 
+  // Scenario 7: Preventive Maintenance Routing (wear status, window, spare parts)
+  app.post('/api/ai/jev/maintenance', async (req, res) => {
+    try {
+      const data = await sendJevCommand('JEV_MAINTENANCE_ROUTING', req.body, 35000);
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ status: 'ERROR', message: err.message });
+    }
+  });
+
+  // Scenario 8: Predictive Early Warning & Drift Triage
+  app.post('/api/ai/jev/predictive', async (req, res) => {
+    try {
+      const data = await sendJevCommand('JEV_PREDICTIVE_ALERT', req.body, 35000);
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ status: 'ERROR', message: err.message });
+    }
+  });
+
   // Batch Parallel Meter Ranking
   app.post('/api/ai/jev/batch-meters', async (req, res) => {
     try {

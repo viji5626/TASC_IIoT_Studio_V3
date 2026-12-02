@@ -233,18 +233,100 @@ class ScadaDecisions:
         "wear_status": DecisionField(
             description="Estimated mechanical/thermal wear stage",
             field_type="score",
-            choices=["OPTIMAL", "EARLY_WEAR", "MODERATE_WEAR", "CRITICAL_FAILURE_IMMINENT"]
+            choices=["OPTIMAL", "EARLY_WEAR", "MODERATE_WEAR", "CRITICAL_FAILURE_IMMINENT"],
+            criteria={
+                "OPTIMAL": "Vibration, temperature, and hours cleanly within OEM baseline",
+                "EARLY_WEAR": "Early measurable drift/vibration trend above baseline; asset healthy",
+                "MODERATE_WEAR": "Sustained bearing/seal/filter degradation needing planned intervention",
+                "CRITICAL_FAILURE_IMMINENT": "Severe mechanical/thermal wear threatening imminent breakdown",
+            },
         ),
         "maintenance_window": DecisionField(
-            description="Recommended servicing timeframe",
+            description="Recommended servicing timeframe matched to wear severity",
             stage=2,
-            choices=["IMMEDIATE_STOP", "NEXT_SHIFT", "WEEKLY_SHUTDOWN", "MONTHLY_OVERHAUL", "RUN_TO_FAILURE"]
+            choices=["IMMEDIATE_STOP", "NEXT_SHIFT", "WEEKLY_SHUTDOWN", "MONTHLY_OVERHAUL", "RUN_TO_FAILURE"],
+            criteria={
+                "IMMEDIATE_STOP": "Isolate and stop asset immediately to avoid catastrophic damage",
+                "NEXT_SHIFT": "Schedule corrective maintenance at the next shift handover",
+                "WEEKLY_SHUTDOWN": "Plan work order for upcoming weekly scheduled maintenance window",
+                "MONTHLY_OVERHAUL": "Include in standard monthly preventive maintenance cycle",
+                "RUN_TO_FAILURE": "Monitor normal wear; non-critical auxiliary requires no intervention",
+            },
         ),
         "part_dispatch": DecisionField(
-            description="Spare parts requirement",
+            description="Primary spare parts kit required for servicing",
             stage=2,
-            choices=["BEARING_KIT", "SEAL_PACK", "IMPELLER_ASSY", "LUBRICANT_TOPUP", "NONE"]
+            choices=["BEARING_KIT", "SEAL_PACK", "IMPELLER_ASSY", "LUBRICANT_TOPUP", "NONE"],
+            criteria={
+                "BEARING_KIT": "Rolling element bearing kit for radial/axial vibration or overheat",
+                "SEAL_PACK": "Mechanical shaft seal / packing kit for suction or pressure leakage",
+                "IMPELLER_ASSY": "Impeller/rotor assembly for cavitation erosion or unbalance damage",
+                "LUBRICANT_TOPUP": "Oil/grease replenishment for early friction or lubrication drift",
+                "NONE": "Inspection/cleaning/calibration only; no spare parts needed",
+            },
         )
+    })
+
+    # 4b. Predictive Early Warning & Pre-Fault Drift Diagnosis (before hard alarm trips)
+    PREDICTIVE_EARLY_WARNING = DecisionSchema({
+        "degradation_trend": DecisionField(
+            description="Pre-fault telemetry regression trend and anomaly trajectory",
+            choices=[
+                "STABLE_BASELINE",
+                "GRADUAL_THERMAL_CREEP",
+                "BEARING_VIBRATION_ESCALATION",
+                "FOULING_OR_FILTER_CLOGGING",
+                "SUCTION_OR_PRESSURE_INSTABILITY",
+                "ELECTRICAL_INSULATION_OR_PHASE_DRIFT",
+            ],
+            criteria={
+                "STABLE_BASELINE": "Near-zero 30-min slope; signals steady within normal noise margin",
+                "GRADUAL_THERMAL_CREEP": "Positive temperature slope/hr indicating cooling deficit or friction",
+                "BEARING_VIBRATION_ESCALATION": "Rising RMS vibration trend before trip threshold is crossed",
+                "FOULING_OR_FILTER_CLOGGING": "Rising differential pressure or falling heat transfer efficiency",
+                "SUCTION_OR_PRESSURE_INSTABILITY": "Oscillating suction/discharge pressure or erratic valve tracking",
+                "ELECTRICAL_INSULATION_OR_PHASE_DRIFT": "Creeping motor current, phase imbalance, or degrading power factor",
+            },
+        ),
+        "failure_horizon": DecisionField(
+            description="Estimated urgency before hard trip or production impact",
+            field_type="score",
+            choices=["NOMINAL_LONG_HORIZON", "WATCH_DAYS", "PRE_ALARM_HOURS", "IMMINENT_TRIP_MINUTES"],
+            criteria={
+                "NOMINAL_LONG_HORIZON": "Healthy long-term trajectory; no trip expected within 7+ days",
+                "WATCH_DAYS": "Slow drift requiring inspection within days",
+                "PRE_ALARM_HOURS": "Accelerating slope likely to cross alarm limits within hours",
+                "IMMINENT_TRIP_MINUTES": "Steep excursion approaching interlock trip immediately",
+            },
+        ),
+        "early_warning_action": DecisionField(
+            description="Proactive intervention to prevent unplanned downtime",
+            stage=2,
+            choices=[
+                "CONTINUE_BASELINE_MONITORING",
+                "CREATE_PREVENTIVE_WORK_ORDER",
+                "INSPECT_COOLING_AND_FILTERS",
+                "REDUCE_LOAD_AND_SCHEDULE_SERVICE",
+                "PREPARE_STANDBY_SWITCHOVER",
+            ],
+            criteria={
+                "CONTINUE_BASELINE_MONITORING": "Keep automated historian tracking active; no intervention",
+                "CREATE_PREVENTIVE_WORK_ORDER": "Schedule predictive work order and spare part allocation",
+                "INSPECT_COOLING_AND_FILTERS": "Check heat exchanger tubes, strainer, or AHU filter banks",
+                "REDUCE_LOAD_AND_SCHEDULE_SERVICE": "Derate unit slightly and dispatch technician next shift",
+                "PREPARE_STANDBY_SWITCHOVER": "Warm standby skid for bumpless transfer prior to trip",
+            },
+        ),
+        "escalation_required": DecisionField(
+            description="Whether an automated predictive pre-fault alert and work order should be raised",
+            field_type="boolean",
+            stage=2,
+            choices=["true", "false"],
+            criteria={
+                "true": "Raise early predictive alert / schedule PM check before fault triggers trip",
+                "false": "Trajectory nominal; no escalation needed",
+            },
+        ),
     })
 
     # 5. Daily Energy Meter Consumption Ranking & Anomaly Rating
@@ -440,6 +522,21 @@ class ScadaDecisions:
         return self.client.decide(
             context=equipment_telemetry,
             decisions=self.MAINTENANCE_ROUTING,
+            instructions=instructions,
+        )
+
+    def predict_early_warning(self, trend_telemetry: str) -> JevResult:
+        """
+        Evaluate pre-fault drift slopes, early degradation trajectory, failure horizon,
+        and preventive escalation prior to hard alarm trips.
+        """
+        instructions = (
+            "Analyze 30-minute regression slopes (slopePerHour), min/max/avg telemetry trends, "
+            "and operating drift to detect incipient equipment faults before an alarm trip occurs."
+        )
+        return self.client.decide(
+            context=trend_telemetry,
+            decisions=self.PREDICTIVE_EARLY_WARNING,
             instructions=instructions,
         )
 

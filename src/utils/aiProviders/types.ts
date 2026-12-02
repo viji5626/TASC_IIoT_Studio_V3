@@ -10,7 +10,7 @@ export interface JevProbItem {
 }
 
 export interface JevDiagnosticPayload {
-  diagnosticType: 'RCA' | 'TRIAGE' | 'SENSOR' | 'ENERGY' | 'UTILITY';
+  diagnosticType: 'RCA' | 'TRIAGE' | 'SENSOR' | 'ENERGY' | 'UTILITY' | 'MAINTENANCE' | 'PREDICTIVE';
   targetAsset: string;
   initiatingEvent: string;
   primaryResult: string;

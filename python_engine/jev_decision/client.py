@@ -36,6 +36,9 @@ _log = logging.getLogger("Audit")
 _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class _LogprobsUnsupported(Exception):
     """Internal signal when an OpenAI-compatible server omits token logprobs."""
 
@@ -140,6 +143,7 @@ class JevClient:
 
     DEFAULT_PROVIDER_URLS = {
         "ollaya": "http://127.0.0.1:11435",
+        "jevos": "http://127.0.0.1:8017",
         "native_gguf": "http://127.0.0.1:8085",
         "ollama": "http://127.0.0.1:11434",
         "lmstudio": "http://127.0.0.1:1234",
@@ -211,9 +215,11 @@ class JevClient:
 
     @property
     def backend(self) -> str:
-        # Explicit chat / ollaya providers must report their own backend instead of masking as Laya
+        # Explicit chat / ollaya / jevos providers must report their own backend instead of masking as Laya
         if getattr(self, "provider", "auto") == "ollaya":
             return "ollaya"
+        if getattr(self, "provider", "auto") == "jevos":
+            return "jevos"
         if getattr(self, "provider", "auto") in ("ollama", "lmstudio"):
             return f"{self.provider}-logits"
         if getattr(self, "provider", "auto") == "native_gguf":
@@ -226,6 +232,8 @@ class JevClient:
             return cached[1]
         if self._is_port_open(self.DEFAULT_PROVIDER_URLS["ollaya"], 0.4):
             result = "ollaya"
+        elif self._is_port_open(self.DEFAULT_PROVIDER_URLS["jevos"], 0.4):
+            result = "jevos"
         elif getattr(self, "_laya_router", None) is not None and getattr(self, "_laya_usable", True):
             result = "laya"
         elif self._laya_available():
@@ -291,6 +299,10 @@ class JevClient:
             if not server_alive:
                 raise ConnectionError(f"Ollaya server is not running at {self.server_url} (expected port 11435).")
             return self._decide_ollaya(contexts, decisions, instructions, temperature)
+        elif self.mode == "jevos" or self.provider == "jevos":
+            if not server_alive:
+                raise ConnectionError(f"jevos server is not running at {self.server_url} (expected port 8017).")
+            return self._decide_jevos(contexts, decisions, instructions)
         elif self.mode == "server" or self.provider == "native_gguf":
             if not server_alive:
                 raise ConnectionError(f"Server is not running at {self.server_url}. Launch with demos\\start_server.bat")
@@ -305,18 +317,26 @@ class JevClient:
                 return self._decide_fast_chat(contexts, decisions, instructions, base_url=chat_url)
             if self._is_port_open(self.DEFAULT_PROVIDER_URLS["ollaya"], 0.4):
                 return self._decide_ollaya(contexts, decisions, instructions, temperature)
+            if self._is_port_open(self.DEFAULT_PROVIDER_URLS["jevos"], 0.4):
+                return self._decide_jevos(contexts, decisions, instructions)
             if self._laya_available():
                 return self._decide_laya(contexts, decisions, instructions)
             raise ConnectionError(
                 f"Configured provider '{self.provider}' is not reachable at {self.server_url} "
-                "and no fallback LM Studio/Ollama/Ollaya server was found."
+                "and no fallback LM Studio/Ollama/Ollaya/jevos server was found."
             )
         elif self.mode == "laya" or self.provider == "laya":
             return self._decide_laya(contexts, decisions, instructions)
-        else:  # "auto" — Ollaya -> Laya -> llama-server -> Single-Token Logits (LM Studio/Ollama) -> PyTorch
+        else:  # "auto" — Ollaya -> jevos -> Laya -> llama-server -> Single-Token Logits -> PyTorch
             if self._is_port_open(self.DEFAULT_PROVIDER_URLS["ollaya"], 0.4):
                 try:
                     return self._decide_ollaya(contexts, decisions, instructions, temperature)
+                except Exception:
+                    pass
+
+            if self._is_port_open(self.DEFAULT_PROVIDER_URLS["jevos"], 0.4):
+                try:
+                    return self._decide_jevos(contexts, decisions, instructions)
                 except Exception:
                     pass
 
@@ -342,7 +362,7 @@ class JevClient:
             raise ConnectionError(
                 f"No backend available. Server not running at {self.server_url}.\n"
                 "Options:\n"
-                "  1. Start Ollaya (http://127.0.0.1:11435), LM Studio (:1234), or Ollama (:11434)\n"
+                "  1. Start Ollaya (:11435), jevos (:8017), LM Studio (:1234), or Ollama (:11434)\n"
                 "  2. pip install laya          (no server needed, ~33ms)\n"
                 "  3. Start llama-server:       demos\\start_server.bat"
             )
@@ -387,7 +407,7 @@ class JevClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with JevClient._open_url(req, timeout=self.timeout) as resp:
                     total_elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     body = json.loads(resp.read().decode("utf-8"))
                     return self._parse_server_response(body, schema, total_elapsed_ms)
@@ -503,8 +523,85 @@ class JevClient:
         return results
 
     # -------------------------------------------------------------------------
-    # Backend 3: Ollaya Local Decision Engine (`http://127.0.0.1:11435`)
+    # Backend 3: Ollaya (:11435) & jevos (:8017) TypeSafe /v1/systemone Backends
     # -------------------------------------------------------------------------
+    def _parse_typesafe_systemone_response(
+        self,
+        raw_body: dict,
+        schema: DecisionSchema,
+        backend_label: str,
+        elapsed_ms: float,
+    ) -> JevResult:
+        """Parse TypeSafe Jev / Ollaya / jevos JSON answer envelope into JevResult."""
+        if isinstance(raw_body.get("total_duration"), (int, float)) and raw_body["total_duration"] > 0:
+            elapsed_ms = float(raw_body["total_duration"]) / 1_000_000.0
+        elif isinstance(raw_body.get("latency_ms"), (int, float)) and raw_body["latency_ms"] > 0:
+            elapsed_ms = float(raw_body["latency_ms"])
+
+        answers: Dict[str, Any] = {}
+        probs_map: Dict[str, Dict[str, float]] = {}
+        laya_routes: Dict[str, str] = {}
+        laya_psets: Dict[str, List[str]] = {}
+        laya_reasons: Dict[str, str] = {}
+        raw_answers = raw_body.get("answers", {}) or {}
+        laya_block = ((raw_body.get("laya") or {}).get("answers")) or {}
+
+        for fname, fdef in schema.fields.items():
+            ans = raw_answers.get(fname)
+            if not isinstance(ans, dict):
+                continue
+            if "choice" in ans:
+                answers[fname] = str(ans["choice"])
+                raw_p = ans.get("probabilities") or {}
+                total = sum(finite_float(v, 0.0) for v in raw_p.values()) or 1.0
+                probs_map[fname] = {k: round(finite_float(v, 0.0) / total, 6) for k, v in raw_p.items()}
+            elif "score" in ans:
+                choices = fdef.choices or []
+                dist = ans.get("distribution") or {}
+                s_val = finite_float(ans.get("score"), 0.0)
+                idx = max(0, min(int(round(s_val)), max(len(choices) - 1, 0)))
+                answers[fname] = choices[idx] if choices else str(s_val)
+                if dist and choices:
+                    probs_map[fname] = {
+                        choices[int(k)]: round(finite_float(v, 0.0), 6)
+                        for k, v in dist.items()
+                        if str(k).isdigit() and 0 <= int(k) < len(choices)
+                    }
+            elif "noul" in ans:
+                p_true = max(0.0, min(1.0, finite_float(ans.get("noul"), 0.5)))
+                answers[fname] = "true" if p_true >= 0.5 else "false"
+                probs_map[fname] = {"true": round(p_true, 6), "false": round(1.0 - p_true, 6)}
+
+            extra_field = laya_block.get(fname) or {}
+            if isinstance(extra_field.get("prediction_set"), list):
+                laya_psets[fname] = [str(x) for x in extra_field["prediction_set"]]
+            if extra_field.get("route") in ("auto", "review"):
+                laya_routes[fname] = str(extra_field["route"])
+            if extra_field.get("route_reason"):
+                laya_reasons[fname] = str(extra_field["route_reason"])
+
+        conf_m, jev_m, ent_m, pset_m, route_m, reason_m, overall_r = _finalize_uncertainty_metrics(
+            probs_map, answers, schema, laya_routes, laya_psets, laya_reasons
+        )
+        return JevResult(
+            answers=answers,
+            probabilities=probs_map,
+            confidence=conf_m,
+            latency_ms=round(elapsed_ms, 2),
+            backend=backend_label,
+            usage=raw_body.get("usage") or {
+                "prompt_eval_count": raw_body.get("prompt_eval_count", 0),
+                "eval_count": raw_body.get("eval_count", 0),
+            },
+            raw=raw_body,
+            jev_confidence=jev_m,
+            entropy_confidence=ent_m,
+            prediction_sets=pset_m,
+            routes=route_m,
+            route_reasons=reason_m,
+            overall_route=overall_r,
+        )
+
     def _decide_ollaya(
         self,
         contexts: List[str],
@@ -512,9 +609,7 @@ class JevClient:
         instructions: str,
         temperature: float = 1.0,
     ) -> List[JevResult]:
-        base_url = (self.server_url or self.DEFAULT_PROVIDER_URLS["ollaya"]).rstrip("/")
-        if base_url.endswith("/v1"):
-            base_url = base_url[:-3]
+        base_url = self._normalize_url(self.server_url or self.DEFAULT_PROVIDER_URLS["ollaya"])
         if ":11435" not in base_url and self.provider != "ollaya":
             base_url = self.DEFAULT_PROVIDER_URLS["ollaya"]
 
@@ -536,82 +631,44 @@ class JevClient:
             if temperature and temperature != 1.0:
                 payload["options"] = {"temperature": float(temperature)}
 
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
             t0 = time.perf_counter()
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw_body = json.loads(resp.read().decode("utf-8"))
+            raw_body = self._post_json(endpoint, payload, self.timeout)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if isinstance(raw_body.get("total_duration"), (int, float)) and raw_body["total_duration"] > 0:
-                elapsed_ms = float(raw_body["total_duration"]) / 1_000_000.0
-
-            answers: Dict[str, Any] = {}
-            probs_map: Dict[str, Dict[str, float]] = {}
-            laya_routes: Dict[str, str] = {}
-            laya_psets: Dict[str, List[str]] = {}
-            laya_reasons: Dict[str, str] = {}
-            raw_answers = raw_body.get("answers", {}) or {}
-            laya_block = ((raw_body.get("laya") or {}).get("answers")) or {}
-
-            for fname, fdef in schema.fields.items():
-                ans = raw_answers.get(fname)
-                if not isinstance(ans, dict):
-                    continue
-                if "choice" in ans:
-                    answers[fname] = str(ans["choice"])
-                    raw_p = ans.get("probabilities") or {}
-                    total = sum(finite_float(v, 0.0) for v in raw_p.values()) or 1.0
-                    probs_map[fname] = {k: round(finite_float(v, 0.0) / total, 6) for k, v in raw_p.items()}
-                elif "score" in ans:
-                    choices = fdef.choices or []
-                    dist = ans.get("distribution") or {}
-                    s_val = finite_float(ans.get("score"), 0.0)
-                    idx = max(0, min(int(round(s_val)), max(len(choices) - 1, 0)))
-                    answers[fname] = choices[idx] if choices else str(s_val)
-                    if dist and choices:
-                        probs_map[fname] = {
-                            choices[int(k)]: round(finite_float(v, 0.0), 6)
-                            for k, v in dist.items()
-                            if str(k).isdigit() and 0 <= int(k) < len(choices)
-                        }
-                elif "noul" in ans:
-                    p_true = max(0.0, min(1.0, finite_float(ans.get("noul"), 0.5)))
-                    answers[fname] = "true" if p_true >= 0.5 else "false"
-                    probs_map[fname] = {"true": round(p_true, 6), "false": round(1.0 - p_true, 6)}
-
-                extra_field = laya_block.get(fname) or {}
-                if isinstance(extra_field.get("prediction_set"), list):
-                    laya_psets[fname] = [str(x) for x in extra_field["prediction_set"]]
-                if extra_field.get("route") in ("auto", "review"):
-                    laya_routes[fname] = str(extra_field["route"])
-                if extra_field.get("route_reason"):
-                    laya_reasons[fname] = str(extra_field["route_reason"])
-
-            conf_m, jev_m, ent_m, pset_m, route_m, reason_m, overall_r = _finalize_uncertainty_metrics(
-                probs_map, answers, schema, laya_routes, laya_psets, laya_reasons
-            )
             results.append(
-                JevResult(
-                    answers=answers,
-                    probabilities=probs_map,
-                    confidence=conf_m,
-                    latency_ms=round(elapsed_ms, 2),
-                    backend=f"ollaya:{raw_body.get('model', model_id)}",
-                    usage={
-                        "prompt_eval_count": raw_body.get("prompt_eval_count", 0),
-                        "eval_count": raw_body.get("eval_count", 0),
-                    },
-                    raw=raw_body,
-                    jev_confidence=jev_m,
-                    entropy_confidence=ent_m,
-                    prediction_sets=pset_m,
-                    routes=route_m,
-                    route_reasons=reason_m,
-                    overall_route=overall_r,
+                self._parse_typesafe_systemone_response(
+                    raw_body, schema, f"ollaya:{raw_body.get('model', model_id)}", elapsed_ms
+                )
+            )
+        return results
+
+    def _decide_jevos(
+        self,
+        contexts: List[str],
+        schema: DecisionSchema,
+        instructions: str,
+    ) -> List[JevResult]:
+        """Execute requests against a local feder-cr/jevos OpenVINO CPU server (:8017 /v1/systemone)."""
+        base_url = self._normalize_url(self.server_url or self.DEFAULT_PROVIDER_URLS["jevos"])
+        if ":8017" not in base_url and self.provider != "jevos":
+            base_url = self.DEFAULT_PROVIDER_URLS["jevos"]
+
+        model_id = self.model_id if self.model_id not in ("default", "auto", "local-model", "") else "jev-latest"
+        questions = self._build_laya_questions(schema, instructions)
+        results: List[JevResult] = []
+        endpoint = f"{base_url}/v1/systemone"
+
+        for ctx in contexts:
+            payload = {
+                "model": model_id,
+                "state": ctx,
+                "questions": questions,
+            }
+            t0 = time.perf_counter()
+            raw_body = self._post_json(endpoint, payload, self.timeout)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            results.append(
+                self._parse_typesafe_systemone_response(
+                    raw_body, schema, f"jevos:{raw_body.get('model', model_id)}", elapsed_ms
                 )
             )
         return results
@@ -642,6 +699,15 @@ class JevClient:
                 self.server_url = original_url
 
     @staticmethod
+    def _open_url(url_or_req: Union[str, urllib.request.Request], timeout: float):
+        """Open HTTP URLs, bypassing system HTTP_PROXY for local loopback servers."""
+        raw_url = url_or_req.full_url if isinstance(url_or_req, urllib.request.Request) else str(url_or_req)
+        host = (urllib.parse.urlparse(raw_url).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return _NO_PROXY_OPENER.open(url_or_req, timeout=timeout)
+        return urllib.request.urlopen(url_or_req, timeout=timeout)
+
+    @staticmethod
     def _post_json(url: str, payload: dict, timeout: float) -> dict:
         req = urllib.request.Request(
             url,
@@ -649,7 +715,7 @@ class JevClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with JevClient._open_url(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     @staticmethod
@@ -726,7 +792,8 @@ class JevClient:
         for ctx in contexts:
             t0 = time.perf_counter()
             precedents = cal_mem.relevant_exemplars(ctx, schema.field_names(), limit=2)
-            state_block = f"State:\n{ctx}"
+            # Wrap telemetry inside stable <evidence> framing (feder-cr/jev prompt.hpp) for KV prefix reuse
+            state_block = f"<evidence>\n{ctx}\n</evidence>"
             if precedents:
                 state_block += "\nVerified Plant Precedents:\n- " + "\n- ".join(precedents)
 
@@ -752,18 +819,23 @@ class JevClient:
                     else:
                         opt_lines.append(f"{lbl}. {choice_key}")
 
+                # Monotonic ordinal scale rubric (feder-cr/jev score_instructions pattern)
+                scale_hint = ""
+                if is_score and len(fdef.choices) >= 2:
+                    scale_hint = f"\nOrdered Scale: {' < '.join(fdef.choices)}"
+
                 stage_note = ""
                 if fdef.stage >= 2 and stage1_summary_parts:
                     stage_note = "\nStage-1 Assessment: " + "; ".join(stage1_summary_parts) + "\n"
 
                 user_msg = (
                     f"{state_block}\n{stage_note}\n"
-                    f"Question ({fname}): {fdef.description}\n"
+                    f"Question ({fname}): {fdef.description}{scale_hint}\n"
                     f"Options:\n" + "\n".join(opt_lines) + "\n"
                     f"Answer with only the option label ({labels[0]}..{labels[-1]}):"
                 )
 
-                payload = {
+                payload: Dict[str, Any] = {
                     "model": model_id,
                     "messages": [
                         {"role": "system", "content": sys_msg},
@@ -773,15 +845,20 @@ class JevClient:
                     "temperature": 0.0,
                     "logprobs": True,
                     "top_logprobs": 20,
-                    "chat_template_kwargs": {"enable_thinking": False},
                 }
+                if provider_tag == "ollama":
+                    payload["think"] = False
+                else:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
 
                 try:
                     body = self._post_json(endpoint, payload, self.timeout)
                 except urllib.error.HTTPError as http_err:
                     if http_err.code in (400, 404, 422):
-                        # Some servers reject `chat_template_kwargs`; retry once without it
-                        payload_plain = {k: v for k, v in payload.items() if k != "chat_template_kwargs"}
+                        payload_plain = {
+                            k: v for k, v in payload.items()
+                            if k not in ("chat_template_kwargs", "think")
+                        }
                         try:
                             body = self._post_json(endpoint, payload_plain, self.timeout)
                         except urllib.error.HTTPError as err2:
@@ -789,18 +866,35 @@ class JevClient:
                     else:
                         raise
 
+                choice0 = (body.get("choices") or [{}])[0]
+                lp_content = ((choice0.get("logprobs") or {}).get("content")) or []
+                raw_lps, matched_count = self._extract_label_logprobs(
+                    (lp_content[0].get("top_logprobs") or []) if lp_content else [], labels
+                )
+
+                # If model spent token 0 inside <think>/reasoning, switch once to non-thinking candidate
+                if matched_count == 0 and (choice0.get("message") or {}).get("reasoning"):
+                    candidates = self._list_server_models(clean_base)
+                    alt = self._pick_closest_jev_model(
+                        [m for m in candidates if m != model_id], provider_hint=provider_tag
+                    )
+                    if alt:
+                        model_id = alt
+                        payload["model"] = alt
+                        body = self._post_json(endpoint, payload, self.timeout)
+                        choice0 = (body.get("choices") or [{}])[0]
+                        lp_content = ((choice0.get("logprobs") or {}).get("content")) or []
+                        raw_lps, matched_count = self._extract_label_logprobs(
+                            (lp_content[0].get("top_logprobs") or []) if lp_content else [], labels
+                        )
+
                 usage = body.get("usage") or {}
                 total_prompt_toks += int(usage.get("prompt_tokens", 0) or 0)
                 total_comp_toks += int(usage.get("completion_tokens", 0) or 0)
 
-                choice0 = (body.get("choices") or [{}])[0]
-                lp_content = ((choice0.get("logprobs") or {}).get("content")) or []
                 if not lp_content or not (lp_content[0].get("top_logprobs")):
                     raise _LogprobsUnsupported("server returned no top_logprobs")
 
-                raw_lps, matched_count = self._extract_label_logprobs(
-                    lp_content[0].get("top_logprobs") or [], labels
-                )
                 if matched_count == 0:
                     raise _LogprobsUnsupported(
                         f"emitted non-label token {lp_content[0].get('token')!r} instead of {labels[0]}..{labels[-1]}"
@@ -1099,12 +1193,10 @@ class JevClient:
 
     def _list_server_models(self, base_url: str) -> List[str]:
         """List non-embedding, non-mmproj model IDs from OpenAI /v1/models or Ollama /api/tags."""
-        clean_url = base_url.rstrip("/")
-        if clean_url.endswith("/v1"):
-            clean_url = clean_url[:-3]
+        clean_url = self._normalize_url(base_url)
         ids: List[str] = []
         try:
-            with urllib.request.urlopen(f"{clean_url}/v1/models", timeout=2) as resp:
+            with JevClient._open_url(f"{clean_url}/v1/models", timeout=2) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 ids = [
                     m.get("id") for m in data.get("data", [])
@@ -1116,7 +1208,7 @@ class JevClient:
             pass
         if not ids:
             try:
-                with urllib.request.urlopen(f"{clean_url}/api/tags", timeout=2) as resp:
+                with JevClient._open_url(f"{clean_url}/api/tags", timeout=2) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     ids = [
                         m.get("name") for m in data.get("models", [])
@@ -1133,9 +1225,8 @@ class JevClient:
         """
         Rank available models for the target runtime:
           - Ollaya (:11435): prefers native decision checkpoints (`laya`, `jev-style`, `jevk5`, `winnow`, `decider`).
-          - LM Studio / Ollama OpenAI logit API: prefers fast, accurate non-thinking instruct
-            checkpoints (`lfm2.5`, `phi4-mini`, `qwen2.5`) since `jev-style` uses `-> yes/no` plain-text
-            slots rather than OpenAI chat `A/B/C` (still honored when user explicitly chooses it).
+          - LM Studio / Ollama OpenAI logit API: prefers fast non-thinking instruct
+            checkpoints (`phi4-mini`, `qwen2.5`, `lfm2.5-1.2b`, `mistral`) over reasoning/cloud builds.
         """
         if not model_ids:
             return None
@@ -1149,19 +1240,21 @@ class JevClient:
                 if any(k in low for k in ("winnow", "jevk5", "decider", "laya", "jev-style", "cygnet")):
                     s += 1200
             else:
-                if any(k in low for k in ("lfm2.5", "lfm2", "phi4-mini", "qwen2.5")):
+                if any(k in low for k in ("phi4-mini", "qwen2.5", "lfm2.5-1.2b")):
+                    s += 950
+                elif "lfm2" in low and "2.6b" not in low:
                     s += 900
                 if any(k in low for k in ("jevk5", "winnow", "decider")):
                     s += 800
                 elif "jev-style" in low or "decision" in low:
                     s += 600
-                elif any(k in low for k in ("qwen", "phi", "mistral")):
-                    s += 300
+                elif any(k in low for k in ("mistral", "qwen", "phi")):
+                    s += 320
                 elif "gemma4:e4b" in low or "gemma-4-e4b" in low:
                     s += 240
-            if any(k in low for k in ("1b", "1.2b", "2b", "2.6b", "3b", "4b", "mini", "e4b")):
+            if any(k in low for k in ("1b", "1.2b", "2b", "3b", "4b", "mini", "e4b")):
                 s += 50
-            if any(k in low for k in ("heretic", "uncensored", "cloud", "27b", "30b", "70b", "120b", "trellis")):
+            if any(k in low for k in ("2.6b", "thinking", "heretic", "uncensored", "cloud", "27b", "30b", "70b", "120b", "trellis")):
                 s -= 300
             return s
 

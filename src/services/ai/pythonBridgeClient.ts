@@ -530,11 +530,39 @@ class PythonBridgeClient {
     telemetry: string,
     options: { provider?: string; server_url?: string; model_id?: string } = {}
   ): Promise<JevDecisionResponse | null> {
+    return this._postJevEndpoint('/api/ai/jev/energy', telemetry, options);
+  }
+
+  /**
+   * Run Jev Preventive Maintenance Routing (wear status, window, spare parts kit).
+   */
+  public async scheduleMaintenance(
+    telemetry: string,
+    options: { provider?: string; server_url?: string; model_id?: string } = {}
+  ): Promise<JevDecisionResponse | null> {
+    return this._postJevEndpoint('/api/ai/jev/maintenance', telemetry, options);
+  }
+
+  /**
+   * Run Jev Predictive Early Warning & Pre-Fault Drift Diagnosis.
+   */
+  public async predictEarlyWarning(
+    telemetry: string,
+    options: { provider?: string; server_url?: string; model_id?: string } = {}
+  ): Promise<JevDecisionResponse | null> {
+    return this._postJevEndpoint('/api/ai/jev/predictive', telemetry, options);
+  }
+
+  private async _postJevEndpoint(
+    endpoint: string,
+    telemetry: string,
+    options: { provider?: string; server_url?: string; model_id?: string } = {}
+  ): Promise<JevDecisionResponse | null> {
     const start = performance.now();
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 35000);
-      const res = await fetch('/api/ai/jev/energy', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

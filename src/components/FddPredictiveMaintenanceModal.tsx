@@ -18,7 +18,8 @@ import {
   attachFddAiReport,
   resetFddDefaults,
   saveFddAsset,
-  deleteFddAsset
+  deleteFddAsset,
+  injectSimulatedFddFault
 } from '../utils/fddEngine';
 import { runFddRootCauseAnalysis, queryFddNaturalLanguage } from '../utils/fddAiDiagnostics';
 import { AppState } from '../types';
@@ -119,15 +120,30 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
   }, [isOpen]);
 
   // Filtered Faults
-  const filteredFaults = useMemo(() => {
-    return fddState.activeFaults.filter(f => severityFilter === 'ALL' || f.severity === severityFilter);
-  }, [fddState.activeFaults, severityFilter]);
+  const filteredFaults = fddState.activeFaults.filter(
+    (f) => severityFilter === 'ALL' || f.severity === severityFilter
+  );
 
-  // Trigger AI Root Cause Analysis
+  // Trigger AI Root Cause Analysis via JEV / Laya (with deterministic fallback)
   const handleRunRca = async (fault: FddActiveFault) => {
     setAnalyzingFaultId(fault.faultId);
     try {
-      const report = await runFddRootCauseAnalysis(fault);
+      let jevOptions: { provider?: string; server_url?: string; model_id?: string } = { provider: 'auto', model_id: 'auto' };
+      try {
+        const rawCfg = localStorage.getItem('tasc_ai_config');
+        if (rawCfg) {
+          const parsed = JSON.parse(rawCfg);
+          if (parsed?.provider === 'ollama' || parsed?.provider === 'lmstudio') {
+            const isExplicitJev = /jev|laya|decision|rlcd/i.test(String(parsed.model || ''));
+            jevOptions = {
+              provider: parsed.provider,
+              server_url: parsed.baseUrl || undefined,
+              model_id: isExplicitJev ? parsed.model : 'auto',
+            };
+          }
+        }
+      } catch {}
+      const report = await runFddRootCauseAnalysis(fault, jevOptions);
       attachFddAiReport(fault.faultId, report);
       setActiveAiReport(report);
       setFddState(getFddState());
@@ -274,8 +290,7 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
       totalCostImpact: 6.00,
       ackStatus: false
     };
-    fddState.activeFaults.push(mockFault);
-    setFddState({ ...fddState });
+    setFddState(injectSimulatedFddFault(mockFault));
   };
 
   if (!isOpen) return null;
@@ -1005,7 +1020,26 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
               </div>
 
               <div>
-                <div className="text-xs text-slate-400">Asset: <strong className="text-white">{activeAiReport.assetName}</strong></div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-400">Asset: <strong className="text-white">{activeAiReport.assetName}</strong></div>
+                  {activeAiReport.jevMeta && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                        {activeAiReport.jevMeta.backend}
+                        {typeof activeAiReport.jevMeta.latencyMs === 'number' ? ` • ${activeAiReport.jevMeta.latencyMs}ms` : ''}
+                      </span>
+                      {activeAiReport.jevMeta.overallRoute && (
+                        <span className={`px-2 py-0.5 rounded border font-bold uppercase ${
+                          activeAiReport.jevMeta.overallRoute === 'auto'
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                        }`}>
+                          {activeAiReport.jevMeta.overallRoute === 'auto' ? 'AUTO GATE' : 'REVIEW GATE'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
                 <div className="text-xs text-emerald-400 font-semibold mt-0.5">Estimated Financial Cost Avoidance: ${activeAiReport.estimatedCostAvoidance}</div>
               </div>
 
@@ -1035,6 +1069,29 @@ export const FddPredictiveMaintenanceModal: React.FC<FddPredictiveMaintenanceMod
                   ))}
                 </ul>
               </div>
+
+              {/* Preventive & Predictive Maintenance Routing (JEV / Laya) */}
+              {activeAiReport.preventiveRecommendations.length > 0 && (
+                <div>
+                  <div className="text-xs font-semibold uppercase text-sky-400 mb-1">Preventive & Predictive Guidance:</div>
+                  <ul className="list-disc list-inside text-xs text-slate-300 space-y-1">
+                    {activeAiReport.preventiveRecommendations.map((rec, i) => (
+                      <li key={i}>{rec}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {activeAiReport.jevMeta?.predictionSet && activeAiReport.jevMeta.predictionSet.length > 1 && (
+                <div className="text-[11px] text-sky-200 bg-sky-950/30 border border-sky-500/30 rounded-lg px-3 py-2 flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono uppercase text-sky-400 font-semibold">90% Conformal Set:</span>
+                  {activeAiReport.jevMeta.predictionSet.map((p) => (
+                    <span key={p} className="px-1.5 py-0.5 bg-slate-950/80 border border-sky-500/30 rounded font-mono text-[10px]">
+                      {p.replace(/_/g, ' ')}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               <div className="pt-3 border-t border-slate-800 flex justify-end">
                 <button

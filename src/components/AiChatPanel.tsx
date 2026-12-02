@@ -137,7 +137,11 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
       ? 'signal_health'
       : diagnostic.diagnosticType === 'ENERGY'
         ? 'plant_consumption_profile'
-        : 'primary_root_cause';
+        : diagnostic.diagnosticType === 'MAINTENANCE'
+          ? 'wear_status'
+          : diagnostic.diagnosticType === 'PREDICTIVE'
+            ? 'degradation_trend'
+            : 'primary_root_cause';
   const primaryConformalSet = diagnostic.predictionSets?.[primaryFieldKey] || [];
   const primaryRouteReason = diagnostic.routeReasons?.[primaryFieldKey];
 
@@ -181,7 +185,11 @@ const JevDiagnosticChatCard: React.FC<JevDiagnosticCardProps> = ({
                 ? 'Sensor Health & Drift Diagnosis'
                 : diagnostic.diagnosticType === 'ENERGY'
                   ? 'Energy Meter Rating & Audit'
-                  : 'Instant Root Cause Analysis (RCA)'}
+                  : diagnostic.diagnosticType === 'MAINTENANCE'
+                    ? 'Preventive Maintenance Routing'
+                    : diagnostic.diagnosticType === 'PREDICTIVE'
+                      ? 'Predictive Early Warning & FDD'
+                      : 'Instant Root Cause Analysis (RCA)'}
           </span>
           <span className="px-1.5 py-0.2 bg-slate-800 text-[10px] text-slate-300 rounded font-mono">
             {typeof diagnostic.latencyMs === 'number' ? `${diagnostic.latencyMs.toFixed(1)} ms` : 'latency n/a'}

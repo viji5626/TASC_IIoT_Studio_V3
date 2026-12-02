@@ -151,6 +151,8 @@ function classifyUserIntent(prompt: string): {
   isTriage: boolean;
   isSensor: boolean;
   isEnergy: boolean;
+  isMaintenance: boolean;
+  isPredictive: boolean;
 } {
   const lower = prompt.toLowerCase();
 
@@ -158,18 +160,26 @@ function classifyUserIntent(prompt: string): {
   const isEducational = /(what is|what are|explain|describe|define|how does .* work|how to configure|standard for|meaning of|tell me about|difference between)/i.test(lower) &&
     !/(my|this|current|active|our|why did .* (trip|fail)|why is .* (tripped|failing)|\d+\s*(?:a|v|kw|kwh|bar|psi|hz|°c|deg|mm\/s|rpm))/i.test(lower);
 
-  const isRca = /(root\s*cause|rca|why did .* trip|why.*fail|why.*trip|trip|tripped|failure|fault|cavitation|breakdown|bearing.*temp|motor.*overload|interlock|vibration|stator|pump failure|emergency stop|isolate pump)/i.test(lower);
   const isTriage = /(triage|alarm priority|prioritize.*alarm|alarm flood|alarm avalanche|active alarm|nuisance alarm|alarm setting|isa[- ]?18\.2)/i.test(lower);
   const isSensor = /(sensor drift|sensor fault|calibrate sensor|sensor health|transmitter error|drift detection|sensor.*broken|stuck value|open circuit)/i.test(lower);
   const isEnergy = /(energy|kwh|power factor|meter|hog|utility|solar|dg\b|compressed air|consumption|tariff)/i.test(lower);
+  const isMaintenance = /(preventive maintenance|maintenance schedule|spare part|wear status|bearing kit|lubricat|overhaul|work order|service window)/i.test(lower);
+  const isPredictive = /(predictive|\bpredict(?:ing|ed|ion)?\b|early warning|early failure|failure trend|fdd|pre-fault|degradation|failure horizon|remaining useful|incipient|slope|drift trend)/i.test(lower);
+  const explicitRca = /(root\s*cause|\brca\b|why did .* (trip|fail)|why.*trip)/i.test(lower);
+  const rawRca = /(root\s*cause|rca|why did .* trip|why.*fail|why.*trip|trip|tripped|failure|fault|cavitation|breakdown|bearing.*temp|motor.*overload|interlock|vibration|stator|pump failure|emergency stop|isolate pump)/i.test(lower);
+  // Let explicit predictive / preventive-maintenance queries win when user says e.g. "predict failure trend",
+  // unless they specifically asked for Root Cause Analysis (RCA) or why an asset tripped.
+  const isRca = explicitRca || (rawRca && !isPredictive && !isMaintenance);
 
   return {
     isEducational,
-    isDiagnostic: isRca || isTriage || isSensor || isEnergy,
+    isDiagnostic: isRca || isTriage || isSensor || isEnergy || isMaintenance || isPredictive,
     isRca,
     isTriage,
     isSensor,
-    isEnergy
+    isEnergy,
+    isMaintenance,
+    isPredictive
   };
 }
 
@@ -353,9 +363,8 @@ export const AiAssistantView: React.FC<Props> = ({
 
   const buildDynamicTelemetryContext = useCallback((targetAsset?: string) => {
     const lines: string[] = [];
-    lines.push(`TIMESTAMP: ${new Date().toISOString()}`);
 
-    // 1. ISA-95 Equipment Topology & Active Screen Context
+    // 1. ISA-95 Equipment Topology & Active Screen Context (kept first & stable for KV prefix caching)
     const activeDashboard = appState?.dashboards?.find(d => d.dashboardId === appState?.activeDashboardId);
     if (activeDashboard) {
       lines.push(`ACTIVE SCADA SCREEN: "${activeDashboard.dashboardName}" (ID: ${activeDashboard.dashboardId})`);
@@ -418,6 +427,8 @@ export const AiAssistantView: React.FC<Props> = ({
       lines.push('SYSTEM HEALTH: All configured process variables operating within normal baseline variance limits. Zero active alarm cascade asserted.');
     }
 
+    // Put volatile timestamp last so prefix KV cache stays warm across sequential decisions
+    lines.push(`TIMESTAMP: ${new Date().toISOString()}`);
     return lines.join('\n');
   }, [activeAlarms, latestValues, appState]);
 
@@ -1158,7 +1169,7 @@ export const AiAssistantView: React.FC<Props> = ({
       const hasAlarms = (liveAlarms?.length ?? 0) > 0;
       const routeToJev = aiMode === 'JEV_DECISION'
         ? !intent.isEducational
-        : (!intent.isEducational && intent.isDiagnostic && hasAlarms);
+        : (!intent.isEducational && intent.isDiagnostic && (hasAlarms || intent.isPredictive || intent.isMaintenance || intent.isSensor || intent.isEnergy));
 
       if (routeToJev) {
         setIsLoading(true);
@@ -1300,6 +1311,80 @@ export const AiAssistantView: React.FC<Props> = ({
                   allFieldProbabilities: allFieldProbs,
                   allAnswers: energyRes.answers,
                   allConfidences: energyRes.confidence,
+                  timestamp: new Date().toISOString()
+                };
+
+                chatSession.push({
+                  role: 'assistant',
+                  content: '',
+                  jevDiagnostic: diagnosticPayload,
+                  statusType: sev === 'NORMAL' ? 'NOMINAL' : 'FAULT_DETECTED'
+                });
+                setSessionRevision(r => r + 1);
+                return;
+              }
+            } else if ((intent.isMaintenance || intent.isPredictive) && !intent.isRca) {
+              const runMaint = intent.isMaintenance;
+              const runPred = intent.isPredictive;
+              const [maintRes, predRes] = await Promise.all([
+                runMaint ? pythonBridge.scheduleMaintenance(telemetry, jevOptions).catch(() => null) : Promise.resolve(null),
+                runPred ? pythonBridge.predictEarlyWarning(telemetry, jevOptions).catch(() => null) : Promise.resolve(null),
+              ]);
+              const activeMaint = maintRes && isRealJevBackend(maintRes.backend) && maintRes.answers ? maintRes : null;
+              const activePred = predRes && isRealJevBackend(predRes.backend) && predRes.answers ? predRes : null;
+
+              if (activePred || activeMaint) {
+                const primaryRes = activePred || activeMaint!;
+                const isPredPrimary = Boolean(activePred);
+                const mergedAnswers = { ...(activeMaint?.answers || {}), ...(activePred?.answers || {}) };
+                const mergedProbs = { ...(activeMaint?.probabilities || {}), ...(activePred?.probabilities || {}) };
+                const mergedConf = { ...(activeMaint?.confidence || {}), ...(activePred?.confidence || {}) };
+                const mergedJev = { ...(activeMaint?.jevConfidence || {}), ...(activePred?.jevConfidence || {}) };
+                const mergedRoutes = { ...(activeMaint?.routes || {}), ...(activePred?.routes || {}) };
+                const mergedReasons = { ...(activeMaint?.routeReasons || {}), ...(activePred?.routeReasons || {}) };
+                const mergedPsets = { ...(activeMaint?.predictionSets || {}), ...(activePred?.predictionSets || {}) };
+                const allFieldProbs = mapFieldProbs(mergedProbs);
+
+                const trend = activePred?.answers?.degradation_trend || '';
+                const horizon = activePred?.answers?.failure_horizon || '';
+                const wear = activeMaint?.answers?.wear_status || '';
+                const win = activeMaint?.answers?.maintenance_window || '';
+                const part = activeMaint?.answers?.part_dispatch || '';
+                const sevSrc = horizon || wear;
+                const sev: JevDiagnosticPayload['severity'] =
+                  /IMMINENT|CRITICAL/i.test(sevSrc) ? 'CRITICAL'
+                    : /HOURS|MODERATE/i.test(sevSrc) ? 'HIGH'
+                      : /WATCH|EARLY/i.test(sevSrc) ? 'MEDIUM'
+                        : 'NORMAL';
+
+                const diagnosticPayload: JevDiagnosticPayload = {
+                  diagnosticType: isPredPrimary ? 'PREDICTIVE' : 'MAINTENANCE',
+                  targetAsset: resolution.assetName || 'MONITORED_ASSET',
+                  initiatingEvent: (isPredPrimary ? horizon : win || 'NEXT_SHIFT').replace(/_/g, ' '),
+                  primaryResult: (isPredPrimary ? trend : wear).replace(/_/g, ' '),
+                  severity: sev,
+                  confidence: isPredPrimary ? mergedConf.degradation_trend : mergedConf.wear_status,
+                  jevConfidence: isPredPrimary ? mergedJev.degradation_trend : mergedJev.wear_status,
+                  entropyConfidence: isPredPrimary
+                    ? activePred?.entropyConfidence?.degradation_trend
+                    : activeMaint?.entropyConfidence?.wear_status,
+                  overallRoute: (activePred?.overallRoute === 'review' || activeMaint?.overallRoute === 'review') ? 'review' : primaryRes.overallRoute,
+                  routes: mergedRoutes,
+                  routeReasons: mergedReasons,
+                  predictionSets: mergedPsets,
+                  allJevConfidences: mergedJev,
+                  latencyMs: Math.round(((activePred?.executionTimeMs || 0) + (activeMaint?.executionTimeMs || 0)) * 10) / 10,
+                  backend: primaryRes.backend || 'unknown',
+                  secondaryRisk: activeMaint
+                    ? `MAINTENANCE: ${wear.replace(/_/g, ' ')} • ${win.replace(/_/g, ' ')} • KIT: ${part.replace(/_/g, ' ')}`
+                    : `ESCALATION NEEDED: ${(activePred?.answers?.escalation_required || 'false').toUpperCase()}`,
+                  immediateAction: (activePred?.answers?.early_warning_action || `${win} (${part})`).replace(/_/g, ' '),
+                  targetTag: resolvedTag,
+                  actionCommand: resolvedTag ? 1 : undefined,
+                  probabilities: (isPredPrimary ? allFieldProbs?.degradation_trend : allFieldProbs?.wear_status) || [],
+                  allFieldProbabilities: allFieldProbs,
+                  allAnswers: mergedAnswers,
+                  allConfidences: mergedConf,
                   timestamp: new Date().toISOString()
                 };
 

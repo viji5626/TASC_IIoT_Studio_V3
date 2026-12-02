@@ -490,7 +490,9 @@ export function evaluateAllFddRules(
     }
 
     const { result, triggerValues } = evaluateFddExpression(rule.expression, latestValues);
-    const existingActiveIndex = stateActiveFaults.findIndex(f => f.ruleId === rule.ruleId);
+    const existingActiveIndex = stateActiveFaults.findIndex(
+      f => f.ruleId === rule.ruleId && !f.faultId.startsWith('mock_fault_')
+    );
 
     if (result) {
       // Condition is currently true
@@ -606,11 +608,11 @@ export function evaluateAllFddRules(
   persistState();
 
   return {
-    rules: stateRules,
-    activeFaults: stateActiveFaults,
-    history: stateHistory,
-    assets: stateAssets,
-    workOrders: stateWorkOrders,
+    rules: [...stateRules],
+    activeFaults: [...stateActiveFaults],
+    history: [...stateHistory],
+    assets: [...stateAssets],
+    workOrders: [...stateWorkOrders],
     kpis,
     lastEvaluatedIso: nowIso
   };
@@ -634,11 +636,11 @@ export function getFddState(): FddState {
   const openWorkOrdersCount = stateWorkOrders.filter(w => w.status === 'SCHEDULED' || w.status === 'IN_PROGRESS').length;
 
   return {
-    rules: stateRules,
-    activeFaults: stateActiveFaults,
-    history: stateHistory,
-    assets: stateAssets,
-    workOrders: stateWorkOrders,
+    rules: [...stateRules],
+    activeFaults: [...stateActiveFaults],
+    history: [...stateHistory],
+    assets: [...stateAssets],
+    workOrders: [...stateWorkOrders],
     kpis: {
       activeCount: stateActiveFaults.length,
       criticalCount,
@@ -736,6 +738,15 @@ export function attachFddAiReport(faultId: string, report: any): void {
     fault.rootCauseAnalysis = report;
     persistState();
   }
+}
+
+/**
+ * Inject a simulated fault without bypassing FddState KPI/reference immutable snapshots.
+ */
+export function injectSimulatedFddFault(fault: FddActiveFault): FddState {
+  stateActiveFaults = [...stateActiveFaults, fault];
+  persistState();
+  return getFddState();
 }
 
 /**
